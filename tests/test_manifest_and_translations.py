@@ -48,6 +48,16 @@ class TestRepoHygiene(unittest.TestCase):
                     f"stale reference {needle!r} in {path.relative_to(ROOT)}",
                 )
 
+    def test_dependabot_config_covers_actions_and_pip(self) -> None:
+        text = (ROOT / ".github" / "dependabot.yml").read_text()
+        self.assertIn("package-ecosystem: github-actions", text)
+        self.assertIn("package-ecosystem: pip", text)
+
+    def test_security_policy_present(self) -> None:
+        text = (ROOT / "SECURITY.md").read_text()
+        self.assertIn("private\nvulnerability reporting", text)
+        self.assertIn("Never paste camera passwords", text)
+
     def test_protocol_package_has_no_homeassistant_imports(self) -> None:
         okam_dir = COMPONENT / "okam"
         for py_file in okam_dir.glob("*.py"):
