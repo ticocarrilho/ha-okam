@@ -197,7 +197,10 @@ class OkamSyncClock(OkamEntity, ButtonEntity):
         tz_posix = -int(offset.total_seconds()) if offset is not None else 0
         await self.coordinator.async_command(
             lambda client, session: client.set_datetime(
-                session, unix_timestamp=utc_ts, tz_offset_seconds=tz_posix
+                session,
+                unix_timestamp=utc_ts,
+                tz_offset_seconds=tz_posix,
+                ntp_enable=False,
             )
         )
 
