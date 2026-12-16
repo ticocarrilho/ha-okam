@@ -1,0 +1,264 @@
+"""Data update coordinator: polls status/params/light/siren/tracking each cycle.
+
+Maintains a single persistent P2P session with a 20s idle TTL so we do not
+exhaust the camera's 4-slot P2P table while still keeping polls fast. A
+threading lock serializes session use per camera so entity commands never
+race the poll.
+"""
+
+from __future__ import annotations
+
+import datetime
+import logging
+import threading
+import time
+from dataclasses import dataclass, field
+
+from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.helpers.event import async_call_later
+from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
+
+from .const import CONF_RTSP_PASSWORD, DEFAULT_DEVICE_PASSWORD, POLL_INTERVAL_SECONDS
+from .okam.commands import OkamClient
+from .okam.onvif import OnvifPtzClient
+from .okam.session import Credentials, OkamError, OkamSession, SessionConfig
+
+_LOGGER = logging.getLogger(__name__)
+_SESSION_IDLE_TTL = 20.0  # camera drops idle P2P sessions well before 30s
+
+
+@dataclass
+class OkamData:
+    status: dict[str, str] = field(default_factory=dict)
+    camera_params: dict[str, str] = field(default_factory=dict)
+    light_on: bool = False
+    whiteled: int = 100
+    ircut: str = "0"
+    night_mode: str = "0"
+    tracking_enable: str = "0"
+    motion_armed: str = "0"
+    siren_status: str = "0"
+    wifi_rssi: int | None = None
+
+
+class OkamCoordinator(DataUpdateCoordinator[OkamData]):
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        entry: ConfigEntry,
+        creds: Credentials,
+    ) -> None:
+        super().__init__(
+            hass,
+            _LOGGER,
+            config_entry=entry,
+            name=f"okam-{creds.host}",
+            update_interval=datetime.timedelta(seconds=POLL_INTERVAL_SECONDS),
+        )
+        self.creds = creds
+        self.client = OkamClient(creds)
+        self.data = OkamData()
+        self._lock = threading.Lock()
+        # Persistent P2P session: the camera keeps an internal session slot per
+        # client (max 4, shared with the app) and slots leak for a while after
+        # a socket closes. Reusing one session avoids exhausting the slots that
+        # previously starved polls (28s latencies) and commands (no frames).
+        self._session: OkamSession | None = None
+        self._last_activity: float = 0.0
+        self._poll_count = 0
+        self._heavy = False
+        self._force_heavy = False
+        self._onvif: OnvifPtzClient | None = None
+        self._ptz_stop_unsub = None
+        self.go2rtc_names: dict[str, str] = {}
+        self.go2rtc_enabled = False
+        self.platforms: list = []
+
+    @property
+    def is_coexist(self) -> bool:
+        """True when paired alongside the stock O-KAM app (ExUser / plaintext password)."""
+        return not bool(self.creds.user_id)
+
+    def _ensure_session(self) -> OkamSession:
+        if self._session is not None and (
+            time.monotonic() - self._last_activity > _SESSION_IDLE_TTL
+        ):
+            self._drop_session()
+        if self._session is None:
+            self._session = OkamSession(
+                self.creds, SessionConfig(request_timeout=2.5, retries=1)
+            )
+            self._session.__enter__()
+        return self._session
+
+    def _drop_session(self) -> None:
+        if self._session is not None:
+            try:
+                self._session.__exit__()
+            finally:
+                self._session = None
+
+    def _call(self, fn):
+        """Run fn(client, session) on the persistent session, reconnecting once."""
+        for attempt in (1, 2):
+            try:
+                session = self._ensure_session()
+                res = fn(self.client, session)
+                self._last_activity = time.monotonic()
+                return res
+            except OkamError:
+                self._drop_session()
+                if attempt == 2:
+                    raise
+
+    def _fill_poll(self, data: OkamData) -> None:
+        data.status = self._call(lambda client, s: client.get_status(s).raw)
+        if self.is_coexist or not self._heavy:
+            # Coexistence mode (ExUser 254) only permits get_status.cgi; light
+            # polls also skip heavy details to keep the 30s cadence fast.
+            data.camera_params = dict(self.data.camera_params)
+            data.light_on = self.data.light_on
+            data.siren_status = self.data.siren_status
+            data.whiteled = self.data.whiteled
+            data.tracking_enable = self.data.tracking_enable
+            data.wifi_rssi = self.data.wifi_rssi
+            return
+        try:
+            data.camera_params = self._call(
+                lambda client, s: client.get_camera_params(s))
+        except OkamError:
+            pass
+        try:
+            ls = self._call(lambda client, s: client.light_state(s))
+            data.light_on = ls.on
+            data.siren_status = ls.siren_status
+        except OkamError:
+            data.light_on = data.status.get("manual_light_status") == "1"
+        try:
+            data.whiteled = int(self._call(lambda client, s: client.request(
+                s, "get_whiteled_value.cgi", [], expect="whiteled")
+            ).get("whiteled", "100"))
+        except (OkamError, ValueError):
+            data.whiteled = 100
+        try:
+            data.tracking_enable = self._call(
+                lambda client, s: client.tracking_status(s)).get("enable", "0")
+        except OkamError:
+            pass
+        if data.status.get("haveWifi") != "0":
+            try:
+                rssi = self._call(lambda client, s: client.wifi_rssi(s))
+                data.wifi_rssi = rssi if rssi is not None else self.data.wifi_rssi
+            except OkamError:
+                data.wifi_rssi = self.data.wifi_rssi
+
+    def _poll(self) -> OkamData:
+        _LOGGER.debug("polling %s", self.creds.host)
+        self._poll_count += 1
+        # Heavy poll on first cycle, every 4th cycle, when explicitly requested
+        # (e.g. after Night Mode change), or while the siren is sounding so we
+        # detect the camera's ~10s auto-stop promptly.
+        self._heavy = (
+            self._force_heavy
+            or (self._poll_count % 4 == 1)
+            or (self.data.siren_status == "1")
+        )
+        self._force_heavy = False
+        data = OkamData()
+        with self._lock:
+            self._fill_poll(data)
+        data.ircut = data.camera_params.get("ircut", "0")
+        data.night_mode = data.camera_params.get("night_vision_mode", "0")
+        data.motion_armed = data.status.get("alarm_motion_armed", "0")
+        # adaptive polling: while the siren is sounding, poll fast so the
+        # switch flips promptly when the camera auto-stops it (~10s, vendor
+        # firmware). Otherwise normal 30s cadence.
+        fast = datetime.timedelta(seconds=3)
+        slow = datetime.timedelta(seconds=POLL_INTERVAL_SECONDS)
+        self.update_interval = fast if data.siren_status == "1" else slow
+        _LOGGER.debug(
+            "poll result for %s: light=%s whiteled=%s ircut=%s night=%s "
+            "tracking=%s motion=%s siren=%s cpu=%s",
+            self.creds.host, data.light_on, data.whiteled, data.ircut,
+            data.night_mode, data.tracking_enable, data.motion_armed,
+            data.siren_status, data.status.get("sys_cpu"),
+        )
+        return data
+
+    async def _async_update_data(self) -> OkamData:
+        try:
+            return await self.hass.async_add_executor_job(self._poll)
+        except OkamError as err:
+            raise UpdateFailed(f"O-KAM camera unreachable: {err}") from err
+
+    # -- command helpers for entities (run in executor) -----------------------
+
+    def run(self, fn) -> None:
+        """Run a client command on the persistent session (executor context)."""
+        with self._lock:
+            self._call(fn)
+
+    def close(self) -> None:
+        self.cancel_ptz_timer()
+        with self._lock:
+            self._drop_session()
+
+    def cancel_ptz_timer(self) -> None:
+        if self._ptz_stop_unsub is not None:
+            self._ptz_stop_unsub()
+            self._ptz_stop_unsub = None
+
+    def schedule_ptz_stop(self, delay: float, callback) -> None:
+        self.cancel_ptz_timer()
+
+        async def _run(_now) -> None:
+            self._ptz_stop_unsub = None
+            await callback()
+
+        self._ptz_stop_unsub = async_call_later(self.hass, delay, _run)
+
+    async def async_request_heavy_refresh(self) -> None:
+        """Force the next refresh to run a heavy poll (params + light/siren)."""
+        self._force_heavy = True
+        await self.async_request_refresh()
+
+    async def async_command(self, fn) -> None:
+        """Run a camera command from async context, with HA-friendly errors."""
+        try:
+            await self.hass.async_add_executor_job(self.run, fn)
+        except OkamError as err:
+            raise HomeAssistantError(f"O-KAM command failed: {err}") from err
+
+    def _onvif_client(self) -> OnvifPtzClient:
+        if self._onvif is None:
+            entry = self.config_entry
+            pwd = (
+                (entry.options.get(CONF_RTSP_PASSWORD) if entry else None)
+                or (entry.data.get(CONF_RTSP_PASSWORD) if entry else None)
+                or self.creds.owner_password
+                or DEFAULT_DEVICE_PASSWORD
+            )
+            self._onvif = OnvifPtzClient(self.creds.host, pwd)
+        return self._onvif
+
+    async def async_onvif_move(self, direction: str, speed: float = 0.5) -> None:
+        """Run ONVIF ContinuousMove (used in Keep-App coexistence mode)."""
+        try:
+            ok = await self.hass.async_add_executor_job(
+                self._onvif_client().move, direction, speed
+            )
+        except (OSError, RuntimeError) as err:
+            raise HomeAssistantError(f"ONVIF PTZ move failed: {err}") from err
+        if not ok:
+            raise HomeAssistantError("ONVIF PTZ move rejected by camera")
+
+    async def async_onvif_stop(self) -> None:
+        """Run ONVIF Stop (used in Keep-App coexistence mode)."""
+        try:
+            ok = await self.hass.async_add_executor_job(self._onvif_client().stop)
+        except (OSError, RuntimeError) as err:
+            raise HomeAssistantError(f"ONVIF PTZ stop failed: {err}") from err
+        if not ok:
+            raise HomeAssistantError("ONVIF PTZ stop rejected by camera")

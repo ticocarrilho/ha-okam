@@ -1,0 +1,323 @@
+"""The O-KAM Local integration."""
+
+from __future__ import annotations
+
+import datetime
+import logging
+import time
+
+from aiohttp import web
+from homeassistant.components.http import HomeAssistantView
+from homeassistant.config_entries import ConfigEntry, SOURCE_INTEGRATION_DISCOVERY
+from homeassistant.const import Platform
+from homeassistant.core import HomeAssistant, ServiceCall
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import (
+    config_validation as cv,
+    discovery_flow,
+    entity_registry as er,
+)
+from homeassistant.helpers.event import async_track_time_interval
+import voluptuous as vol
+
+from .const import (
+    CONF_DEVICE_PASSWORD,
+    CONF_HOST,
+    CONF_LOGIN_TOKEN,
+    CONF_OWNER_PASSWORD,
+    CONF_RTSP_PASSWORD,
+    CONF_USER_ID,
+    CONF_VUID,
+    DOMAIN,
+)
+from .coordinator import OkamCoordinator
+from .okam.discovery import discover
+from .okam.session import Credentials
+
+PLATFORMS = [
+    Platform.CAMERA,
+    Platform.LIGHT,
+    Platform.SWITCH,
+    Platform.SELECT,
+    Platform.BUTTON,
+    Platform.SENSOR,
+]
+COEXIST_PLATFORMS = [
+    Platform.CAMERA,
+    Platform.BUTTON,
+    Platform.SENSOR,
+]
+_COEXIST_BUTTON_SUFFIXES = ("_ptz_up", "_ptz_down", "_ptz_left", "_ptz_right", "_ptz_stop")
+
+_LOGGER = logging.getLogger(__name__)
+
+# Short-lived in-memory store for full-screen QR SVG pages: token -> (svg_bytes, expires_at)
+QR_STORE: dict[str, tuple[bytes, float]] = {}
+_QR_TTL_SECONDS = 1800.0
+
+
+def ensure_qr_view(hass: HomeAssistant) -> None:
+    """Register the full-screen QR HTTP view once (safe before first config entry)."""
+    if not hass.data.get("_okam_qr_view_registered"):
+        hass.http.register_view(OkamQrView())
+        hass.data["_okam_qr_view_registered"] = True
+
+
+def store_qr_svg(token: str, svg_bytes: bytes) -> str:
+    """Store a QR SVG temporarily in memory and return its local HA URL."""
+    now = time.monotonic()
+    for k, (_svg, exp) in list(QR_STORE.items()):
+        if exp < now:
+            QR_STORE.pop(k, None)
+    QR_STORE[token] = (svg_bytes, now + _QR_TTL_SECONDS)
+    return f"/api/{DOMAIN}/qr/{token}"
+
+
+class OkamQrView(HomeAssistantView):
+    """Serve a full-screen, high-contrast QR page for easy camera scanning."""
+
+    url = f"/api/{DOMAIN}/qr/{{token}}"
+    name = f"api:{DOMAIN}:qr"
+    requires_auth = False
+
+    async def get(self, request: web.Request, token: str) -> web.Response:
+        clean = token.strip().strip("`").strip()
+        entry = QR_STORE.get(clean)
+        if entry is None or entry[1] < time.monotonic():
+            _LOGGER.warning(
+                "QR view miss for token=%r (stored=%d)", clean, len(QR_STORE)
+            )
+            QR_STORE.pop(clean, None)
+            return web.Response(status=404, text="QR code expired. Generate a new one in Home Assistant.")
+        svg_text = entry[0].decode("utf-8")
+        html = (
+            "<!doctype html><html><head>"
+            "<meta charset='utf-8'>"
+            "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+            "<title>O-KAM WiFi QR Code</title>"
+            "<style>"
+            "*{box-sizing:border-box;}"
+            "html,body{margin:0;padding:16px;min-height:100vh;background:#fff;"
+            "display:flex;flex-direction:column;align-items:center;justify-content:center;"
+            "font-family:system-ui,sans-serif;color:#111;}"
+            ".qr{width:min(78vw,68vh,480px);height:min(78vw,68vh,480px);background:#fff;padding:12px;}"
+            ".qr svg{width:100%;height:100%;display:block;}"
+            "p{margin:16px 0 0;max-width:420px;font-size:15px;line-height:1.4;text-align:center;}"
+            "</style></head><body>"
+            f"<div class='qr'>{svg_text}</div>"
+            "<p>Hold 15-25 cm in front of the camera lens until it chimes and says Wireless connected, then return to Home Assistant.</p>"
+            "</body></html>"
+        )
+        return web.Response(text=html, content_type="text/html")
+
+ATTR_DIRECTION = "direction"
+ATTR_SPEED = "speed"
+ATTR_ONESTEP = "onestep"
+ATTR_PRESET = "preset"
+ATTR_AXIS = "axis"
+ATTR_ENABLE = "enable"
+
+PTZ_MOVE_SCHEMA = cv.make_entity_service_schema(
+    {
+        vol.Required(ATTR_DIRECTION): vol.In(["up", "down", "left", "right"]),
+        vol.Optional(ATTR_SPEED, default=10): vol.All(
+            vol.Coerce(int), vol.Range(min=1, max=10)
+        ),
+        vol.Optional(ATTR_ONESTEP, default=False): cv.boolean,
+    }
+)
+PTZ_STOP_SCHEMA = cv.make_entity_service_schema(
+    {vol.Optional(ATTR_DIRECTION, default="up"): vol.In(["up", "down", "left", "right"])}
+)
+PRESET_SCHEMA = cv.make_entity_service_schema(
+    {vol.Required(ATTR_PRESET): vol.All(vol.Coerce(int), vol.Range(min=1, max=5))}
+)
+PATROL_SCHEMA = cv.make_entity_service_schema(
+    {
+        vol.Required(ATTR_AXIS): vol.In(["horizontal", "vertical"]),
+        vol.Required(ATTR_ENABLE): cv.boolean,
+    }
+)
+CENTER_SCHEMA = cv.make_entity_service_schema({})
+
+
+def _coordinator_for(hass: HomeAssistant, call: ServiceCall) -> OkamCoordinator:
+    """Resolve the coordinator that owns the targeted entity."""
+    entity_ids = call.data.get("entity_id") or []
+    if isinstance(entity_ids, str):
+        entity_ids = [entity_ids]
+    if not entity_ids:
+        raise HomeAssistantError("No entity targeted for the O-KAM service")
+    registry = er.async_get(hass)
+    entry = registry.async_get(entity_ids[0])
+    if entry is None or entry.config_entry_id is None:
+        raise HomeAssistantError(f"Unknown O-KAM entity: {entity_ids[0]}")
+    config_entry = hass.config_entries.async_get_entry(entry.config_entry_id)
+    if config_entry is None:
+        raise HomeAssistantError(f"Config entry missing for {entity_ids[0]}")
+    coordinator = config_entry.runtime_data
+    if not isinstance(coordinator, OkamCoordinator):
+        raise HomeAssistantError(f"Entity {entity_ids[0]} is not an O-KAM camera")
+    return coordinator
+
+
+async def async_setup(hass: HomeAssistant, config: dict) -> bool:
+    """Register the O-KAM services."""
+
+    async def handle_ptz_move(call: ServiceCall) -> None:
+        coordinator = _coordinator_for(hass, call)
+        direction = call.data[ATTR_DIRECTION]
+        speed = call.data[ATTR_SPEED]
+        onestep = call.data[ATTR_ONESTEP]
+        if coordinator.is_coexist:
+            await coordinator.async_onvif_move(direction, speed=max(0.1, speed / 10.0))
+            return
+        await coordinator.async_command(lambda client, session: client.ptz_move(
+            session, direction, speed, onestep=onestep))
+
+    async def handle_ptz_stop(call: ServiceCall) -> None:
+        coordinator = _coordinator_for(hass, call)
+        if coordinator.is_coexist:
+            await coordinator.async_onvif_stop()
+            return
+        direction = call.data[ATTR_DIRECTION]
+        await coordinator.async_command(lambda client, session: client.ptz_stop(
+            session, direction))
+
+    async def handle_preset(call: ServiceCall) -> None:
+        coordinator = _coordinator_for(hass, call)
+        if coordinator.is_coexist:
+            raise HomeAssistantError(
+                "Presets require Full Local mode (not available in Keep O-KAM App mode)."
+            )
+        action = "goto" if call.service == "preset_goto" else "set"
+        preset = call.data[ATTR_PRESET]
+        await coordinator.async_command(lambda client, session: client.preset(
+            session, action, preset))
+
+    async def handle_patrol(call: ServiceCall) -> None:
+        coordinator = _coordinator_for(hass, call)
+        if coordinator.is_coexist:
+            raise HomeAssistantError(
+                "Patrol requires Full Local mode (not available in Keep O-KAM App mode)."
+            )
+        axis = call.data[ATTR_AXIS]
+        enable = call.data[ATTR_ENABLE]
+        await coordinator.async_command(lambda client, session: client.patrol(
+            session, axis, enable))
+
+    async def handle_center(call: ServiceCall) -> None:
+        coordinator = _coordinator_for(hass, call)
+        if coordinator.is_coexist:
+            raise HomeAssistantError(
+                "Center/calibrate requires Full Local mode (not available in Keep O-KAM App mode)."
+            )
+        await coordinator.async_command(lambda client, session: client.ptz_center(session))
+
+    ensure_qr_view(hass)
+
+    hass.services.async_register(
+        DOMAIN, "ptz_move", handle_ptz_move, schema=PTZ_MOVE_SCHEMA
+    )
+    hass.services.async_register(
+        DOMAIN, "ptz_stop", handle_ptz_stop, schema=PTZ_STOP_SCHEMA
+    )
+    hass.services.async_register(
+        DOMAIN, "preset_goto", handle_preset, schema=PRESET_SCHEMA
+    )
+    hass.services.async_register(
+        DOMAIN, "preset_set", handle_preset, schema=PRESET_SCHEMA
+    )
+    hass.services.async_register(
+        DOMAIN, "patrol", handle_patrol, schema=PATROL_SCHEMA
+    )
+    hass.services.async_register(
+        DOMAIN, "center", handle_center, schema=CENTER_SCHEMA
+    )
+
+    async def _async_discover_cameras(_now=None) -> None:
+        try:
+            found = await hass.async_add_executor_job(discover, 2.0)
+        except OSError as err:
+            _LOGGER.debug("LAN discovery scan failed: %s", err)
+            return
+        configured = {
+            entry.data.get(CONF_HOST)
+            for entry in hass.config_entries.async_entries(DOMAIN)
+        }
+        for host in found:
+            if host in configured:
+                continue
+            discovery_flow.async_create_flow(
+                hass,
+                DOMAIN,
+                context={"source": SOURCE_INTEGRATION_DISCOVERY},
+                data={CONF_HOST: host},
+            )
+
+    hass.async_create_task(_async_discover_cameras())
+    async_track_time_interval(
+        hass, _async_discover_cameras, datetime.timedelta(minutes=15)
+    )
+    return True
+
+
+async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    user_id = entry.data[CONF_USER_ID]
+    is_coexist = not bool(user_id)
+    owner_password = (
+        entry.options.get(CONF_RTSP_PASSWORD)
+        or entry.data[CONF_OWNER_PASSWORD]
+        if is_coexist
+        else entry.data[CONF_OWNER_PASSWORD]
+    )
+    creds = Credentials(
+        host=entry.data[CONF_HOST],
+        owner_password=owner_password,
+        user_id=user_id,
+        login_token=(
+            entry.options.get(CONF_LOGIN_TOKEN)
+            or entry.data.get(CONF_LOGIN_TOKEN, "")
+        ),
+        device_password=entry.data.get(CONF_DEVICE_PASSWORD, "888888"),
+        vuid=entry.data.get(CONF_VUID, ""),
+    )
+    coordinator = OkamCoordinator(hass, entry, creds)
+    await coordinator.async_config_entry_first_refresh()
+
+    entry.runtime_data = coordinator
+    entry.async_on_unload(entry.add_update_listener(_async_update_listener))
+
+    platforms = COEXIST_PLATFORMS if coordinator.is_coexist else PLATFORMS
+    coordinator.platforms = list(platforms)
+    if coordinator.is_coexist:
+        # Remove stale full-local entities if this entry switched from full-local
+        # to Keep-App coexistence mode so the device page has no ghost entities.
+        reg = er.async_get(hass)
+        for ent in er.async_entries_for_config_entry(reg, entry.entry_id):
+            keep = (
+                ent.domain == "camera"
+                or (ent.domain == "sensor" and not ent.unique_id.endswith("_wifi_rssi"))
+                or (
+                    ent.domain == "button"
+                    and ent.unique_id.endswith(_COEXIST_BUTTON_SUFFIXES)
+                )
+            )
+            if not keep:
+                reg.async_remove(ent.entity_id)
+    await hass.config_entries.async_forward_entry_setups(entry, platforms)
+    return True
+
+
+async def _async_update_listener(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Reload integration when options (e.g. RTSP password or go2rtc URL) change."""
+    await hass.config_entries.async_reload(entry.entry_id)
+
+
+async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    coordinator: OkamCoordinator = entry.runtime_data
+    platforms = coordinator.platforms or PLATFORMS
+    unload_ok = await hass.config_entries.async_unload_platforms(entry, platforms)
+    if unload_ok:
+        await hass.async_add_executor_job(coordinator.close)
+    return unload_ok

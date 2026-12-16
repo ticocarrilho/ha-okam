@@ -1,0 +1,79 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <clipPath id="badge-clip">
+      <circle cx="376" cy="148" r="52" />
+    </clipPath>
+  </defs>
+
+  <!-- Rounded House Silhouette (Light Mode Navy Blue) -->
+  <path
+    d="M 242 83
+       Q 256 72 270 83
+       L 420 202
+       C 438 216 436 236 416 236
+       L 390 236
+       L 390 404
+       Q 390 436 358 436
+       L 154 436
+       Q 122 436 122 404
+       L 122 236
+       L 96 236
+       C 76 236 74 216 92 202
+       Z"
+    fill="#1D4ED8"
+  />
+
+  <!-- Camera Lens -->
+  <g>
+    <circle cx="256" cy="288" r="104" fill="#FFFFFF" />
+    <circle cx="256" cy="288" r="88" fill="#0F2C59" />
+    <circle cx="256" cy="288" r="68" fill="#38BDF8" />
+    <circle cx="256" cy="288" r="33" fill="#0F2C59" />
+    <!-- Lens Glint -->
+    <path
+      d="M 208 281 A 48 48 0 0 1 249 240"
+      fill="none"
+      stroke="#FFFFFF"
+      stroke-width="9"
+      stroke-linecap="round"
+    />
+    <!-- Pupil Highlight -->
+    <circle cx="242" cy="274" r="11" fill="#FFFFFF" />
+  </g>
+
+  <!-- Cloud-Free Badge (Top Right) -->
+  <g>
+    <circle cx="376" cy="148" r="64" fill="#1D4ED8" />
+    <circle cx="376" cy="148" r="52" fill="#FFFFFF" />
+    <!-- Solid Cloud -->
+    <path
+      d="M 351 168
+         A 14 14 0 0 1 352 141
+         A 21 21 0 0 1 393 141
+         A 14 14 0 0 1 397 168
+         Z"
+      fill="#0F2C59"
+    />
+    <!-- Diagonal Slash with White Knockout -->
+    <g clip-path="url(#badge-clip)">
+      <line
+        x1="334"
+        y1="190"
+        x2="418"
+        y2="106"
+        stroke="#FFFFFF"
+        stroke-width="18"
+        stroke-linecap="round"
+      />
+      <line
+        x1="334"
+        y1="190"
+        x2="418"
+        y2="106"
+        stroke="#DC2626"
+        stroke-width="11"
+        stroke-linecap="round"
+      />
+    </g>
+  </g>
+</svg>

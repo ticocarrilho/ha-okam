@@ -1,0 +1,68 @@
+# AGENTS.md - guidance for AI agents working in this repository
+
+This project controls real cameras over a custom protocol. The rules below exist because
+several of them were learned the hard way (a batched probe once factory-reset a camera).
+
+## Hard rules
+
+1. **Credentials never in code or commits.** Device passwords, tokens, API keys, and captured
+   traffic stay in user-managed files or runtime config. The public repo must contain no real
+   IPs, MACs, UIDs, keys, or captures. Sanitize before anything leaves the machine.
+2. **Destructive commands are never batched and never run without explicit human approval.**
+   The forbidden-without-approval list: `reboot.cgi`, `restore_factory.cgi`, `set_formatsd.cgi`,
+   `into_factory_mode.cgi`, `upgrade_firmware.cgi`, `upgrade_htmls.cgi`, `set_ipc_binding_info.cgi`
+   (on cameras not designated for it), `set_users.cgi` (on cameras not designated for it),
+   `set_wifi.cgi`, `set_network.cgi`, `set_mqtt_iot_cfg.cgi`, and `trans_cmd_string.cgi?cmd=4117`
+   (deletes `/system/param/vuid*` and `factory.ini`).
+3. **Never test against a camera you do not own or lack explicit permission to control.**
+   Protocol experiments can alter device state; assume every camera is someone's production
+   device. Keep a full flash backup before risky experiments on any camera.
+4. **Verify before claiming.** Every protocol statement in `docs/protocol/` must have been
+   executed live. Unverified items belong in `docs/protocol/research.md`, explicitly marked.
+   "It returned ok" is not verification for *motor* commands - these cameras ack generic ok for
+   actions they silently ignore. Physical confirmation or a state readback is required.
+
+## Protocol rules (learned, encoded here so agents don't re-learn)
+
+5. **CGI auth shape & trailing `&`:** `loginuse=admin&loginpas=<owner_password>&user=admin&pwd=888888&userId=<uid>&`.
+   The `pwd` field must be the device P2P password (`888888` factory default), NOT the owner
+   password - motor CGIs silently no-op otherwise while returning generic `ok`. Every CGI query
+   string MUST end with a trailing `&` (firmware `0x432fcc` fails with `"not find &"` otherwise).
+   Also in `decoder_control.cgi`, `onestep` is strictly required (`0x4157f8` silently skips
+   `SendMotoCmd` without it) and `motor_speed` is ignored.
+   In `set_ipc_binding_info.cgi`, `"security"` MUST be present (hardcoded `"0"*32` is fine;
+   omitting it fails `0x43dce4`).
+6. **Responses fragment and duplicate.** CGI responses arrive across multiple UDP frames and are
+   duplicated 2-7x, out of order. Parse by content, never by order. Match request-to-response by
+   sequence number only when the frame layout has been confirmed for that endpoint.
+7. **Telnet streams stall around 4 MB per write.** Transfers from the camera over telnet must be
+   chunked (512 KB or less per `dd | base64`).
+8. **The stock app stomps camera-side alarm config on every connect** (`set_alarm` with its own
+   saved values). Anything the integration asserts may be overwritten by an app session.
+9. **Two different factory resets:** P2P software `restore_factory.cgi` (`0x43b624`) keeps WiFi;
+   hardware button reset (and the separate HTTP `cgicontrol.c` handler `0x4159d0`) wipes WiFi too.
+   Never assume which one a user did.
+10. **RTSP/ONVIF unlock & `DualAuthentication=2`:** after factory reset, `system.ini` offsets
+    `0xf8e`/`0xf8f` are `0`. Unlocking RTSP (`10554`/`10555`) + ONVIF (`10080`) without reboot
+    requires 3 `set_users.cgi` calls (`OwnerUser`/`OwnerPwd`, then `ExUser`/`ExPwd`/`ExUserSwitch=1`
+    twice). Once `DualAuthentication=2` is active, every session MUST call `eye4_authentication.cgi`
+    (`login_token`) or privileged CGIs return `result=-2`.
+11. **Cloud-free QR WiFi provisioning:** use the `"RS"` ("Old App") JSON shape
+    `{"BS":"","RS":"<SSID>","P":"<PWD>","U":"<uid>"}` with NO `"A"` key. Including `"A"` sets
+    `area != 0`, which triggers a vendor cloud bind report and a 120s `BindTimeoutCheckPth` timer
+    that wipes WiFi & password if the cloud does not finish binding.
+12. **Stock-app coexistence (`ExUser` code `254`):** with the O-KAM app's *Plaintext password*
+    enabled, sending `loginpas=<ExPwd>` with omitted/empty `userId` authenticates as `ExUser`
+    (`254`), unlocking `get_status.cgi`, RTSP, and local ONVIF `10080` PTZ (`ContinuousMove`/`Stop`)
+    without killing the stock app.
+13. **Testing etiquette:** never test with Siren unprompted; use Spotlight or PTZ for live tests.
+    The integration domain is `okam_local` (`custom_components/okam_local/`).
+
+## Workflow
+
+14. Update `docs/protocol/research.md` (not scattered files) with open questions, and move items
+    out of it only when live-verified.
+15. New protocol discoveries go to `docs/protocol/cgi-reference.md` with a "verified on"
+    note (firmware version + date).
+16. **Config flow texts must be mobile-friendly**: short sentences, one decision per screen,
+    instructions as short bullet lists (users run this on phones).

@@ -1,0 +1,80 @@
+# Adding your camera to Frigate / a DVR (RTSP guide)
+
+These cameras expose **one RTSP server per lens**, starting on port `10554` (`10554` for a
+single-lens camera; `10554`, `10555`, `10556`... on multi-lens models). O-KAM Local auto-detects
+how many lenses your camera has. This works with the stock app too, and everything below is fully
+local and pairs with this integration.
+
+## The streams
+
+| Lens | Port | Main stream (record) | Sub stream (detect) |
+|---|---|---|---|
+| Lens 1 (main / PTZ lens) | `10554` | `rtsp://<user>:<pass>@<ip>:10554/tcp/av0_0` | `rtsp://<user>:<pass>@<ip>:10554/tcp/av0_1` |
+| Lens 2 (multi-lens models, e.g. fixed lens) | `10555` | `rtsp://<user>:<pass>@<ip>:10555/tcp/av0_0` | `rtsp://<user>:<pass>@<ip>:10555/tcp/av0_1` |
+| Lens 3+ (3+ lens models) | `10556+` | `rtsp://<user>:<pass>@<ip>:10556/tcp/av0_0` | `rtsp://<user>:<pass>@<ip>:10556/tcp/av0_1` |
+
+- **User:** `admin`
+- **Password:** the camera's web password. Factory default is `888888` (vendor default).
+  If the camera was set up with the app and the password was changed, it is the `WebPwd`
+  value from the camera's params.
+- **Main stream:** high resolution (H.264, ~1024 kbps) - use for recording.
+- **Sub stream:** low resolution (~384 kbps) - use for motion detection; cheaper to decode,
+  better latency.
+
+## Quick sanity check (no DVR needed)
+
+Open the URL in VLC: Media → Open Network Stream → paste the rtsp URL. If you see video,
+you are good. Do this once per lens so you know which port shows which view.
+
+## Frigate config
+
+Each lens is added as its own Frigate camera (single-lens cameras only need the first block on port `10554`; multi-lens cameras add `10555`, `10556`, etc.):
+
+```yaml
+cameras:
+  ptz_lens:                  # the lens that pans/tilts (port 10554)
+    ffmpeg:
+      inputs:
+        - path: rtsp://admin:888888@CAMERA_IP:10554/tcp/av0_0
+          roles: [record]
+        - path: rtsp://admin:888888@CAMERA_IP:10554/tcp/av0_1
+          roles: [detect]
+    detect:
+      enabled: true
+      width: 640
+      height: 360
+      fps: 5
+
+  fixed_lens:                # the fixed lens (port 10555)
+    ffmpeg:
+      inputs:
+        - path: rtsp://admin:888888@CAMERA_IP:10555/tcp/av0_0
+          roles: [record]
+        - path: rtsp://admin:888888@CAMERA_IP:10555/tcp/av0_1
+          roles: [detect]
+    detect:
+      enabled: true
+      width: 640
+      height: 360
+      fps: 5
+```
+
+Adjust `detect` width/height/fps to your taste; the sub stream is 640x360 by default on this
+firmware. Keep detection on the sub stream and recording on the main stream.
+
+## PTZ + Frigate autotracking (ONVIF)
+
+ONVIF (TCP port `10080`) is unlocked automatically when you adopt a camera through this
+integration, or on demand via the **Enable RTSP / ONVIF** button in the device's **Diagnostic**
+card (disabled by default; no reboot required). Once enabled, Frigate can connect to ONVIF (`admin` + your RTSP
+password) for native PTZ control and **autotracking** on the PTZ lens.
+
+Note: on tested firmware (`ZH161.8.53.31`), ONVIF `ContinuousMove` works, while `RelativeMove`
+and `AbsoluteMove` are non-functional stubs - configure Frigate autotracking to use continuous
+move mode.
+
+## Other DVRs
+
+Any NVR/DVR that accepts RTSP (Synology, Blue Iris, ZoneMinder, go2rtc...) works the same way:
+add the URLs above with the tcp transport hint if your DVR supports it
+(`rtsp_transport: tcp` in Frigate/go2rtc avoids UDP packet loss artifacts).

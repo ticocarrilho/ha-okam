@@ -1,0 +1,116 @@
+ptz_move:
+  name: PTZ move
+  description: Start a continuous PTZ move (or a single step) on an O-KAM camera.
+  target:
+    entity:
+      integration: okam_local
+  fields:
+    direction:
+      name: Direction
+      description: Direction of the move.
+      required: true
+      example: "left"
+      selector:
+        select:
+          options:
+            - "up"
+            - "down"
+            - "left"
+            - "right"
+    speed:
+      name: Speed
+      description: Motor speed 1-10 (10 is fastest).
+      default: 10
+      selector:
+        number:
+          min: 1
+          max: 10
+          step: 1
+    onestep:
+      name: Single step
+      description: Move one step only, then auto-stop.
+      default: false
+      selector:
+        boolean:
+
+ptz_stop:
+  name: PTZ stop
+  description: Stop a PTZ move on an O-KAM camera.
+  target:
+    entity:
+      integration: okam_local
+  fields:
+    direction:
+      name: Direction
+      description: Direction to stop (matches the move that was started).
+      required: true
+      example: "left"
+      selector:
+        select:
+          options:
+            - "up"
+            - "down"
+            - "left"
+            - "right"
+
+preset_goto:
+  name: Goto preset
+  description: Move the camera to a stored preset position.
+  target:
+    entity:
+      integration: okam_local
+  fields:
+    preset:
+      name: Preset
+      description: Preset number 1-5 (must be set first).
+      required: true
+      selector:
+        number:
+          min: 1
+          max: 5
+          step: 1
+
+preset_set:
+  name: Set preset
+  description: Store the camera's current position as a preset.
+  target:
+    entity:
+      integration: okam_local
+  fields:
+    preset:
+      name: Preset
+      description: Preset number 1-5.
+      required: true
+      selector:
+        number:
+          min: 1
+          max: 5
+          step: 1
+
+patrol:
+  name: Patrol
+  description: Start or stop a patrol sweep.
+  target:
+    entity:
+      integration: okam_local
+  fields:
+    axis:
+      name: Axis
+      required: true
+      selector:
+        select:
+          options:
+            - "horizontal"
+            - "vertical"
+    enable:
+      name: Enable
+      required: true
+      selector:
+        boolean:
+
+center:
+  name: Center / calibrate
+  description: Run the camera's centering/calibration routine.
+  target:
+    entity:
+      integration: okam_local

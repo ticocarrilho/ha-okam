@@ -1,0 +1,150 @@
+{
+  "config": {
+    "flow_title": "O-KAM Camera ({host})",
+    "step": {
+      "discovery_confirm": {
+        "title": "Set up discovered O-KAM camera",
+        "description": "Found an O-KAM / EVERSECU camera at **{host}**. Tap Submit to check its state and set it up."
+      },
+      "user": {
+        "title": "Add an O-KAM camera",
+        "description": "Pick a camera found on your home network, enter its IP address manually, or set up a camera that is not on WiFi yet.",
+        "data": {
+          "host": "Camera"
+        }
+      },
+      "manual": {
+        "title": "Enter camera IP address",
+        "description": "Enter the camera's IP address (for example `192.168.1.50`).",
+        "data": {
+          "host": "Camera IP address"
+        }
+      },
+      "adopt_unbound": {
+        "title": "Set up this camera",
+        "description": "Camera at **{host}** is ready for local setup. Home Assistant will create private local credentials and enable live video automatically.",
+        "data": {
+          "name": "Camera name",
+          "rtsp_password": "RTSP stream password"
+        },
+        "data_description": {
+          "rtsp_password": "Leave 888888 for the default, or set a custom stream password."
+        }
+      },
+      "owned_choice": {
+        "title": "Camera is paired to the O-KAM app",
+        "description": "Choose how to connect this camera:\n\n- **Keep O-KAM app + all HA controls**: 1-time O-KAM login extracts local credentials once (never saved), then runs 100% locally with every control while keeping the app.\n- **Keep O-KAM app + HA (no login)**: live video and pan/tilt only (no spotlight, siren, night mode, presets, or tracking).\n- **Go fully local**: removes cloud/app access and unlocks all controls.",
+        "data": {
+          "mode": "Setup mode"
+        }
+      },
+      "keep_app_cloud": {
+        "title": "1-time O-KAM login (full local controls)",
+        "description": "Sign in to O-KAM **once** to import local credentials for **{host}**.\n\n- Your O-KAM password is **never saved**.\n- Home Assistant automatically detects or enables live video (RTSP/ONVIF).\n- After setup, everything runs 100% locally while the O-KAM app keeps working.",
+        "data": {
+          "cloud_account": "O-KAM email or username",
+          "cloud_password": "O-KAM password (used once, never saved)",
+          "name": "Camera name (optional)",
+          "rtsp_password": "RTSP stream password (optional)"
+        },
+        "data_description": {
+          "name": "Leave blank to use the camera's name from O-KAM.",
+          "rtsp_password": "Leave blank to auto-detect (or enable with default 888888)."
+        }
+      },
+      "keep_app": {
+        "title": "Keep O-KAM app + Home Assistant",
+        "description": "Enable the local password in the O-KAM app first:\n\n1. Open the camera -> gear icon -> **Device Settings**\n2. Tap **Plaintext password settings**\n3. Turn **Enable clear text password** ON\n4. Enter a password (min 8 characters) -> tap **Submit**\n\nThen enter that same password below.",
+        "data": {
+          "name": "Camera name",
+          "rtsp_password": "Local password you set in the O-KAM app"
+        }
+      },
+      "owned_local_instructions": {
+        "title": "Go fully local",
+        "description": "Open the O-KAM app one last time:\n\n1. Open camera settings -> tap **Delete Device**\n2. **Do not** hold the physical reset button on the camera (that erases WiFi)\n3. Wait ~15 seconds, then tap **Submit** below\n\n*Note: the O-KAM app will no longer control this camera.*",
+        "data": {}
+      },
+      "have_creds": {
+        "title": "Advanced: enter existing credentials",
+        "description": "Only needed when restoring credentials from another tool or backup. Most users should use the other options.",
+        "data": {
+          "name": "Camera name",
+          "owner_password": "Owner password",
+          "user_id": "Local account ID",
+          "login_token": "Login token (optional)",
+          "vuid": "Camera serial / VUID (optional)",
+          "rtsp_password": "RTSP stream password (default 888888)"
+        }
+      },
+      "not_found": {
+        "title": "Camera not on WiFi yet",
+        "description": "Choose how to connect this camera to your WiFi:",
+        "data": {
+          "path": "Setup path"
+        }
+      },
+      "stock_app_instructions": {
+        "title": "Set up in the O-KAM app first",
+        "description": "1. Open the O-KAM app and connect the camera to WiFi.\n2. Once it is online in the app, tap **Submit** below to scan your network and pick the camera."
+      },
+      "qr_experimental": {
+        "title": "Fully local WiFi setup (QR code)",
+        "description": "Enter your **2.4 GHz** WiFi details (5 GHz is not supported). Make sure the camera is in pairing mode (hold its physical reset button if it was paired before).",
+        "data": {
+          "wifi_ssid": "2.4 GHz WiFi name (SSID)",
+          "wifi_password": "WiFi password (leave blank for open WiFi)"
+        }
+      },
+      "qr_show": {
+        "title": "Show this QR code to the camera",
+        "description": "![WiFi QR code]({qr_image})\n\n1. Turn screen brightness up and hold the QR 15-25 cm in front of the lens.\n2. Wait for the chime and **Wireless connected**, then wait ~15 seconds.\n3. Tap **Submit** below.\n\n*QR too small? Copy and open this link in a new browser tab:*\n```text\n{qr_url}\n```",
+        "data": {
+          "next_step": "Next step"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Could not reach the camera. Check that it is powered on and on the same network.",
+      "adopt_failed": "Setup failed - the camera did not accept the new credentials. Try again or power-cycle the camera.",
+      "auth_failed": "The camera rejected that password. Double-check that Enable clear text password is ON and you tapped Submit in the O-KAM app.",
+      "still_owned": "The camera is still paired to the O-KAM app. Tap Delete Device in the app, wait ~15 seconds, and try again.",
+      "invalid_ssid": "Enter a valid WiFi network name.",
+      "invalid_url": "Enter a full URL starting with http:// or https:// (or leave blank).",
+      "qr_not_found_yet": "Camera not found on the network yet. Wait ~15s after 'Wireless connected' and retry, or check that you used 2.4 GHz WiFi. On Docker/VLANs, pick 'Enter camera IP manually' above.",
+      "cloud_user_not_found": "No O-KAM account found with that email or username.",
+      "cloud_auth_failed": "Wrong O-KAM password (or temporary login lock after repeated failures - wait a few minutes before retrying).",
+      "cloud_connect_failed": "Could not reach the O-KAM cloud service. Check Home Assistant's internet connection and try again.",
+      "cloud_camera_not_matched": "Signed in, but none of the cameras on this O-KAM account matched that IP address. Check that you picked the right camera."
+    },
+    "abort": {
+      "already_configured": "This camera is already configured.",
+      "already_in_progress": "Setup for this camera is already in progress.",
+      "reconfigured": "Camera settings updated and reloaded."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Configure O-KAM camera",
+        "description": "Leave **External go2rtc URL** blank to use Home Assistant's built-in video stream. Enter your go2rtc URL (for example `http://127.0.0.1:1984`) only if you run an external go2rtc instance. Saving reloads the camera automatically.",
+        "data": {
+          "rtsp_password": "RTSP / local password",
+          "go2rtc_url": "External go2rtc URL",
+          "login_token": "Login token"
+        },
+        "data_description": {
+          "rtsp_password": "Default is 888888 in Full Local mode, or your Plaintext password in Keep App mode.",
+          "go2rtc_url": "Optional (e.g. http://127.0.0.1:1984). Leave blank to use HA's built-in stream.",
+          "login_token": "Advanced - filled automatically during setup. Leave unchanged unless restoring."
+        }
+      }
+    }
+  },
+  "issues": {
+    "go2rtc_recommended": {
+      "title": "O-KAM camera: could not reach configured go2rtc URL",
+      "description": "Home Assistant could not connect to the External go2rtc URL you set in Configure, so it fell back to the built-in stream. Check your go2rtc URL in Configure, or clear it to use the built-in stream."
+    }
+  }
+}

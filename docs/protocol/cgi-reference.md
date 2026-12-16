@@ -1,0 +1,140 @@
+# O-KAM / EVERSECU (VStarCam ZH-firmware) Local API Reference
+
+Camera under test: EVERSECU dual-lens (fixed + PTZ), `VE680XXXXXXRDIC`, firmware `ZH161.8.53.31`,
+CPU Ingenic T23-N, app O-KAM Pro (`com.okampro.oksmart`). Everything below was verified live
+against the real device on 2026-12-14 unless marked otherwise.
+
+## Transport
+
+- **P2P control channel**: UDP. Discovery to port 32108 (`f1 30 00 00` encrypted); camera replies
+  from an ephemeral port (17445/31822/21681... - any port works as peer). Frames are XOR-ciphered
+  with the static `vstarcam2019` key + substitution table (documented by Brown Fine Security, MIT;
+  implementation in `custom_components/okam_local/okam/cipher.py`).
+- Control requests are HTTP-in-frames: `f1 d0 <len> d1 00 <seq> 01 0a <...> <GET /....cgi?...>`.
+  CGI responses may fragment across multiple frames and are duplicated 2-7x; match by content, not order.
+- Media/keepalive frame types seen: `f1 41` (discovery ack), `f1 42/f1 43` (channel ready),
+  `f1 e0` (alive), `f1 d1` (frame ack).
+- **CGI auth**: `loginuse=admin&loginpas=<owner_password>&user=admin&pwd=888888&userId=<uid>&`
+  - `pwd=888888` (device P2P password) is REQUIRED for motor CGIs; with the owner password in
+  `pwd`, motor commands return generic `ok` but do nothing. `vuid` field is optional.
+- `eye4_authentication.cgi?loginAccount=<uid>&loginToken=<token>` unlocks the full session;
+  `result= 0; eye4_auth=1;` on success. **Required** once `DualAuthentication=2` (`ExUserSwitch=1`)
+  is active - otherwise privileged CGIs (`trans_cmd_string.cgi`, `get_rtsp.cgi`, `get_onvif.cgi`)
+  return `result=-2` (live-verified 2026-12-14 on `ZH161.8.53.31`).
+- **QR WiFi provisioning (live-verified 2026-12-15 on `ZH161.8.53.31`)**:
+  In add-mode (factory-reset or unpaired, requires `/system/param/vuid.ini`), `parseQrcodeWifiInfoCjson` parses a plain JSON string (no base64/XOR; all values must be JSON strings):
+  - **Cloud-free "Old App" format (`type=1`, `flag=0xf`)**: `{"BS":"","RS":"<SSID>","P":"<PASSWORD>","U":"<user_id>"}` - keeps `area=0` (offset `3986`), which **skips** the vendor cloud AppBind call and the 120-second `BindTimeoutCheckPth` WiFi-wipe timer. Camera chimes, says "Wireless connected", and stays unbound on the LAN ready for local adoption.
+  - **"New App" format (`type=2`, `flag=0xf`)**: `{"BS":"","S":"<SSID>","P":"<PASSWORD>","U":"<user_id>","A":"3"}` - sets `area=3`, triggers cloud AppBind report + 120-second `BindTimeoutCheckPth` countdown that wipes WiFi/password if the vendor cloud does not finish binding.
+  - `BS` accepts 12 hex chars (formatted to `aa:bb:cc:dd:ee:ff`) or `""` (empty string still sets the required `0x1` bit).
+- **ONVIF / RTSP unlock (`set_users.cgi` `DualAuthentication` / `ExUserSwitch` gate, live-verified 2026-12-14 on `ZH161.8.53.31`)**:
+  After a factory reset, `system.ini` offsets `0xf8e` (`DualAuthentication` state) and `0xf8f` (`ExUserSwitch`) are `0`, so RTSP (`10554`/`10555`) and ONVIF (`10080`) do not start even if `set_onvif.cgi?onvifenable=1` is called. Unlocking them requires a 3-step `set_users.cgi` sequence (starts RTSP + ONVIF live without rebooting):
+  1. `set_users.cgi?OwnerUser=admin&OwnerPwd=<owner_password>` -> transitions state `0 -> 1` (`DualAuthentication=1`).
+  2. `set_users.cgi?ExUser=admin&ExPwd=<rtsp_password>&ExUserSwitch=1` -> sets `WebUser`/`WebPwd`, transitions state `1 -> 2`, sets `ExUserSwitch=1`.
+  3. Repeat `set_users.cgi?ExUser=admin&ExPwd=<rtsp_password>&ExUserSwitch=1` in state `2` -> triggers `Onvif & Rtsp Init` immediately (`DualAuthentication=2`, opens TCP `10554`, `10555`, `10080`, and sets `ExUserSwitch=1` in `get_status.cgi`).
+- **Stock-app coexistence (`ExUser` code `254`, live-verified 2026-12-15 on `ZH161.8.53.31`)**:
+  When paired to the O-KAM Pro app with **Device Settings -> Plaintext password settings -> Enable clear text password** turned on, the app sets `DualAuthentication=2` and `ExPwd=<plaintext_password>`. Sending `loginuse=admin&loginpas=<ExPwd>` with **empty/omitted `userId`** authenticates as `ExUser` (code `254`), unlocking `get_status.cgi`, RTSP (`10554`/`10555`), and ONVIF (`10080`) without removing the stock app. Privileged CGIs (`trans_cmd_string.cgi`, `camera_control.cgi`, `get_camera_params.cgi`, `get_wifi_scan_result.cgi`) still require Owner (`255`) + `eye4_authentication.cgi` and return `result=-2` for `ExUser`.
+- **ONVIF**: serves on **TCP 10080**
+  (`hsoap/2.8`): device/media/ptz/event/image services under `/onvif/*_service(s)`.
+  Auth = WS-UsernameToken Digest, user `admin`, password = `WebPwd` (`ExPwd`).
+- **RTSP**: port 10554 = PTZ lens, port **10555** = fixed lens; `/tcp/av0_0` (main) and
+  `/tcp/av0_1` (sub). Digest auth, realm `RTSPD`, user `admin`, password = `WebPwd` (`ExPwd`).
+- Telnet backdoor: `trans_cmd_string.cgi?cmd=2101&command=1` enables (until reboot),
+  login `vstarcam2017`/`20170912` = root. `command=2` disables. Port 23.
+- Unknown CGI → `var cgi="not support"`. Unknown trans_cmd cmd → bare `var cmd=<N>;` echo.
+
+## Credentials lifecycle
+
+- Pairing (app add-device) writes `/system/param/{token.ini,userid.ini,DevResetTokenBak.ini}`
+  ONCE. Re-pair rotates `loginpas` (owner password) and mints a new `login_token`. No periodic
+  refresh observed. Alarm-push token (token.ini) has deadline ≈2028.
+- Factory reset: P2P `restore_factory.cgi` (`0x43b624`) keeps WiFi, answers P2P, and returns
+  `result=-1/-3; vuid=<uid>` until re-paired. Note: the separate HTTP `cgicontrol.c` handler
+  (`0x4159d0`) explicitly deletes `network.ini` and wipes WiFi.
+- Query strings must end with a trailing `&` (firmware parser `0x432fcc`, used by
+  `set_ipc_binding_info.cgi`, fails with `"not find &"` otherwise).
+
+## decoder_control.cgi (PTZ) - `?command=<N>&onestep=<0|1>&`
+
+| N | action | N | action |
+|---|---|---|---|
+| 0/1 | up / stop-up | 4/5 | left / stop-left |
+| 2/3 | down / stop-down | 6/7 | right / stop-right |
+| 22/23 | guard cruise on/off | 25 | calibrate/center |
+| 26/27 | vertical patrol on/off | 28/29 | horizontal patrol on/off |
+| 30/31 | preset 1 set/goto | 32/33 ... 38/39 | presets 2-5 set/goto (firmware supports 16 slots: `30..61`) |
+| 62-66 | delete presets 1-5 (`62..77` for 16 slots) | 84 | rate zoom (`&param=<1..max>`, unverified) |
+
+- `onestep` is strictly required by `CgiDecoderControl` (`0x4157f8`); omitting it silently skips
+  `SendMotoCmd` while returning `ok`. `onestep=0`: continuous until stop; `onestep=1`: single step.
+- `motor_speed` is ignored by `CgiDecoderControl` (`0x4157f8`); speed/cruise params live on
+  `command=101..105&param=<V>`. Travel: `H_Motor_step=6800`, `V_Motor_step=2252` (from get_misc).
+- Presets slot state: `get_sensor_preset.cgi` (result=-1 when none set);
+  guard position select: `set_sensor_preset.cgi?sensorid=255&presetid=<1-5|0=off>`;
+  full slot read: `trans_cmd_string.cgi?cmd=2161&command=0` (returned echo only on this unit).
+
+## camera_control.cgi - `?param=<P>&value=<V>&`
+
+| P | meaning | values |
+|---|---|---|
+| 14 | IR-cut | 0 off, 1 on (readback `ircut`) |
+| 24 / 25 | mic / speaker volume | 0-31 (readback `involume`/`outvolume`) |
+| 33 | night mode | 0 B&W, 1 full-color, 2 smart (readback `night_vision_mode`) |
+| 5 | flip | (documented; untested here) |
+
+## trans_cmd_string.cgi - `?cmd=<N>&command=<C>&...`
+
+- **2109**: `command=0&light=<0|1>` spotlight, `&siren=<0|1>` siren (auto-off ~10 s),
+  `&alarmLed=<0|1>`; `command=2` read → `lightStatus/sirenStatus/alarmLedStatus`.
+- **2127**: `command=0&enable=<0|1>` humanoid tracking; `command=1` read → `enable, track_status`.
+- **2101**: `command=1/2` telnet enable/disable (reboot clears; response prepends a `\x00` byte).
+- **2161**: `command=0` read preset slots (echo-only on this unit).
+- (from firmware/docs, untested live here: 2017 record/push schedules, 2108 strobe /
+  `Alarm_autoCountdown`, 2123 detection zones `md_reign%d`/`pd_reign%d` `0..17`, 2125 hide LED,
+  2126 humanoid frame/zoom/sensitivity, 2131 keepalive, 2135 alarm voice, 2204 TF record
+  resolution, 4100/4101 dual-lens linkage, 2400/2401 AI configs. Note: `2106` is dead code and
+  `2134` is not dispatched in `CgiGeneralTransor`.)
+
+## set_alarm.cgi (motion arming)
+
+`set_alarm.cgi?motion_armed=<0|1>&motion_sensitivity=<level>` - readback via get_params
+(`alarm_motion_armed`, `alarm_motion_sensitivity`). Foscam-style extras documented by vendor.
+
+## Other endpoints verified live
+
+- `get_status.cgi` - full device status (incl. `haveMotor`, `support_mutil_sensor_stream`,
+  `current_users/max_support_users` (max 4), `preset_value` bitmask, `watch_preset`).
+- `get_camera_params.cgi` - imaging/encoder params + `ircut`, `involume/outvolume`,
+  `night_vision_mode`, `OSDEnable`, `speed` (PTZ speed), `cameratype=3`.
+- `get_params.cgi` - FULL config dump (network, wifi incl. wpa_psk, alarm config, `WebPwd`,
+  users, `rtsp_auth_enable`, `port=10935` (web UI port - closed on this unit)).
+- `get_misc.cgi` - PTZ internals: patrol rates, soft limits, `H/V_Motor_step`.
+- `get_whiteled_value.cgi` / `set_whiteled_value.cgi?whiteled=<0-100>` - spotlight brightness.
+- `get_rtsp.cgi`, `get_onvif.cgi` / `set_onvif.cgi?onvifenable=<0|1>`, `get_pnp_server.cgi`,
+  `get_record.cgi`, `get_alarmlog.cgi`, `get_log.cgi`, `get_wifi_scan_result.cgi` (AP list+RSSI),
+  `get_apwifi.cgi` (AP-fallback hotspot config, 192.168.168.1/24), `check_user.cgi`,
+  `web_get_alarm_voice.cgi` (custom alarm voice slot), `callstatus.cgi`, `qrcode_str.cgi`,
+  `moto_step_correct.cgi`, `irled_pwm_ctrl.cgi` (param name unresolved; night test needed).
+- **Broken/fake (advertised, non-functional)**: ONVIF RelativeMove (200 OK, no motion),
+  AbsoluteMove, GetStatus position (always 0.0/0.0); ONVIF zoom spaces. `snapshot.cgi` not in
+  the P2P tunnel; ONVIF GetSnapshotUri returns a stale ephemeral port.
+- **Deliberately NOT probed**: `set_formatsd`, `into_factory_mode`, `restore_factory`,
+  `upgrade_firmware`, `set_users`, `set_wifi`/`set_network`, `set_ipc_binding_info`,
+  `record_fastplay` (known to deafen the tunnel).
+
+## Device internals (via telnet root)
+
+- Main app: `/system/system/bin/encoder` (5.2 MB). 77 CGI endpoints compiled in (full list
+  extracted). `libOnvif.so` present; ONVIF start gated by `onvifenable` (+HwCfg strings).
+- Config: `/system/param/` - `token.ini` (push token, deadline ≈2028), `userid.ini`,
+  `P2pString.ini` (contains `vstarcam2019` cipher key), `network.ini` (wifi creds + AP fallback),
+  `mqtt_host.ini` (`mqtt-gateway.eye4cloud.com:8883`), `guard_report_h001.ini` (Qiniu alarm-photo
+  upload config), `system.ini`, `motionPlanInfo.ini`, `timingPlanInfo.ini`.
+- Flash: 8 MB SPI NOR - mtd0 boot, mtd1 kernel, mtd2 root, mtd3 system, mtd4 www, mtd5 param,
+  mtd6 all. Backup via `dd if=/dev/mtdN | base64` over telnet; telnet stream stalls ~4 MB per
+  write - use ≤512 KB chunks.
+
+## Cloud dependencies (all severable for LAN-only operation)
+
+`*.eye4.cn` / `eye4cloud.com` (vuid lookup, API, MQTT push, alarm photos→Qiniu, veepai logs).
+None are needed for: RTSP video, P2P control (PTZ/lights/siren/AI), ONVIF, local auth.
+Lost with WAN blocked: remote access, app push notifications, cloud alarm snapshots.

@@ -1,0 +1,119 @@
+"""Camera adoption: take ownership of a camera without the stock app or cloud.
+
+Live-verified recipe (docs/protocol/):
+
+1. Discover the unbound camera (UDP 32108 add-mode beacon).
+2. Authenticate with factory defaults (`loginpas=888888`, `pwd=888888`).
+3. `set_users.cgi` - mint a new random owner password.
+4. `set_ipc_binding_info.cgi` - bind a locally generated account (any authkey
+   works; the camera stores it and validates subsequent eye4_authentication
+   calls against it).
+5. The camera is now owned locally. The vendor cloud is never contacted.
+
+The returned Credentials are the ONLY copy of the new secrets - the caller
+must persist them (HA stores them encrypted in its entry data).
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import secrets
+from dataclasses import dataclass
+
+from .commands import OkamClient
+from .session import Credentials, OkamError, OkamSession, SessionConfig
+
+
+def _random_authkey() -> str:
+    return base64.b64encode(secrets.token_bytes(64)).decode()
+
+
+def _random_owner_password() -> str:
+    return secrets.token_hex(7)
+
+
+@dataclass
+class AdoptionResult:
+    credentials: Credentials
+    """New credentials for the adopted camera. Persist these."""
+    rtsp_unlocked: bool = True
+    """Whether RTSP/ONVIF unlock succeeded during adoption."""
+
+
+def factory_credentials(host: str, user_id: str = "0") -> Credentials:
+    """Credentials of an unbound (factory) camera."""
+    return Credentials(
+        host=host,
+        owner_password="888888",
+        user_id=user_id,
+        login_token="",
+        device_password="888888",
+    )
+
+
+def adopt(host: str, user_id: str, name: str, area: str = "3",
+          rtsp_password: str = "888888",
+          config: SessionConfig | None = None) -> AdoptionResult:
+    """Adopt an unbound camera. `user_id` may be any locally-unique numeric id."""
+    new_password = _random_owner_password()
+    new_authkey = _random_authkey()
+    binding_body = json.dumps(
+        {
+            "authkey": new_authkey,
+            # Required key in CgiSetIpcBindingInfo (0x43dce4), value unvalidated (0x4ffaac).
+            "security": "0" * 32,
+            "A": area,
+            "D": "0",
+            "U": user_id,
+            "name": name,
+        },
+        separators=(",", ":"),
+    )
+    factory = factory_credentials(host, user_id)
+    factory_client = OkamClient(factory)
+
+    with OkamSession(factory, config) as session:
+        # Bind first while factory password (888888) is still active, then rotate
+        # owner password (both calls require the standard CGI auth params).
+        factory_client.request(
+            session,
+            "set_ipc_binding_info.cgi",
+            [("binding_body", binding_body)],
+        )
+        factory_client.request(
+            session,
+            "set_users.cgi",
+            [
+                ("pwd_change_realtime", "1"),
+                ("user3", "admin"),
+                ("pwd3", new_password),
+                ("app_id", user_id),
+            ],
+        )
+
+    creds = Credentials(
+        host=host,
+        owner_password=new_password,
+        user_id=user_id,
+        login_token=new_authkey,
+        device_password="888888",
+    )
+    # Verify with the new credentials, harvest vuid, and unlock RTSP + ONVIF.
+    # Credentials are already rotated on the camera above, so if RTSP/ONVIF
+    # unlock hits a transient WiFi blip we still return the new credentials
+    # (rtsp_unlocked=False) instead of discarding them and locking the user out.
+    rtsp_unlocked = False
+    with OkamSession(creds, config) as session:
+        client = OkamClient(creds)
+        vars_ = client.get_status(session).raw
+        if vars_.get("result") != "0":
+            raise RuntimeError(f"adoption verification failed: {vars_}")
+        creds.vuid = vars_.get("realdeviceid", "") or vars_.get("deviceid", "")
+        try:
+            # unlock local RTSP (10554/10555) and ONVIF (10080) without rebooting
+            client.enable_rtsp_onvif(session, rtsp_password=rtsp_password)
+            rtsp_unlocked = True
+        except OkamError:
+            rtsp_unlocked = False
+    return AdoptionResult(credentials=creds, rtsp_unlocked=rtsp_unlocked)

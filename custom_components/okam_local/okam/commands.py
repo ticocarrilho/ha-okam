@@ -1,0 +1,264 @@
+"""Typed command wrappers over the session.
+
+Every method here maps to a live-verified CGI call; see docs/protocol/cgi-reference.md.
+PTZ methods are fire-and-verify via acks; motor commands require the device
+password in the `pwd` field (Credentials.device_password), not the owner password.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+
+from .session import Credentials, OkamSession, parse_vars
+
+
+@dataclass
+class LightState:
+    on: bool
+    brightness: int
+    siren_status: str = "0"
+    alarm_led: str = "0"
+
+
+@dataclass
+class DeviceStatus:
+    raw: dict[str, str]
+
+    @property
+    def alarm_armed(self) -> bool:
+        return self.raw.get("alarm_motion_armed", "0") == "1"
+
+    @property
+    def current_users(self) -> int:
+        try:
+            return int(self.raw.get("current_users", "0"))
+        except ValueError:
+            return 0
+
+
+class OkamClient:
+    """High-level typed commands. Instantiate per camera, reuse the session."""
+
+    def __init__(self, creds: Credentials):
+        self.creds = creds
+
+    def _base(self) -> list[tuple[str, str]]:
+        c = self.creds
+        params = [
+            ("loginuse", "admin"),
+            ("loginpas", c.owner_password),
+            ("user", "admin"),
+            ("pwd", c.device_password),
+        ]
+        # Omitting userId activates ExUser (code 254) auth when using the stock
+        # app's Plaintext password (ExPwd) in coexistence mode.
+        if c.user_id:
+            params.append(("userId", c.user_id))
+        return params
+
+    def request(self, session: OkamSession, path: str,
+                extra: list[tuple[str, str]], expect: str = "result=") -> dict[str, str]:
+        body = session.request(path, self._base() + extra, expect=expect)
+        return parse_vars(body)
+
+    # -- status --------------------------------------------------------------
+
+    def get_status(self, session: OkamSession) -> DeviceStatus:
+        return DeviceStatus(self.request(
+            session, "get_status.cgi", [], expect="deviceid"))
+
+    def get_camera_params(self, session: OkamSession) -> dict[str, str]:
+        return self.request(session, "get_camera_params.cgi", [],
+                            expect="cameratype")
+
+    def wifi_rssi(self, session: OkamSession) -> int | None:
+        """Return current WiFi RSSI in dBm from get_wifi_scan_result.cgi."""
+        body = session.request(
+            "get_wifi_scan_result.cgi", self._base(), expect="ap_rssi"
+        )
+        match = re.search(r"ap_rssi\[0\]\s*=\s*(-?\d+)", body)
+        return int(match.group(1)) if match else None
+
+    # -- light / siren (cmd=2109) ---------------------------------------------
+
+    def light_on(self, session: OkamSession) -> None:
+        self.request(session, "trans_cmd_string.cgi",
+                     [("cmd", "2109"), ("command", "0"), ("light", "1")])
+
+    def light_off(self, session: OkamSession) -> None:
+        self.request(session, "trans_cmd_string.cgi",
+                     [("cmd", "2109"), ("command", "0"), ("light", "0")])
+
+    def light_state(self, session: OkamSession) -> LightState:
+        vars_ = self.request(session, "trans_cmd_string.cgi",
+                             [("cmd", "2109"), ("command", "2")],
+                             expect="lightStatus")
+        return LightState(
+            on=vars_.get("lightStatus") == "1",
+            brightness=100,  # real brightness lives in get_whiteled_value.cgi
+            siren_status=vars_.get("sirenStatus", "0"),
+            alarm_led=vars_.get("alarmLedStatus", "0"),
+        )
+
+    def siren(self, session: OkamSession, on: bool) -> None:
+        self.request(session, "trans_cmd_string.cgi",
+                     [("cmd", "2109"), ("command", "0"), ("siren", "1" if on else "0")])
+
+    # -- imaging (camera_control) ----------------------------------------------
+
+    def ir_cut(self, session: OkamSession, on: bool) -> None:
+        self.request(session, "camera_control.cgi",
+                     [("param", "14"), ("value", "1" if on else "0")])
+
+    def night_mode(self, session: OkamSession, mode: int) -> None:
+        """0 = B&W, 1 = full-color, 2 = smart."""
+        self.request(session, "camera_control.cgi", [("param", "33"), ("value", str(mode))])
+
+    def speaker_volume(self, session: OkamSession, level: int) -> None:
+        self.request(session, "camera_control.cgi", [("param", "25"), ("value", str(level))])
+
+    def mic_volume(self, session: OkamSession, level: int) -> None:
+        self.request(session, "camera_control.cgi", [("param", "24"), ("value", str(level))])
+
+    def spotlight_brightness(self, session: OkamSession, percent: int) -> None:
+        self.request(session, "set_whiteled_value.cgi", [("whiteled", str(percent))])
+
+    # -- PTZ (decoder_control) ---------------------------------------------------
+
+    def ptz_move(self, session: OkamSession, direction: str, speed: int = 10,
+                 onestep: bool = False) -> None:
+        """Move PTZ motor. Note: `onestep` is strictly required by firmware
+        (`0x4157f8`); `motor_speed` is sent for compatibility though ZH firmware
+        reads speed from SystemParam instead."""
+        cmd = {"up": 0, "down": 2, "left": 4, "right": 6}.get(direction)
+        if cmd is None:
+            raise ValueError(f"invalid direction: {direction}")
+        self.request(session, "decoder_control.cgi", [
+            ("command", str(cmd)), ("onestep", "1" if onestep else "0"),
+            ("motor_speed", str(speed)),
+        ])
+
+    def ptz_stop(self, session: OkamSession, direction: str) -> None:
+        cmd = {"up": 1, "down": 3, "left": 5, "right": 7}.get(direction)
+        if cmd is None:
+            raise ValueError(f"invalid direction: {direction}")
+        self.request(session, "decoder_control.cgi",
+                     [("command", str(cmd)), ("onestep", "0")])
+
+    def ptz_center(self, session: OkamSession) -> None:
+        self.request(session, "decoder_control.cgi", [("command", "25"), ("onestep", "0")])
+
+    def patrol(self, session: OkamSession, axis: str, on: bool) -> None:
+        cmds = {("horizontal", True): 28, ("horizontal", False): 29,
+                ("vertical", True): 26, ("vertical", False): 27}
+        cmd = cmds.get((axis, bool(on)))
+        if cmd is None:
+            raise ValueError(f"invalid patrol axis: {axis}")
+        self.request(session, "decoder_control.cgi",
+                     [("command", str(cmd)), ("onestep", "0")])
+
+    def preset(self, session: OkamSession, action: str, index: int) -> None:
+        """action: set | goto | delete - index 1..5.
+
+        set N = 28+2N (30..38), goto N = 29+2N (31..39),
+        delete N = 61+N (62..66).
+        """
+        if not 1 <= index <= 5:
+            raise ValueError("preset index must be 1..5")
+        if action == "delete":
+            cmd = 61 + index
+        else:
+            base = {"set": 28, "goto": 29}.get(action)
+            if base is None:
+                raise ValueError(f"invalid preset action: {action}")
+            cmd = base + 2 * index
+        self.request(session, "decoder_control.cgi",
+                     [("command", str(cmd)), ("onestep", "0")])
+
+    def reboot(self, session: OkamSession) -> None:
+        """Reboot the camera (RTSP/encoder restart). Destructive-adjacent: expose
+        only as a deliberate, clearly-labeled control."""
+        self.request(session, "reboot.cgi", [])
+
+    def restore_factory(self, session: OkamSession) -> None:
+        """P2P software factory reset (`restore_factory.cgi`, handler `0x43b624`).
+        Keeps WiFi and clears owner binding/credentials (note: the separate HTTP
+        handler `0x4159d0` wipes WiFi). Destructive: expose only disabled-by-default."""
+        self.request(session, "restore_factory.cgi", [])
+
+    def enable_rtsp_onvif(
+        self,
+        session: OkamSession,
+        rtsp_password: str = "888888",
+        rtsp_user: str = "admin",
+    ) -> None:
+        """Unlock local RTSP (10554/10555) and ONVIF (10080) without rebooting.
+
+        Drives the firmware's 3-state DualAuthentication / ExUserSwitch gate in
+        set_users.cgi (0 -> 1 via OwnerUser/OwnerPwd, 1 -> 2 via ExUser/ExPwd/
+        ExUserSwitch=1, and 2 -> live Onvif & Rtsp Init on the repeat call).
+        """
+        self.request(
+            session,
+            "set_users.cgi",
+            [("OwnerUser", "admin"), ("OwnerPwd", self.creds.owner_password)],
+        )
+        ex_params = [
+            ("ExUser", rtsp_user),
+            ("ExPwd", rtsp_password),
+            ("ExUserSwitch", "1"),
+        ]
+        self.request(session, "set_users.cgi", ex_params)
+        self.request(session, "set_users.cgi", ex_params)
+
+    def telnet(self, session: OkamSession, enable: bool) -> None:
+        """Enable or disable the camera's temporary telnet daemon (cmd=2101).
+
+        Telnet is not persistent and clears automatically on reboot. Intended
+        for local development/debugging only; keep disabled in normal use.
+        """
+        self.request(
+            session,
+            "trans_cmd_string.cgi",
+            [("cmd", "2101"), ("command", "1" if enable else "2")],
+        )
+
+    def set_datetime(
+        self,
+        session: OkamSession,
+        unix_timestamp: int,
+        tz_offset_seconds: int = 0,
+        ntp_enable: bool | None = None,
+        ntp_server: str | None = None,
+    ) -> None:
+        """Set camera clock via set_datetime.cgi (useful when WAN/NTP is blocked).
+
+        `tz_offset_seconds` follows POSIX sign convention (-86400..86400, e.g.
+        UTC-3 -> +10800). `unix_timestamp` must be >= 1706500001 (firmware gate).
+        """
+        params: list[tuple[str, str]] = [
+            ("now", str(int(unix_timestamp))),
+            ("tz", str(int(tz_offset_seconds))),
+        ]
+        if ntp_enable is not None:
+            params.append(("ntp_enable", "1" if ntp_enable else "0"))
+        if ntp_server is not None:
+            params.append(("ntp_svr", ntp_server))
+        self.request(session, "set_datetime.cgi", params)
+
+    # -- AI ----------------------------------------------------------------------
+
+    def tracking(self, session: OkamSession, enable: bool) -> None:
+        self.request(session, "trans_cmd_string.cgi",
+                     [("cmd", "2127"), ("command", "0"), ("enable", "1" if enable else "0")])
+
+    def tracking_status(self, session: OkamSession) -> dict[str, str]:
+        return self.request(session, "trans_cmd_string.cgi",
+                            [("cmd", "2127"), ("command", "1")],
+                            expect="enable")
+
+    def motion_arming(self, session: OkamSession, enable: bool, sensitivity: int = 2) -> None:
+        self.request(session, "set_alarm.cgi",
+                     [("alarm_audio", "0"), ("motion_armed", "1" if enable else "0"),
+                      ("motion_sensitivity", str(sensitivity))])
