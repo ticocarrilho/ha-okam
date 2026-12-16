@@ -24,6 +24,7 @@ from .const import (
     CONF_LOGIN_TOKEN,
     CONF_OWNER_PASSWORD,
     CONF_RTSP_PASSWORD,
+    CONF_TRANSPORT_UID,
     CONF_USER_ID,
     CONF_VUID,
     DOMAIN,
@@ -35,6 +36,7 @@ from .okam.session import Credentials
 PLATFORMS = [
     Platform.CAMERA,
     Platform.LIGHT,
+    Platform.NUMBER,
     Platform.SWITCH,
     Platform.SELECT,
     Platform.BUTTON,
@@ -279,6 +281,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         ),
         device_password=entry.data.get(CONF_DEVICE_PASSWORD, "888888"),
         vuid=entry.data.get(CONF_VUID, ""),
+        transport_uid=entry.data.get(CONF_TRANSPORT_UID, ""),
     )
     coordinator = OkamCoordinator(hass, entry, creds)
     await coordinator.async_config_entry_first_refresh()

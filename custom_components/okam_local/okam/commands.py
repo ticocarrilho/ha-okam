@@ -115,6 +115,16 @@ class OkamClient:
         """0 = B&W, 1 = full-color, 2 = smart."""
         self.request(session, "camera_control.cgi", [("param", "33"), ("value", str(mode))])
 
+    def flip_mode(self, session: OkamSession, mode: int) -> None:
+        """0 = normal, 1 = vertical flip, 2 = horizontal mirror, 3 = both."""
+        if not 0 <= mode <= 3:
+            raise ValueError("flip mode must be 0..3")
+        self.request(session, "camera_control.cgi", [("param", "5"), ("value", str(mode))])
+
+    def osd(self, session: OkamSession, enable: bool) -> None:
+        """Toggle on-screen timestamp overlay (param=10)."""
+        self.request(session, "camera_control.cgi", [("param", "10"), ("value", "1" if enable else "0")])
+
     def speaker_volume(self, session: OkamSession, level: int) -> None:
         self.request(session, "camera_control.cgi", [("param", "25"), ("value", str(level))])
 
@@ -257,6 +267,38 @@ class OkamClient:
         return self.request(session, "trans_cmd_string.cgi",
                             [("cmd", "2127"), ("command", "1")],
                             expect="enable")
+
+    def hide_led(self, session: OkamSession, hide: bool) -> None:
+        """Hide or show the camera's status LED (cmd=2125)."""
+        self.request(
+            session,
+            "trans_cmd_string.cgi",
+            [("cmd", "2125"), ("command", "0"), ("hide_led_disable", "1" if hide else "0")],
+        )
+
+    def hide_led_status(self, session: OkamSession) -> dict[str, str]:
+        return self.request(
+            session,
+            "trans_cmd_string.cgi",
+            [("cmd", "2125"), ("command", "1")],
+            expect="hide_led_disable",
+        )
+
+    def humanoid_frame(self, session: OkamSession, enable: bool) -> None:
+        """Toggle the on-stream humanoid detection bounding box (cmd=2126)."""
+        self.request(
+            session,
+            "trans_cmd_string.cgi",
+            [("cmd", "2126"), ("command", "0"), ("bHumanoidFrame", "1" if enable else "0")],
+        )
+
+    def pd_config_status(self, session: OkamSession) -> dict[str, str]:
+        return self.request(
+            session,
+            "trans_cmd_string.cgi",
+            [("cmd", "2126"), ("command", "1")],
+            expect="bHumanoidFrame",
+        )
 
     def motion_arming(self, session: OkamSession, enable: bool, sensitivity: int = 2) -> None:
         self.request(session, "set_alarm.cgi",

@@ -38,6 +38,8 @@ class OkamData:
     ircut: str = "0"
     night_mode: str = "0"
     tracking_enable: str = "0"
+    hide_led_disable: str = "0"
+    humanoid_frame: str = "0"
     motion_armed: str = "0"
     siren_status: str = "0"
     wifi_rssi: int | None = None
@@ -88,7 +90,7 @@ class OkamCoordinator(DataUpdateCoordinator[OkamData]):
             self._drop_session()
         if self._session is None:
             self._session = OkamSession(
-                self.creds, SessionConfig(request_timeout=2.5, retries=1)
+                self.creds, SessionConfig(request_timeout=2.5, retries=2)
             )
             self._session.__enter__()
         return self._session
@@ -123,6 +125,8 @@ class OkamCoordinator(DataUpdateCoordinator[OkamData]):
             data.siren_status = self.data.siren_status
             data.whiteled = self.data.whiteled
             data.tracking_enable = self.data.tracking_enable
+            data.hide_led_disable = self.data.hide_led_disable
+            data.humanoid_frame = self.data.humanoid_frame
             data.wifi_rssi = self.data.wifi_rssi
             return
         try:
@@ -145,6 +149,16 @@ class OkamCoordinator(DataUpdateCoordinator[OkamData]):
         try:
             data.tracking_enable = self._call(
                 lambda client, s: client.tracking_status(s)).get("enable", "0")
+        except OkamError:
+            pass
+        try:
+            data.hide_led_disable = self._call(
+                lambda client, s: client.hide_led_status(s)).get("hide_led_disable", "0")
+        except OkamError:
+            pass
+        try:
+            data.humanoid_frame = self._call(
+                lambda client, s: client.pd_config_status(s)).get("bHumanoidFrame", "0")
         except OkamError:
             pass
         if data.status.get("haveWifi") != "0":

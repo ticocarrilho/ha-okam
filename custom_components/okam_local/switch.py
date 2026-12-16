@@ -18,7 +18,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
     switches: list[SwitchEntity] = [
         OkamSiren(coordinator, entry.entry_id, "siren"),
         OkamIRCut(coordinator, entry.entry_id, "ircut"),
+        OkamOsdSwitch(coordinator, entry.entry_id, "osd"),
+        OkamHideLedSwitch(coordinator, entry.entry_id, "hide_led"),
         OkamTracking(coordinator, entry.entry_id, "tracking"),
+        OkamHumanoidFrameSwitch(coordinator, entry.entry_id, "humanoid_frame"),
         OkamMotionArm(coordinator, entry.entry_id, "motion_arm"),
         OkamTelnet(coordinator, entry.entry_id, "telnet"),
     ]
@@ -195,4 +198,75 @@ class OkamPatrolSwitch(OkamEntity, SwitchEntity):
             lambda client, session: client.patrol(session, self._axis, False)
         )
         self.coordinator.data.status[self._status_key] = "0"
+        self.async_write_ha_state()
+
+
+class OkamOsdSwitch(OkamEntity, SwitchEntity):
+    """Toggle the camera's on-screen timestamp overlay (param=10)."""
+
+    _attr_name = "OSD timestamp"
+    _attr_icon = "mdi:clock-digital"
+
+    @property
+    def is_on(self) -> bool:
+        return self.coordinator.data.camera_params.get("OSDEnable", "0") == "1"
+
+    async def async_turn_on(self, **kwargs) -> None:
+        await self.coordinator.async_command(lambda client, session: client.osd(session, True))
+        self.coordinator.data.camera_params["OSDEnable"] = "1"
+        self.async_write_ha_state()
+
+    async def async_turn_off(self, **kwargs) -> None:
+        await self.coordinator.async_command(lambda client, session: client.osd(session, False))
+        self.coordinator.data.camera_params["OSDEnable"] = "0"
+        self.async_write_ha_state()
+
+
+class OkamHideLedSwitch(OkamEntity, SwitchEntity):
+    """Hide or show the camera's status LED (cmd=2125)."""
+
+    _attr_name = "Hide status LED"
+    _attr_icon = "mdi:led-off"
+
+    @property
+    def is_on(self) -> bool:
+        return self.coordinator.data.hide_led_disable == "1"
+
+    async def async_turn_on(self, **kwargs) -> None:
+        await self.coordinator.async_command(
+            lambda client, session: client.hide_led(session, True)
+        )
+        self.coordinator.data.hide_led_disable = "1"
+        self.async_write_ha_state()
+
+    async def async_turn_off(self, **kwargs) -> None:
+        await self.coordinator.async_command(
+            lambda client, session: client.hide_led(session, False)
+        )
+        self.coordinator.data.hide_led_disable = "0"
+        self.async_write_ha_state()
+
+
+class OkamHumanoidFrameSwitch(OkamEntity, SwitchEntity):
+    """Toggle the humanoid detection bounding box on the video stream (cmd=2126)."""
+
+    _attr_name = "Humanoid detection box"
+    _attr_icon = "mdi:vector-square"
+
+    @property
+    def is_on(self) -> bool:
+        return self.coordinator.data.humanoid_frame == "1"
+
+    async def async_turn_on(self, **kwargs) -> None:
+        await self.coordinator.async_command(
+            lambda client, session: client.humanoid_frame(session, True)
+        )
+        self.coordinator.data.humanoid_frame = "1"
+        self.async_write_ha_state()
+
+    async def async_turn_off(self, **kwargs) -> None:
+        await self.coordinator.async_command(
+            lambda client, session: client.humanoid_frame(session, False)
+        )
+        self.coordinator.data.humanoid_frame = "0"
         self.async_write_ha_state()
