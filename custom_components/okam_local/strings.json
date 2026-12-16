@@ -8,16 +8,16 @@
       },
       "user": {
         "title": "Add an O-KAM camera",
-        "description": "Pick a camera found on your home network, enter its IP address manually, or set up a camera that is not on WiFi yet.\n\nNo cameras listed? Discovery only sees this network segment - pick **Enter IP address manually**, or check the camera is powered on.",
+        "description": "Pick a camera found on your home network, enter an IP address (or scan another subnet), or set up a camera that is not on WiFi yet.",
         "data": {
           "host": "Camera"
         }
       },
       "manual": {
-        "title": "Enter camera IP address",
-        "description": "Enter the camera's IP address (for example `192.168.1.50`).",
+        "title": "Enter camera IP or scan subnet",
+        "description": "Enter a single camera IP (for example `192.168.1.50`), or a `/24` subnet to scan another VLAN (for example `192.168.20.0/24` or `192.168.20.*`).",
         "data": {
-          "host": "Camera IP address"
+          "host": "Camera IP or subnet"
         }
       },
       "adopt_unbound": {
@@ -117,7 +117,10 @@
       "cloud_user_not_found": "No O-KAM account found with that email or username.",
       "cloud_auth_failed": "Wrong O-KAM password (or temporary login lock after repeated failures - wait a few minutes before retrying).",
       "cloud_connect_failed": "Could not reach the O-KAM cloud service. Check Home Assistant's internet connection and try again.",
-      "cloud_camera_not_matched": "Signed in, but none of the cameras on this O-KAM account matched that IP address. Check that you picked the right camera."
+      "cloud_camera_not_matched": "Signed in, but none of the cameras on this O-KAM account matched that IP address. Check that you picked the right camera.",
+      "invalid_subnet": "Enter a valid IPv4 subnet (for example 192.168.20.0/24 or 192.168.20.*).",
+      "subnet_too_large": "That subnet is too large to scan. Enter a /24 subnet or smaller (up to 254 addresses).",
+      "no_cameras_in_subnet": "No O-KAM cameras replied in that subnet. Check the address range or enter the camera's exact IP."
     },
     "abort": {
       "already_configured": "This camera is already configured.",

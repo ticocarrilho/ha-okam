@@ -41,7 +41,9 @@ class AdoptionResult:
     """Whether RTSP/ONVIF unlock succeeded during adoption."""
 
 
-def factory_credentials(host: str, user_id: str = "0") -> Credentials:
+def factory_credentials(
+    host: str, user_id: str = "0", transport_uid: str = ""
+) -> Credentials:
     """Credentials of an unbound (factory) camera."""
     return Credentials(
         host=host,
@@ -49,12 +51,19 @@ def factory_credentials(host: str, user_id: str = "0") -> Credentials:
         user_id=user_id,
         login_token="",
         device_password="888888",
+        transport_uid=transport_uid,
     )
 
 
-def adopt(host: str, user_id: str, name: str, area: str = "3",
-          rtsp_password: str = "888888",
-          config: SessionConfig | None = None) -> AdoptionResult:
+def adopt(
+    host: str,
+    user_id: str,
+    name: str,
+    area: str = "3",
+    rtsp_password: str = "888888",
+    config: SessionConfig | None = None,
+    transport_uid: str = "",
+) -> AdoptionResult:
     """Adopt an unbound camera. `user_id` may be any locally-unique numeric id."""
     new_password = _random_owner_password()
     new_authkey = _random_authkey()
@@ -70,7 +79,7 @@ def adopt(host: str, user_id: str, name: str, area: str = "3",
         },
         separators=(",", ":"),
     )
-    factory = factory_credentials(host, user_id)
+    factory = factory_credentials(host, user_id, transport_uid=transport_uid)
     factory_client = OkamClient(factory)
 
     with OkamSession(factory, config) as session:
@@ -98,6 +107,7 @@ def adopt(host: str, user_id: str, name: str, area: str = "3",
         user_id=user_id,
         login_token=new_authkey,
         device_password="888888",
+        transport_uid=transport_uid,
     )
     # Verify with the new credentials, harvest vuid, and unlock RTSP + ONVIF.
     # Credentials are already rotated on the camera above, so if RTSP/ONVIF

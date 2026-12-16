@@ -32,6 +32,7 @@ class Credentials:
     login_token: str = ""
     device_password: str = "888888"   # pwd field - factory default, do not confuse
     vuid: str = ""
+    transport_uid: str = ""      # HLP2P (V4) transport UID (e.g. VPTN-000123); blank = PPPP 32108
 
 
 @dataclass
@@ -72,10 +73,17 @@ class OkamSession:
         self.sock: socket.socket | None = None
         self.peer: tuple[str, int] | None = None
         self._seq = -1
+        self._hlp2p = None
 
     # -- low level -----------------------------------------------------------
 
     def __enter__(self) -> "OkamSession":
+        if self.creds.transport_uid:
+            from .hlp2p import Hlp2pSession
+
+            self._hlp2p = Hlp2pSession(self.creds, self.config)
+            self._hlp2p.__enter__()
+            return self
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.settimeout(0.25)
         try:
@@ -136,6 +144,10 @@ class OkamSession:
         )
 
     def __exit__(self, *exc) -> None:
+        if self._hlp2p is not None:
+            self._hlp2p.__exit__(*exc)
+            self._hlp2p = None
+            return
         if self.sock:
             self.sock.close()
             self.sock = None
@@ -171,6 +183,8 @@ class OkamSession:
         response lacking the expected token is not accepted, so stale ACKs
         cannot be mistaken for the current answer.
         """
+        if self._hlp2p is not None:
+            return self._hlp2p.request(path, params, expect=expect)
         if self.sock is None:
             raise OkamError("use session as a context manager")
         query = encode_query(params)

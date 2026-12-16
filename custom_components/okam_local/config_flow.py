@@ -37,6 +37,7 @@ from .const import (
     CONF_NAME,
     CONF_OWNER_PASSWORD,
     CONF_RTSP_PASSWORD,
+    CONF_TRANSPORT_UID,
     CONF_USER_ID,
     CONF_VUID,
     DEFAULT_AREA,
@@ -53,7 +54,13 @@ from .okam.cloud_import import (
     fetch_cloud_cameras,
 )
 from .okam.commands import OkamClient
-from .okam.discovery import discover
+from .okam.discovery import (
+    discover,
+    discover_hlp2p,
+    discover_subnet,
+    parse_subnet_cidr,
+)
+from .okam.hlp2p import probe_hlp2p
 from .okam.qr import build_wifi_qr_payload
 from .okam.session import Credentials, OkamError, OkamSession, SessionConfig, parse_vars
 
@@ -100,6 +107,34 @@ def _safe_discover(timeout: float = 2.0) -> list[str]:
         return []
 
 
+def _safe_discover_hlp2p(timeout: float = 2.0) -> dict[str, str]:
+    """Run active HLP2P (UDP 65530) LAN discovery without crashing on OSError."""
+    try:
+        return discover_hlp2p(timeout)
+    except OSError as err:
+        _LOGGER.debug("HLP2P LAN discovery failed: %s", err)
+        return {}
+
+
+def _safe_discover_subnet(
+    cidr: str, timeout: float = 1.5
+) -> tuple[list[str], dict[str, str]]:
+    """Scan a user-entered IPv4 subnet without crashing on OSError."""
+    try:
+        return discover_subnet(cidr, timeout=timeout)
+    except OSError as err:
+        _LOGGER.debug("Subnet discovery failed for %s: %s", cidr, err)
+        return [], {}
+
+
+def _is_subnet_input(raw: str) -> bool:
+    """True when the user entered a CIDR ('192.168.20.0/24') or '192.168.20.*'."""
+    text = raw.strip()
+    if "://" in text:
+        return False
+    return "/" in text or text.endswith(".*")
+
+
 def _sanitize_host(raw: str) -> str:
     """Extract a clean host/IP from user input (handles spaces, URLs, ip:port)."""
     text = raw.strip()
@@ -144,9 +179,10 @@ def _is_auth_rejection(err: Exception) -> bool:
     return any(code in msg for code in ("result=-1", "result=-2", "result=-3"))
 
 
-def _probe_factory_state(host: str) -> str:
-    """Silently classify a camera: 'unbound' | 'owned' | 'unreachable' | 'timeout'."""
+def _probe_factory_state(host: str, transport_uid: str = "") -> tuple[str, str]:
+    """Silently classify a camera: ('unbound'|'owned'|'unreachable'|'timeout', transport_uid)."""
     factory = okam_adopt.factory_credentials(host)
+    factory.transport_uid = transport_uid
     params = [
         ("loginuse", "admin"),
         ("loginpas", factory.owner_password),
@@ -154,20 +190,37 @@ def _probe_factory_state(host: str) -> str:
         ("pwd", factory.device_password),
         ("userId", factory.user_id),
     ]
+
+    def _run_probe(creds: Credentials, disc_timeout: float) -> str:
+        with OkamSession(creds, SessionConfig(discovery_timeout=disc_timeout)) as session:
+            return session.request("get_status.cgi", params)
+
     try:
-        with OkamSession(factory, SessionConfig(discovery_timeout=3.0)) as session:
-            body = session.request("get_status.cgi", params)
+        body = _run_probe(factory, 2.0)
     except OkamError as err:
         if _is_auth_rejection(err):
-            # Camera actively rejected factory credentials -> reachable & owned
-            return "owned"
+            return "owned", transport_uid
+        # If classic PPPP (32108) did not answer, try HLP2P (V4 / UDP 65530) unicast probe
+        if not transport_uid:
+            detected_tuid = probe_hlp2p(host, timeout=1.5)
+            if detected_tuid:
+                factory.transport_uid = detected_tuid
+                try:
+                    body = _run_probe(factory, 2.5)
+                except OkamError as err2:
+                    if _is_auth_rejection(err2):
+                        return "owned", detected_tuid
+                    return "owned", detected_tuid
+                if "result= 0" in body or "result=0" in body:
+                    return "unbound", detected_tuid
+                return "owned", detected_tuid
         text = str(err).lower()
         if "no discovery response" in text or "timed out" in text or "timeout" in text:
-            return "timeout"
-        return "unreachable"
+            return "timeout", ""
+        return "unreachable", ""
     if "result= 0" in body or "result=0" in body:
-        return "unbound"
-    return "owned"
+        return "unbound", transport_uid
+    return "owned", transport_uid
 
 
 class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
@@ -180,6 +233,7 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     def __init__(self) -> None:
         self._discovered: list[str] = []
+        self._hlp2p_uids: dict[str, str] = {}
         self._selected_host: str | None = None
         self._state: str = "unbound"
         self._new_creds: Credentials | None = None
@@ -209,7 +263,12 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     async def _async_probe_and_route(self, host: str) -> FlowResult | None:
         """Probe host and route to adopt_unbound or owned_choice; None if unreachable."""
-        self._state = await self.hass.async_add_executor_job(_probe_factory_state, host)
+        known_tuid = self._hlp2p_uids.get(host, "")
+        self._state, detected_tuid = await self.hass.async_add_executor_job(
+            _probe_factory_state, host, known_tuid
+        )
+        if detected_tuid:
+            self._hlp2p_uids[host] = detected_tuid
         if self._state == "unbound":
             return await self.async_step_adopt_unbound()
         if self._state == "owned":
@@ -250,9 +309,13 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 "camera_timeout" if self._state == "timeout" else "cannot_connect"
             )
         if not self._discovered:
-            self._discovered = await self.hass.async_add_executor_job(_safe_discover, 2.0)
+            pppp_hosts = await self.hass.async_add_executor_job(_safe_discover, 2.0)
+            self._hlp2p_uids = await self.hass.async_add_executor_job(
+                _safe_discover_hlp2p, 1.5
+            )
+            self._discovered = sorted(set(pppp_hosts) | set(self._hlp2p_uids))
         options = [(h, h) for h in self._discovered] + [
-            ("__manual__", "Enter IP address manually"),
+            ("__manual__", "Enter IP address or scan subnet"),
             ("__new_camera__", "Camera not on WiFi yet (fresh or factory-reset)"),
         ]
         schema = vol.Schema({vol.Required(CONF_HOST): vol.In(dict(options))})
@@ -261,17 +324,38 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     async def async_step_manual(self, user_input: dict[str, Any] | None = None) -> FlowResult:
         errors: dict[str, str] = {}
         if user_input is not None:
-            host = _sanitize_host(user_input[CONF_HOST])
-            if not host or not _validate_text_length(host, MAX_HOST_CHARS):
-                errors["base"] = "cannot_connect"
+            raw_host = user_input[CONF_HOST].strip()
+            if _is_subnet_input(raw_host):
+                try:
+                    parse_subnet_cidr(raw_host)
+                except ValueError as err:
+                    errors["base"] = (
+                        "subnet_too_large"
+                        if "too large" in str(err)
+                        else "invalid_subnet"
+                    )
+                else:
+                    found_hosts, found_hlp2p = await self.hass.async_add_executor_job(
+                        _safe_discover_subnet, raw_host, 1.5
+                    )
+                    if not found_hosts:
+                        errors["base"] = "no_cameras_in_subnet"
+                    else:
+                        self._hlp2p_uids.update(found_hlp2p)
+                        self._discovered = sorted(set(self._discovered) | set(found_hosts))
+                        return await self.async_step_user()
             else:
-                self._selected_host = host
-                routed = await self._async_probe_and_route(self._selected_host)
-                if routed is not None:
-                    return routed
-                errors["base"] = (
-                    "camera_timeout" if self._state == "timeout" else "cannot_connect"
-                )
+                host = _sanitize_host(raw_host)
+                if not host or not _validate_text_length(host, MAX_HOST_CHARS):
+                    errors["base"] = "cannot_connect"
+                else:
+                    self._selected_host = host
+                    routed = await self._async_probe_and_route(self._selected_host)
+                    if routed is not None:
+                        return routed
+                    errors["base"] = (
+                        "camera_timeout" if self._state == "timeout" else "cannot_connect"
+                    )
         schema = vol.Schema(
             {vol.Required(CONF_HOST): _limited_text(MAX_HOST_CHARS)}
         )
@@ -312,6 +396,8 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     user_input[CONF_NAME],
                     DEFAULT_AREA,
                     rtsp_pwd,
+                    None,
+                    self._hlp2p_uids.get(self._selected_host or "", ""),
                 )
             except (OkamError, RuntimeError) as err:
                 errors["base"] = "adopt_failed"
@@ -412,55 +498,73 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             else:
                 desired_rtsp = user_input.get(CONF_RTSP_PASSWORD, "").strip()
 
+                def _try_candidate(
+                    cam: CloudCameraRecord, transport_uid: str
+                ) -> tuple[CloudCameraRecord, Credentials, str] | None:
+                    creds = Credentials(
+                        host=host,
+                        owner_password=cam.owner_password,
+                        user_id=cam.user_id,
+                        login_token=cam.login_token,
+                        device_password=DEFAULT_DEVICE_PASSWORD,
+                        vuid=cam.uid,
+                        transport_uid=transport_uid,
+                    )
+                    client = OkamClient(creds)
+                    try:
+                        with OkamSession(
+                            creds,
+                            SessionConfig(discovery_timeout=2.5, request_timeout=4.0),
+                        ) as session:
+                            status = client.get_status(session)
+                            status_vars = status.raw
+                            if status_vars.get("result") not in ("0", " 0"):
+                                return None
+                            live_vuid = (
+                                status_vars.get("realdeviceid")
+                                or status_vars.get("deviceid")
+                                or cam.uid
+                            )
+                            creds.vuid = live_vuid
+                            detected_rtsp = ""
+                            try:
+                                params_vars = client.request(
+                                    session, "get_params.cgi", [], expect="result="
+                                )
+                                detected_rtsp = params_vars.get("WebPwd", "").strip()
+                            except OkamError:
+                                pass
+                            # Auto-enable RTSP/ONVIF if not yet enabled on the camera
+                            if status_vars.get("ExUserSwitch") != "1":
+                                unlock_pwd = desired_rtsp or detected_rtsp or DEFAULT_DEVICE_PASSWORD
+                                try:
+                                    client.enable_rtsp_onvif(session, rtsp_password=unlock_pwd)
+                                    detected_rtsp = unlock_pwd
+                                except OkamError as err:
+                                    _LOGGER.warning(
+                                        "Auto-enabling RTSP/ONVIF on %s failed: %s", host, err
+                                    )
+                            return cam, creds, detected_rtsp
+                    except OkamError:
+                        return None
+
+                known_tuid = self._hlp2p_uids.get(host, "")
+
                 def _match_camera(
                     candidates: list[CloudCameraRecord],
                 ) -> tuple[CloudCameraRecord, Credentials, str] | None:
+                    # 1. Use already-detected HLP2P transport UID (or probe locally over UDP 65530)
+                    t_uid = known_tuid or (probe_hlp2p(host, timeout=1.5) or "")
+                    if t_uid:
+                        for cam in candidates:
+                            hit = _try_candidate(cam, t_uid)
+                            if hit is not None:
+                                return hit
+                    # 2. Try classic PPPP (UDP 32108)
                     for cam in candidates:
-                        creds = Credentials(
-                            host=host,
-                            owner_password=cam.owner_password,
-                            user_id=cam.user_id,
-                            login_token=cam.login_token,
-                            device_password=DEFAULT_DEVICE_PASSWORD,
-                            vuid=cam.uid,
-                        )
-                        client = OkamClient(creds)
-                        try:
-                            with OkamSession(
-                                creds,
-                                SessionConfig(discovery_timeout=4.0, request_timeout=4.0),
-                            ) as session:
-                                status = client.get_status(session)
-                                status_vars = status.raw
-                                if status_vars.get("result") not in ("0", " 0"):
-                                    continue
-                                live_vuid = (
-                                    status_vars.get("realdeviceid")
-                                    or status_vars.get("deviceid")
-                                    or cam.uid
-                                )
-                                creds.vuid = live_vuid
-                                detected_rtsp = ""
-                                try:
-                                    params_vars = client.request(
-                                        session, "get_params.cgi", [], expect="result="
-                                    )
-                                    detected_rtsp = params_vars.get("WebPwd", "").strip()
-                                except OkamError:
-                                    pass
-                                # Auto-enable RTSP/ONVIF if not yet enabled on the camera
-                                if status_vars.get("ExUserSwitch") != "1":
-                                    unlock_pwd = desired_rtsp or detected_rtsp or DEFAULT_DEVICE_PASSWORD
-                                    try:
-                                        client.enable_rtsp_onvif(session, rtsp_password=unlock_pwd)
-                                        detected_rtsp = unlock_pwd
-                                    except OkamError as err:
-                                        _LOGGER.warning(
-                                            "Auto-enabling RTSP/ONVIF on %s failed: %s", host, err
-                                        )
-                                return cam, creds, detected_rtsp
-                        except OkamError:
-                            continue
+                        hit = _try_candidate(cam, "")
+                        if hit is not None:
+                            return hit
                     return None
 
                 matched = await self.hass.async_add_executor_job(_match_camera, cams)
@@ -513,6 +617,7 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 user_id="",  # empty userId selects ExUser (code 254) auth
                 login_token="",
                 device_password=DEFAULT_DEVICE_PASSWORD,
+                transport_uid=self._hlp2p_uids.get(self._selected_host or "", ""),
             )
 
             def _check_ex() -> str:
@@ -548,9 +653,13 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         """User performs app -> Delete Device (wifi is kept), then we re-probe."""
         errors: dict[str, str] = {}
         if user_input is not None:
-            state = await self.hass.async_add_executor_job(
-                _probe_factory_state, self._selected_host or ""
+            state, detected_tuid = await self.hass.async_add_executor_job(
+                _probe_factory_state,
+                self._selected_host or "",
+                self._hlp2p_uids.get(self._selected_host or "", ""),
             )
+            if detected_tuid and self._selected_host:
+                self._hlp2p_uids[self._selected_host] = detected_tuid
             _LOGGER.info("owned_local re-probe state: %s", state)
             if state == "unbound":
                 return await self.async_step_adopt_unbound()
@@ -612,6 +721,7 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 login_token=user_input[CONF_LOGIN_TOKEN],
                 device_password=DEFAULT_DEVICE_PASSWORD,
                 vuid=user_input[CONF_VUID],
+                transport_uid=self._hlp2p_uids.get(self._selected_host or "", ""),
             )
             def _check() -> str:
                 with OkamSession(creds) as session:
@@ -782,6 +892,7 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             CONF_USER_ID: self._new_creds.user_id,
             CONF_LOGIN_TOKEN: self._new_creds.login_token,
             CONF_VUID: self._new_creds.vuid,
+            CONF_TRANSPORT_UID: self._new_creds.transport_uid,
             CONF_DEVICE_PASSWORD: self._new_creds.device_password,
             CONF_RTSP_PASSWORD: self._rtsp_password,
             CONF_NAME: self._camera_name,
@@ -853,6 +964,7 @@ class OkamOptionsFlow(config_entries.OptionsFlow):
                             CONF_DEVICE_PASSWORD, DEFAULT_DEVICE_PASSWORD
                         ),
                         vuid=self._entry.data.get(CONF_VUID, ""),
+                        transport_uid=self._entry.data.get(CONF_TRANSPORT_UID, ""),
                     )
 
                     def _push_rtsp_pwd() -> None:

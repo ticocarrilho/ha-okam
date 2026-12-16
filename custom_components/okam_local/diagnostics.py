@@ -14,6 +14,7 @@ from .const import (
     CONF_LOGIN_TOKEN,
     CONF_OWNER_PASSWORD,
     CONF_RTSP_PASSWORD,
+    CONF_TRANSPORT_UID,
     CONF_USER_ID,
     CONF_VUID,
 )
@@ -27,6 +28,7 @@ TO_REDACT: set[str] = {
     CONF_LOGIN_TOKEN,
     CONF_DEVICE_PASSWORD,
     CONF_VUID,
+    CONF_TRANSPORT_UID,
     CONF_RTSP_PASSWORD,
     # Raw camera status / param keys that could expose identity or credentials
     "deviceid",
