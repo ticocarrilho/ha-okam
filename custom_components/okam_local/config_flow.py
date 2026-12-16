@@ -114,7 +114,7 @@ def _is_auth_rejection(err: Exception) -> bool:
 
 
 def _probe_factory_state(host: str) -> str:
-    """Silently classify a camera: 'unbound' | 'owned' | 'unreachable'."""
+    """Silently classify a camera: 'unbound' | 'owned' | 'unreachable' | 'timeout'."""
     factory = okam_adopt.factory_credentials(host)
     params = [
         ("loginuse", "admin"),
@@ -127,9 +127,12 @@ def _probe_factory_state(host: str) -> str:
         with OkamSession(factory, SessionConfig(discovery_timeout=3.0)) as session:
             body = session.request("get_status.cgi", params)
     except OkamError as err:
-        # Camera actively rejected factory credentials -> it is reachable & owned
         if _is_auth_rejection(err):
+            # Camera actively rejected factory credentials -> reachable & owned
             return "owned"
+        text = str(err).lower()
+        if "no discovery response" in text or "timed out" in text or "timeout" in text:
+            return "timeout"
         return "unreachable"
     if "result= 0" in body or "result=0" in body:
         return "unbound"
@@ -192,7 +195,9 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             routed = await self._async_probe_and_route(host)
             if routed is not None:
                 return routed
-            errors["base"] = "cannot_connect"
+            errors["base"] = (
+                "camera_timeout" if self._state == "timeout" else "cannot_connect"
+            )
         return self.async_show_form(
             step_id="discovery_confirm",
             description_placeholders={"host": host},
@@ -210,7 +215,9 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             routed = await self._async_probe_and_route(self._selected_host)
             if routed is not None:
                 return routed
-            errors["base"] = "cannot_connect"
+            errors["base"] = (
+                "camera_timeout" if self._state == "timeout" else "cannot_connect"
+            )
         if not self._discovered:
             self._discovered = await self.hass.async_add_executor_job(_safe_discover, 2.0)
         options = [(h, h) for h in self._discovered] + [
@@ -231,7 +238,9 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 routed = await self._async_probe_and_route(self._selected_host)
                 if routed is not None:
                     return routed
-                errors["base"] = "cannot_connect"
+                errors["base"] = (
+                    "camera_timeout" if self._state == "timeout" else "cannot_connect"
+                )
         schema = vol.Schema({vol.Required(CONF_HOST): str})
         return self.async_show_form(step_id="manual", data_schema=schema, errors=errors)
 
@@ -286,7 +295,7 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 vol.Required("mode"): vol.In(
                     {
                         "keep_app_cloud": "Keep O-KAM app + all HA controls (1-time login)",
-                        "keep_app": "Keep O-KAM app + HA (no login - video & pan/tilt)",
+                        "keep_app": "Keep O-KAM app + HA (no login - video & pan/tilt only)",
                         "fully_local": "Go fully local (all controls, removes app)",
                         "have_creds": "Enter local credentials manually (advanced)",
                     }

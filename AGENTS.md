@@ -66,3 +66,10 @@ several of them were learned the hard way (a batched probe once factory-reset a 
     note (firmware version + date).
 16. **Config flow texts must be mobile-friendly**: short sentences, one decision per screen,
     instructions as short bullet lists (users run this on phones).
+17. **No-drift protocol (AI-assisted changes).** `docs/protocol/` is the single source of
+    truth for protocol facts - never duplicate them into root-level files. Before finishing
+    any task that renames, moves, or deletes anything: (a) grep the whole tree for references
+    to the old name/path and fix them, (b) run `pytest` and `ruff check` and leave both green,
+    (c) update the canonical doc in the same change. Every cleanup should also add a regression
+    check to `tests/test_manifest_and_translations.py` (see `test_no_stale_references`) so the
+    drift cannot silently return.

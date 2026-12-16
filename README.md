@@ -97,6 +97,15 @@ Legend: ✅ implemented · 🔜 planned · 🧪 research in progress · 🔬 not
 - [Debug logging](docs/debug-logging.md) - troubleshooting
 - [Protocol reference](docs/protocol/cgi-reference.md), [cloud credential import](docs/protocol/cloud-import.md), & [open research](docs/protocol/research.md) - for contributors
 
+## Tested hardware (compatibility)
+
+As of `v0.1.0`, all development and live verification happened on the maintainer's own hardware:
+
+- **EVERSECU dual-lens camera** (fixed + PTZ lens), paired with the O-KAM Pro app.
+
+Other O-KAM / EVERSECU / VStarCam-family models (single-lens, wired, battery, different firmware) are **untested**. The integration feature-detects (`haveMotor`, `haveWifi`, lens count) and degrades gracefully, but behavior may differ. If yours works (or doesn't), reporting the model + firmware via the camera-report issue template helps everyone.
+
+
 ## Contributing
 
 Hardware compatibility reports, translations, protocol research, and PRs are all welcome. See

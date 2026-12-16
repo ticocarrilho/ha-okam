@@ -8,7 +8,7 @@
       },
       "user": {
         "title": "Add an O-KAM camera",
-        "description": "Pick a camera found on your home network, enter its IP address manually, or set up a camera that is not on WiFi yet.",
+        "description": "Pick a camera found on your home network, enter its IP address manually, or set up a camera that is not on WiFi yet.\n\nNo cameras listed? Discovery only sees this network segment - pick **Enter IP address manually**, or check the camera is powered on.",
         "data": {
           "host": "Camera"
         }
@@ -106,6 +106,7 @@
     },
     "error": {
       "cannot_connect": "Could not reach the camera. Check that it is powered on and on the same network.",
+      "camera_timeout": "The camera did not answer in time. It may be waking up or busy - check it is powered on, then try again.",
       "adopt_failed": "Setup failed - the camera did not accept the new credentials. Try again or power-cycle the camera.",
       "auth_failed": "The camera rejected that password. Double-check that Enable clear text password is ON and you tapped Submit in the O-KAM app.",
       "still_owned": "The camera is still paired to the O-KAM app. Tap Delete Device in the app, wait ~15 seconds, and try again.",
