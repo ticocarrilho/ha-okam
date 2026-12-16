@@ -1,19 +1,21 @@
-<p align="center">
+<div align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/dark_icon.svg">
     <source media="(prefers-color-scheme: light)" srcset="assets/icon.svg">
     <img src="assets/icon.svg" width="128" height="128" alt="ha-okam logo">
   </picture>
-</p>
 
-# ha-okam
+  <h1>ha-okam</h1>
 
-[![HACS Custom](https://img.shields.io/badge/HACS-Custom-41BDF5.svg)](https://github.com/hacs/integration)
-[![GitHub Release](https://img.shields.io/github/v/release/ticocarrilho/ha-okam)](https://github.com/ticocarrilho/ha-okam/releases)
-[![Validate](https://github.com/ticocarrilho/ha-okam/actions/workflows/validate.yml/badge.svg)](https://github.com/ticocarrilho/ha-okam/actions/workflows/validate.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+  <p>
+    <a href="https://github.com/hacs/integration"><img src="https://img.shields.io/badge/HACS-Custom-41BDF5.svg" alt="HACS Custom"></a>
+    <a href="https://github.com/ticocarrilho/ha-okam/releases"><img src="https://img.shields.io/github/v/release/ticocarrilho/ha-okam" alt="GitHub Release"></a>
+    <a href="https://github.com/ticocarrilho/ha-okam/actions/workflows/validate.yml"><img src="https://github.com/ticocarrilho/ha-okam/actions/workflows/validate.yml/badge.svg" alt="Validate"></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT"></a>
+  </p>
 
-**Local, app-free control of O-KAM / EVERSECU (VStarCam-family) cameras in Home Assistant.**
+  <p><strong>Local, app-free control of O-KAM / EVERSECU (VStarCam-family) cameras in Home Assistant.</strong></p>
+</div>
 
 `ha-okam` speaks the camera's native LAN protocol directly: no O-KAM app, no cloud account,
 no internet dependency, and no Wireshark or technical tools required. Adopt a camera and own it
