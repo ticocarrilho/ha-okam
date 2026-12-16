@@ -28,7 +28,7 @@
           "rtsp_password": "RTSP stream password"
         },
         "data_description": {
-          "rtsp_password": "Leave 888888 for the default, or set a custom stream password."
+          "rtsp_password": "Password for live video. Leave 888888 unless you want to set your own."
         }
       },
       "owned_choice": {
@@ -49,7 +49,7 @@
         },
         "data_description": {
           "name": "Leave blank to use the camera's name from O-KAM.",
-          "rtsp_password": "Leave blank to auto-detect (or enable with default 888888)."
+          "rtsp_password": "Leave blank unless you want to set a custom video password."
         }
       },
       "keep_app": {
@@ -105,6 +105,7 @@
       }
     },
     "error": {
+      "invalid_input": "That entry is too long or contains characters the camera cannot use. Shorten it and try again.",
       "cannot_connect": "Could not reach the camera. Check that it is powered on and on the same network.",
       "camera_timeout": "The camera did not answer in time. It may be waking up or busy - check it is powered on, then try again.",
       "adopt_failed": "Setup failed - the camera did not accept the new credentials. Try again or power-cycle the camera.",
@@ -135,11 +136,16 @@
           "login_token": "Login token"
         },
         "data_description": {
-          "rtsp_password": "Default is 888888 in Full Local mode, or your Plaintext password in Keep App mode.",
+          "rtsp_password": "Password for live video (usually 888888, or the local password you set in the O-KAM app).",
           "go2rtc_url": "Optional (e.g. http://127.0.0.1:1984). Leave blank to use HA's built-in stream.",
           "login_token": "Advanced - filled automatically during setup. Leave unchanged unless restoring."
         }
       }
+    },
+    "error": {
+      "invalid_input": "That entry is too long or contains characters the camera cannot use. Shorten it and try again.",
+      "invalid_url": "Enter a full URL starting with http:// or https:// (or leave blank).",
+      "cannot_connect": "Could not reach the camera to update the RTSP password. Check that it is online and try again."
     }
   },
   "issues": {

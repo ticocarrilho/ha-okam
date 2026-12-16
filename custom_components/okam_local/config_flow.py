@@ -59,6 +59,37 @@ from .okam.session import Credentials, OkamError, OkamSession, SessionConfig, pa
 
 _LOGGER = logging.getLogger(__name__)
 
+# --- Form input limits -------------------------------------------------------
+# Every typed/pasted field gets a hard cap so a bad paste (or hostile input)
+# cannot push megabyte strings at the Eye4 account service or into camera
+# config fields. Password caps are generous vs. anything these devices
+# accept, but still finite. Applied at the voluptuous schema layer; the
+# human-readable reason surfaces via the ``invalid_<field>`` error strings.
+
+MAX_HOST_CHARS = 253  # DNS name max (RFC 1035)
+MAX_NAME_CHARS = 64
+MAX_PASSWORD_CHARS = 64  # RTSP / plaintext / cloud / owner / WiFi passwords
+MAX_ACCOUNT_CHARS = 128  # cloud email or username
+MAX_ID_CHARS = 64  # user_id, VUID
+MAX_TOKEN_CHARS = 256  # login token
+MAX_URL_CHARS = 512  # go2rtc URL
+
+
+def _limited_text(max_chars: int, *, optional: bool = False) -> Any:
+    """Voluptuous validator serializable by HA frontend: str with length cap."""
+    return vol.All(str, vol.Length(min=0 if optional else 1, max=max_chars))
+
+
+def _validate_text_length(
+    value: str, max_chars: int, *, allow_empty: bool = False
+) -> bool:
+    """Runtime length and control-character guard (schemas are UI hints)."""
+    if not value:
+        return allow_empty
+    return len(value) <= max_chars and all(
+        ord(ch) >= 0x20 and ord(ch) != 0x7F for ch in value
+    )
+
 
 def _safe_discover(timeout: float = 2.0) -> list[str]:
     """Run LAN discovery without letting network OSErrors crash the wizard."""
@@ -231,7 +262,7 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         errors: dict[str, str] = {}
         if user_input is not None:
             host = _sanitize_host(user_input[CONF_HOST])
-            if not host:
+            if not host or not _validate_text_length(host, MAX_HOST_CHARS):
                 errors["base"] = "cannot_connect"
             else:
                 self._selected_host = host
@@ -241,7 +272,9 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 errors["base"] = (
                     "camera_timeout" if self._state == "timeout" else "cannot_connect"
                 )
-        schema = vol.Schema({vol.Required(CONF_HOST): str})
+        schema = vol.Schema(
+            {vol.Required(CONF_HOST): _limited_text(MAX_HOST_CHARS)}
+        )
         return self.async_show_form(step_id="manual", data_schema=schema, errors=errors)
 
     # -- unbound camera: one-click adoption ------------------------------------
@@ -250,13 +283,27 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         errors: dict[str, str] = {}
         schema = vol.Schema(
             {
-                vol.Required(CONF_NAME, default="O-KAM Camera"): str,
-                vol.Optional(CONF_RTSP_PASSWORD, default=DEFAULT_DEVICE_PASSWORD): str,
+                vol.Required(CONF_NAME, default="O-KAM Camera"): _limited_text(
+                    MAX_NAME_CHARS
+                ),
+                vol.Optional(
+                    CONF_RTSP_PASSWORD, default=DEFAULT_DEVICE_PASSWORD
+                ): _limited_text(MAX_PASSWORD_CHARS, optional=True),
             }
         )
         if user_input is not None:
             user_id = str(secrets.randbelow(900_000_000) + 100_000_000)
             rtsp_pwd = user_input.get(CONF_RTSP_PASSWORD) or DEFAULT_DEVICE_PASSWORD
+            if not _validate_text_length(
+                user_input[CONF_NAME], MAX_NAME_CHARS
+            ) or not _validate_text_length(rtsp_pwd, MAX_PASSWORD_CHARS):
+                errors["base"] = "invalid_input"
+                return self.async_show_form(
+                    step_id="adopt_unbound",
+                    data_schema=schema,
+                    description_placeholders={"host": self._selected_host or ""},
+                    errors=errors,
+                )
             try:
                 result = await self.hass.async_add_executor_job(
                     okam_adopt.adopt,
@@ -320,17 +367,36 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         errors: dict[str, str] = {}
         schema = vol.Schema(
             {
-                vol.Required("cloud_account"): str,
+                vol.Required("cloud_account"): _limited_text(MAX_ACCOUNT_CHARS),
                 vol.Required("cloud_password"): selector.TextSelector(
                     selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD)
                 ),
-                vol.Optional(CONF_NAME, default=""): str,
-                vol.Optional(CONF_RTSP_PASSWORD, default=""): str,
+                vol.Optional(CONF_NAME, default=""): _limited_text(
+                    MAX_NAME_CHARS, optional=True
+                ),
+                vol.Optional(CONF_RTSP_PASSWORD, default=""): _limited_text(
+                    MAX_PASSWORD_CHARS, optional=True
+                ),
             }
         )
         if user_input is not None:
             account = user_input["cloud_account"].strip()
             password = user_input["cloud_password"]
+            opt_name = user_input.get(CONF_NAME, "").strip()
+            opt_rtsp = user_input.get(CONF_RTSP_PASSWORD, "").strip()
+            if (
+                not _validate_text_length(account, MAX_ACCOUNT_CHARS)
+                or not _validate_text_length(password, MAX_PASSWORD_CHARS)
+                or not _validate_text_length(opt_name, MAX_NAME_CHARS, allow_empty=True)
+                or not _validate_text_length(opt_rtsp, MAX_PASSWORD_CHARS, allow_empty=True)
+            ):
+                errors["base"] = "invalid_input"
+                return self.async_show_form(
+                    step_id="keep_app_cloud",
+                    data_schema=schema,
+                    description_placeholders={"host": self._selected_host or ""},
+                    errors=errors,
+                )
             host = self._selected_host or ""
             try:
                 cams = await self.hass.async_add_executor_job(
@@ -426,12 +492,21 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         errors: dict[str, str] = {}
         schema = vol.Schema(
             {
-                vol.Required(CONF_NAME, default="O-KAM Camera"): str,
-                vol.Required(CONF_RTSP_PASSWORD): str,
+                vol.Required(CONF_NAME, default="O-KAM Camera"): _limited_text(
+                    MAX_NAME_CHARS
+                ),
+                vol.Required(CONF_RTSP_PASSWORD): _limited_text(MAX_PASSWORD_CHARS),
             }
         )
         if user_input is not None:
             ex_pwd = user_input[CONF_RTSP_PASSWORD]
+            if not _validate_text_length(
+                user_input[CONF_NAME], MAX_NAME_CHARS
+            ) or not _validate_text_length(ex_pwd, MAX_PASSWORD_CHARS):
+                errors["base"] = "invalid_input"
+                return self.async_show_form(
+                    step_id="keep_app", data_schema=schema, errors=errors
+                )
             creds = Credentials(
                 host=self._selected_host or "",
                 owner_password=ex_pwd,
@@ -488,15 +563,48 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         errors: dict[str, str] = {}
         schema = vol.Schema(
             {
-                vol.Required(CONF_NAME, default="O-KAM Camera"): str,
-                vol.Required(CONF_OWNER_PASSWORD): str,
-                vol.Required(CONF_USER_ID): str,
-                vol.Optional(CONF_LOGIN_TOKEN, default=""): str,
-                vol.Optional(CONF_VUID, default=""): str,
-                vol.Optional(CONF_RTSP_PASSWORD, default="888888"): str,
+                vol.Required(CONF_NAME, default="O-KAM Camera"): _limited_text(
+                    MAX_NAME_CHARS
+                ),
+                vol.Required(CONF_OWNER_PASSWORD): _limited_text(MAX_PASSWORD_CHARS),
+                vol.Required(CONF_USER_ID): _limited_text(MAX_ID_CHARS),
+                vol.Optional(CONF_LOGIN_TOKEN, default=""): _limited_text(
+                    MAX_TOKEN_CHARS, optional=True
+                ),
+                vol.Optional(CONF_VUID, default=""): _limited_text(
+                    MAX_ID_CHARS, optional=True
+                ),
+                vol.Optional(CONF_RTSP_PASSWORD, default="888888"): _limited_text(
+                    MAX_PASSWORD_CHARS, optional=True
+                ),
             }
         )
         if user_input is not None:
+            values_ok = (
+                _validate_text_length(user_input[CONF_NAME], MAX_NAME_CHARS)
+                and _validate_text_length(
+                    user_input[CONF_OWNER_PASSWORD], MAX_PASSWORD_CHARS
+                )
+                and _validate_text_length(user_input[CONF_USER_ID], MAX_ID_CHARS)
+                and _validate_text_length(
+                    user_input.get(CONF_LOGIN_TOKEN, ""),
+                    MAX_TOKEN_CHARS,
+                    allow_empty=True,
+                )
+                and _validate_text_length(
+                    user_input.get(CONF_VUID, ""), MAX_ID_CHARS, allow_empty=True
+                )
+                and _validate_text_length(
+                    user_input.get(CONF_RTSP_PASSWORD, ""),
+                    MAX_PASSWORD_CHARS,
+                    allow_empty=True,
+                )
+            )
+            if not values_ok:
+                errors["base"] = "invalid_input"
+                return self.async_show_form(
+                    step_id="have_creds", data_schema=schema, errors=errors
+                )
             creds = Credentials(
                 host=self._selected_host or "",
                 owner_password=user_input[CONF_OWNER_PASSWORD],
@@ -572,13 +680,23 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         errors: dict[str, str] = {}
         schema = vol.Schema(
             {
-                vol.Required("wifi_ssid"): str,
-                vol.Optional("wifi_password", default=""): str,
+                vol.Required("wifi_ssid"): _limited_text(32),
+                vol.Optional("wifi_password", default=""): _limited_text(
+                    MAX_PASSWORD_CHARS, optional=True
+                ),
             }
         )
         if user_input is not None:
             ssid = user_input["wifi_ssid"].strip()
-            if not ssid:
+            wifi_pwd = user_input.get("wifi_password", "")
+            if (
+                not ssid
+                or len(ssid.encode("utf-8")) > 32
+                or not _validate_text_length(ssid, 32)
+                or not _validate_text_length(
+                    wifi_pwd, MAX_PASSWORD_CHARS, allow_empty=True
+                )
+            ):
                 errors["wifi_ssid"] = "invalid_ssid"
             else:
                 user_id = str(secrets.randbelow(900_000) + 100_000)
@@ -712,13 +830,17 @@ class OkamOptionsFlow(config_entries.OptionsFlow):
 
         if user_input is not None:
             g2_url = user_input.get(CONF_GO2RTC_URL, "").strip().rstrip("/")
-            if g2_url and not g2_url.startswith(("http://", "https://")):
+            if not _validate_text_length(g2_url, MAX_URL_CHARS, allow_empty=True):
+                errors["base"] = "invalid_input"
+            elif g2_url and not g2_url.startswith(("http://", "https://")):
                 errors[CONF_GO2RTC_URL] = "invalid_url"
             else:
                 new_pwd = user_input.get(CONF_RTSP_PASSWORD, "").strip() or current
+                if not _validate_text_length(new_pwd, MAX_PASSWORD_CHARS):
+                    errors["base"] = "invalid_input"
                 # In full-local mode, push an updated RTSP password to the camera
                 # so streams don't immediately break on reload.
-                if not is_coexist and new_pwd != current:
+                if not errors and not is_coexist and new_pwd != current:
                     creds = Credentials(
                         host=self._entry.data[CONF_HOST],
                         owner_password=self._entry.data[CONF_OWNER_PASSWORD],
@@ -750,16 +872,29 @@ class OkamOptionsFlow(config_entries.OptionsFlow):
                     CONF_RTSP_PASSWORD: new_pwd,
                     CONF_GO2RTC_URL: g2_url,
                 }
-                if not is_coexist:
-                    cleaned[CONF_LOGIN_TOKEN] = user_input.get(CONF_LOGIN_TOKEN, "").strip()
-                return self.async_create_entry(title="", data=cleaned)
+                if not errors and not is_coexist:
+                    new_token = user_input.get(CONF_LOGIN_TOKEN, "").strip()
+                    if new_token and not _validate_text_length(
+                        new_token, MAX_TOKEN_CHARS
+                    ):
+                        errors["base"] = "invalid_input"
+                    else:
+                        cleaned[CONF_LOGIN_TOKEN] = new_token
+                if not errors:
+                    return self.async_create_entry(title="", data=cleaned)
 
         fields: dict[Any, Any] = {
-            vol.Optional(CONF_RTSP_PASSWORD, default=current): str,
-            vol.Optional(CONF_GO2RTC_URL, default=current_g2): str,
+            vol.Optional(CONF_RTSP_PASSWORD, default=current): _limited_text(
+                MAX_PASSWORD_CHARS, optional=True
+            ),
+            vol.Optional(CONF_GO2RTC_URL, default=current_g2): _limited_text(
+                MAX_URL_CHARS, optional=True
+            ),
         }
         if not is_coexist:
-            fields[vol.Optional(CONF_LOGIN_TOKEN, default=current_token)] = str
+            fields[vol.Optional(CONF_LOGIN_TOKEN, default=current_token)] = _limited_text(
+                MAX_TOKEN_CHARS, optional=True
+            )
         return self.async_show_form(
             step_id="init", data_schema=vol.Schema(fields), errors=errors
         )
