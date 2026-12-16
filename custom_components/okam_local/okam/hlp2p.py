@@ -16,6 +16,7 @@ import re
 import socket
 import struct
 import time
+
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 from .session import Credentials, OkamError, SessionConfig, encode_query
