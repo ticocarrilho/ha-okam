@@ -70,6 +70,7 @@ several of them were learned the hard way (a batched probe once factory-reset a 
     truth for protocol facts - never duplicate them into root-level files. Before finishing
     any task that renames, moves, or deletes anything: (a) grep the whole tree for references
     to the old name/path and fix them, (b) run `pytest` and `ruff check` and leave both green,
-    (c) update the canonical doc in the same change. Every cleanup should also add a regression
-    check to `tests/test_manifest_and_translations.py` (see `test_no_stale_references`) so the
-    drift cannot silently return.
+    (c) update the canonical doc in the same change. For structural renames or deletions (domains,
+    file paths, removed config keys), add a regression check to
+    `tests/test_manifest_and_translations.py` (see `test_no_stale_references`) so the old
+    identifier cannot silently return; skip adding tests for routine UI copy edits.

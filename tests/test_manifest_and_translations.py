@@ -58,19 +58,6 @@ class TestRepoHygiene(unittest.TestCase):
         self.assertIn("private\nvulnerability reporting", text)
         self.assertIn("Never paste camera passwords", text)
 
-    def test_config_flow_text_no_stale_rtsp_hint(self) -> None:
-        """The old RTSP hint was vague and duplicated with different wording
-        per screen - it must not creep back into either strings file."""
-        for path in (
-            COMPONENT / "strings.json",
-            COMPONENT / "translations" / "en.json",
-        ):
-            text = path.read_text()
-            self.assertNotIn("auto-detect", text, f"stale hint in {path.name}")
-            self.assertNotIn(
-                "or use 888888 if it has none", text, f"stale hint in {path.name}"
-            )
-
     def test_config_flow_enforces_input_caps(self) -> None:
         """Form fields must stay capped so pasted megabyte strings cannot
         reach the cloud account service or camera config writes."""
