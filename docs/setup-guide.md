@@ -13,7 +13,9 @@ You can run your camera **100% locally** (no O-KAM app) or **keep the O-KAM app 
 | Live RTSP video (all lenses, main + sub) | Yes | Yes | Yes |
 | PTZ move, stop, presets & patrol | Yes | Yes | ONVIF move/stop only |
 | Spotlight, siren, night mode, IR-cut | Yes | Yes | No |
-| Humanoid tracking, motion arming | Yes | Yes | No |
+| Speaker & microphone volume sliders | Yes | Yes | No |
+| Image orientation, OSD timestamp, hide status LED | Yes | Yes | No |
+| Humanoid tracking, detection box, motion arming | Yes | Yes | No |
 | Clock sync, restart, WiFi signal | Yes | Yes | CPU / memory / users only |
 | O-KAM Pro mobile app still works | No (cloud removed) | Yes | Yes |
 | O-KAM login needed | Never | Once at setup (never saved) | Never |
@@ -77,7 +79,7 @@ You have two options that both keep the O-KAM mobile app working:
 
 #### Option C1: Keep O-KAM app + all HA controls (1-time login, recommended)
 
-Unlocks **every** local control (spotlight, siren, night mode, IR-cut, presets, patrol, tracking, clock sync, WiFi signal, and all lenses) while keeping the O-KAM app untouched.
+Unlocks **every** local control (spotlight, siren, speaker/mic volume, night mode, IR-cut, presets, patrol, tracking, clock sync, WiFi signal, and all lenses) while keeping the O-KAM app untouched.
 
 1. In Home Assistant, go to **Settings -> Devices & services -> Add integration -> O-KAM Local** and pick the camera (or click **Configure -> Submit** on a discovery card).
 2. Choose **Keep O-KAM app + all HA controls (1-time login)**.
@@ -132,6 +134,20 @@ When you enter a camera name (and optionally a custom RTSP password, which defau
 
 - **From Keep O-KAM App to Full Local**: go to **Settings -> Devices & services -> Add integration -> O-KAM Local**, pick the camera, choose **Go fully local**, tap **Delete Device** in the O-KAM app, and finish **Set up this camera**. Home Assistant updates the existing entry in place and unlocks all full-local entities.
 - **From Full Local back to the O-KAM App**: enable and press **Factory reset (keeps WiFi)** in the device's **Diagnostic** card (disabled by default) or hold the physical reset button, then pair the camera in the O-KAM app. To keep it in HA too, re-add it via **Add integration -> O-KAM Local** in **Keep O-KAM app + HA** mode (or delete the old HA entry).
+
+---
+
+## Cameras on a different subnet, VLAN, or VPN (e.g. Tailscale)
+
+Automatic LAN discovery uses UDP broadcast, which does not cross routers or VLANs. To add a camera on another subnet, choose **Enter IP address or scan subnet** in the setup wizard and enter either the camera's exact IP (for example `192.168.20.50`) or a `/24` subnet to scan it (for example `192.168.20.0/24` or `192.168.20.*`).
+
+How the camera's control channel behaves across routers depends on which P2P transport your camera model uses:
+
+- **Newer `HLP2P` cameras (UDP `65530`)**: both the initial handshake (`65530`) and the dynamic session port are initiated **outbound from Home Assistant to the camera**. They work through routed VLANs, double-NAT, and VPNs (such as Tailscale) automatically with no special firewall rules, as long as HA can reach the camera's IP on UDP `65530`, dynamic UDP ports, and TCP `10554`+ / `10080` (for RTSP/ONVIF).
+- **Classic `PPPP` cameras (UDP `32108`)**: Home Assistant sends discovery to `<camera_ip>:32108`, but the camera **replies from a random ephemeral UDP source port** back to HA's port.
+  - Because the reply comes from a different port than `32108`, **stateful firewalls or NAT (including VPN subnet-router SNAT/masquerading)** often drop the reply even when TCP RTSP (`10554`) works fine.
+  - **Between routed VLANs (no NAT)**: allow UDP from `<ha_ip> -> <camera_ip>:32108` AND allow UDP from `<camera_ip>:any -> <ha_ip>:any`, plus TCP `10554`+ and `10080`.
+  - **Across NAT / double-NAT / VPN SNAT**: either disable SNAT between the subnets (with a static return route on the camera's router) or forward incoming UDP from `<camera_ip>` on the router doing NAT to `<ha_ip>` **without remapping the destination port** (preserve the exact UDP port; do not map a port range to a port range).
 
 ---
 

@@ -1,15 +1,30 @@
 # O-KAM / EVERSECU (VStarCam ZH-firmware) Local API Reference
 
-Camera under test: EVERSECU dual-lens (fixed + PTZ), `VE680XXXXXXRDIC`, firmware `ZH161.8.53.31`,
-CPU Ingenic T23-N, app O-KAM Pro (`com.okampro.oksmart`). Everything below was verified live
-against the real device on 2026-12-14 unless marked otherwise.
+Cameras under test:
+- EVERSECU dual-lens (fixed + PTZ), `VE680XXXXXXRDIC`, firmware `ZH161.8.53.31`, CPU Ingenic T23-N, classic `PPPP` transport (verified 2026-12-14).
+- O-KAM / VeePai camera, firmware `10.201.120.54`, newer `HLP2P` (V4) transport (verified 2026-12-16, including cross-subnet / double-NAT).
+
+App: O-KAM Pro (`com.okampro.oksmart`). Findings documented through firmware analysis and
+behavioral testing for interoperability; no proprietary firmware binaries or copyrighted source
+code are distributed. Everything below was verified live against real devices unless marked otherwise.
 
 ## Transport
 
-- **P2P control channel**: UDP. Discovery to port 32108 (`f1 30 00 00` encrypted); camera replies
+- **P2P control channel (classic `PPPP`)**: UDP. Discovery to port 32108 (`f1 30 00 00` encrypted); camera replies
   from an ephemeral port (17445/31822/21681... - any port works as peer). Frames are XOR-ciphered
   with the static `vstarcam2019` key + substitution table (documented by Brown Fine Security, MIT;
   implementation in `custom_components/okam_local/okam/cipher.py`).
+- **P2P control channel (newer `HLP2P` / V4, live-verified 2026-12-16 on `10.201.120.54`)**: UDP.
+  - **Discovery**: cameras broadcast a 17-byte `0x03` LAN beacon on UDP `65530` every 5 s, and also
+    answer an active `0x00` discovery probe on UDP `65530` (both LAN broadcast and unicast across
+    subnets/NAT) with a 22-byte `0x01` reply whose AES-128-CBC decrypted payload contains the
+    camera's 12-byte ASCII transport UID (e.g. `VPTN...`). No cloud lookup is required.
+  - **Session & CGI**: client initiates `0x05` handshake to UDP `65530` -> camera replies
+    `0x05 <u16 LE dynamic port>` -> client opens session with `0x12` on that port and exchanges
+    AES-128-CBC encrypted `0x0d` frames carrying the **exact same CGI layer** as `PPPP`
+    (implementation in `custom_components/okam_local/okam/hlp2p.py`). Because both UDP `65530` and
+    the dynamic port are client-initiated, `HLP2P` traverses NAT/double-NAT/VPNs without firewall
+    rules.
 - Control requests are HTTP-in-frames: `f1 d0 <len> d1 00 <seq> 01 0a <...> <GET /....cgi?...>`.
   CGI responses may fragment across multiple frames and are duplicated 2-7x; match by content, not order.
 - Media/keepalive frame types seen: `f1 41` (discovery ack), `f1 42/f1 43` (channel ready),
@@ -66,8 +81,11 @@ against the real device on 2026-12-14 unless marked otherwise.
 
 - `onestep` is strictly required by `CgiDecoderControl` (`0x4157f8`); omitting it silently skips
   `SendMotoCmd` while returning `ok`. `onestep=0`: continuous until stop; `onestep=1`: single step.
-- `motor_speed` is ignored by `CgiDecoderControl` (`0x4157f8`); speed/cruise params live on
-  `command=101..105&param=<V>`. Travel: `H_Motor_step=6800`, `V_Motor_step=2252` (from get_misc).
+- `motor_speed` is ignored by `CgiDecoderControl` (`0x4157f8`); `decoder_control` `command=101..105`
+  do not exist (`SendMotoCmd` maxes out at 77). `camera_control.cgi?param=100` writes and reads
+  back `speed` in `get_camera_params.cgi`, but live physical testing (2026-12-16, `speed=1` vs
+  `speed=10`) showed no visible change in manual pan/tilt speed. Travel: `H_Motor_step=6800`,
+  `V_Motor_step=2252` (from `get_misc.cgi`).
 - Presets slot state: `get_sensor_preset.cgi` (result=-1 when none set);
   guard position select: `set_sensor_preset.cgi?sensorid=255&presetid=<1-5|0=off>`;
   full slot read: `trans_cmd_string.cgi?cmd=2161&command=0` (returned echo only on this unit).
@@ -76,23 +94,25 @@ against the real device on 2026-12-14 unless marked otherwise.
 
 | P | meaning | values |
 |---|---|---|
+| 5 | flip / mirror | `0` normal, `1` vertical flip, `2` horizontal mirror, `3` both (readback `flip`, verified 2026-12-16) |
+| 10 | OSD timestamp | `0` off, `1` on (readback `OSDEnable`, verified 2026-12-16) |
 | 14 | IR-cut | 0 off, 1 on (readback `ircut`) |
 | 24 / 25 | mic / speaker volume | 0-31 (readback `involume`/`outvolume`) |
 | 33 | night mode | 0 B&W, 1 full-color, 2 smart (readback `night_vision_mode`) |
-| 5 | flip | (documented; untested here) |
 
 ## trans_cmd_string.cgi - `?cmd=<N>&command=<C>&...`
 
 - **2109**: `command=0&light=<0|1>` spotlight, `&siren=<0|1>` siren (auto-off ~10 s),
   `&alarmLed=<0|1>`; `command=2` read → `lightStatus/sirenStatus/alarmLedStatus`.
+- **2125** (verified 2026-12-16): `command=0&hide_led_disable=<0|1>` status LED hide/show; `command=1` read -> `hide_led_disable`.
+- **2126** (verified 2026-12-16): `command=0&bHumanoidFrame=<0|1>&sensitive=<N>` humanoid detection box & sensitivity; `command=1` read -> `sensitive, bHumanoidFrame`.
 - **2127**: `command=0&enable=<0|1>` humanoid tracking; `command=1` read → `enable, track_status`.
 - **2101**: `command=1/2` telnet enable/disable (reboot clears; response prepends a `\x00` byte).
 - **2161**: `command=0` read preset slots (echo-only on this unit).
 - (from firmware/docs, untested live here: 2017 record/push schedules, 2108 strobe /
-  `Alarm_autoCountdown`, 2123 detection zones `md_reign%d`/`pd_reign%d` `0..17`, 2125 hide LED,
-  2126 humanoid frame/zoom/sensitivity, 2131 keepalive, 2135 alarm voice, 2204 TF record
-  resolution, 4100/4101 dual-lens linkage, 2400/2401 AI configs. Note: `2106` is dead code and
-  `2134` is not dispatched in `CgiGeneralTransor`.)
+  `Alarm_autoCountdown`, 2123 detection zones `md_reign%d`/`pd_reign%d` `0..17`, 2135 custom alarm
+  voice, 2204 TF record resolution, 4100/4101 dual-lens linkage, 2400/2401 AI configs. Note:
+  `2106` is dead code and `2134` is not dispatched in `CgiGeneralTransor`.)
 
 ## set_alarm.cgi (motion arming)
 
@@ -108,11 +128,17 @@ against the real device on 2026-12-14 unless marked otherwise.
 - `get_params.cgi` - FULL config dump (network, wifi incl. wpa_psk, alarm config, `WebPwd`,
   users, `rtsp_auth_enable`, `port=10935` (web UI port - closed on this unit)).
 - `get_misc.cgi` - PTZ internals: patrol rates, soft limits, `H/V_Motor_step`.
+- `set_datetime.cgi?now=<unix>&tz=<posix_offset>&ntp_enable=0&` (verified 2026-12-16) - sets
+  camera clock and timezone; `ntp_enable=0` is required so the camera's NTP client does not
+  immediately overwrite `now` via its built-in fallback NTP pool.
 - `get_whiteled_value.cgi` / `set_whiteled_value.cgi?whiteled=<0-100>` - spotlight brightness.
 - `get_rtsp.cgi`, `get_onvif.cgi` / `set_onvif.cgi?onvifenable=<0|1>`, `get_pnp_server.cgi`,
   `get_record.cgi`, `get_alarmlog.cgi`, `get_log.cgi`, `get_wifi_scan_result.cgi` (AP list+RSSI),
   `get_apwifi.cgi` (AP-fallback hotspot config, 192.168.168.1/24), `check_user.cgi`,
-  `web_get_alarm_voice.cgi` (custom alarm voice slot), `callstatus.cgi`, `qrcode_str.cgi`,
+  `web_get_alarm_voice.cgi` (custom alarm voice slot), `set_test_audio.cgi?audioType=<N>`
+  (verified 2026-12-16: `0`="reset succeeded" prompt only, `1`/`2`="use app to configure wifi",
+  `3`="wireless connection succeeded", `4`="network connection failed", `5`-`7`=silent,
+  `100`=loud siren/test audio, did not stop within 5 s before manual power-off), `callstatus.cgi`, `qrcode_str.cgi`,
   `moto_step_correct.cgi`, `irled_pwm_ctrl.cgi` (param name unresolved; night test needed).
 - **Broken/fake (advertised, non-functional)**: ONVIF RelativeMove (200 OK, no motion),
   AbsoluteMove, GetStatus position (always 0.0/0.0); ONVIF zoom spaces. `snapshot.cgi` not in

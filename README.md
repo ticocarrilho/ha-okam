@@ -60,16 +60,19 @@ control), see the **[Setup guide](docs/setup-guide.md)**.
 | Keep O-KAM app + HA coexistence (no-login Plaintext password for video & ONVIF PTZ, or optional 1-time O-KAM login for full local controls while keeping the app) | ✅ implemented |
 | Ethernet / wired LAN cameras (plug in, auto-discovered; skips WiFi sensor when `haveWifi=0`) | ✅ implemented |
 | Automatic RTSP + ONVIF unlock on adoption (+ Diagnostic **Enable RTSP / ONVIF** recovery button) | ✅ implemented |
-| Automatic LAN discovery cards (per-camera HA prompts) | ✅ implemented |
+| Automatic LAN discovery cards + cross-subnet `/24` unicast scanner | ✅ implemented |
 | Dynamic camera entities (1-5 lenses auto-detected, main + sub RTSP streams; native HA stream by default, external `go2rtc` opt-in) | ✅ implemented |
 | PTZ controls - directional buttons, stop, horizontal/vertical patrol switches (live status), center/calibrate, save/recall presets 1-5 (auto-hidden on fixed cameras) | ✅ implemented |
 | PTZ services for automations (`okam_local.ptz_move`, `ptz_stop`, `preset_goto`, `preset_set`, `patrol`, `center`) | ✅ implemented |
 | Spotlight - on/off + brightness | ✅ implemented |
+| Speaker & microphone volume sliders (`0-31`) | ✅ implemented |
 | Siren (with adaptive fast polling for the camera's ~10s auto-stop) | ✅ implemented |
 | IR-cut + night mode (B&W / full-color / smart) | ✅ implemented |
-| Humanoid tracking + motion-alarm arming switches | ✅ implemented |
+| Image orientation (normal / vertical flip / horizontal mirror / both) + OSD timestamp | ✅ implemented |
+| Hide status LED + humanoid tracking, detection box & motion-alarm arming switches | ✅ implemented |
+| Classic `PPPP` (UDP `32108`) & newer `HLP2P` / V4 (UDP `65530`) P2P transports (auto-detected, NAT/cross-subnet friendly on `HLP2P`) | ✅ implemented |
 | Diagnostic sensors (CPU, memory, active sessions, WiFi signal dBm) + pre-sanitized **Download diagnostics** | ✅ implemented |
-| Clock sync button (`set_datetime.cgi`, for WAN-blocked cameras) | ✅ implemented (needs live verify) |
+| Clock sync button (`set_datetime.cgi`, for WAN-blocked cameras) | ✅ implemented |
 | Diagnostic Restart camera button + disabled-by-default Factory reset & Developer telnet controls | ✅ implemented |
 
 ### Planned & in research
@@ -77,10 +80,9 @@ control), see the **[Setup guide](docs/setup-guide.md)**.
 | Feature | Status |
 |---|---|
 | Expanded Keep-App ONVIF controls (presets, home, clock sync, imaging via ONVIF `10080` without cloud) | 🧪 research |
-| Multi-subnet discovery (CIDR scan; manual IP entry already works cross-subnet) | 🔜 planned |
-| Speaker / media player (TTS, talk-back over P2P channel 3, IMA-ADPCM 8 kHz mono) | 🔜 protocol known |
-| Image, AI & lens controls (flip/mirror, 50/60 Hz anti-flicker, OSD, brightness/contrast, hide LED, dual-lens linkage, AI sensitivity) | 🧪 research |
-| Zoom & PTZ speed controls (`camera_control.cgi` params `30`/`31`/`32` & `100`) | 🧪 research |
+| Speaker / media player (TTS & talk-back over P2P channel 3 IMA-ADPCM, plus built-in chimes & custom alarm voices via `set_test_audio.cgi` / `cmd=2135`) | 🔜 protocol known |
+| Image & AI extras (50/60 Hz anti-flicker, brightness/contrast, dual-lens linkage, humanoid sensitivity / auto-zoom) | 🧪 research |
+| Zoom controls (`camera_control.cgi` params `30`/`31`/`32`; `param=100` PTZ speed had no visible effect on manual pan/tilt) | 🧪 research |
 | FPS / bitrate / rate-mode selects (`camera_control.cgi` params `6`, `12`, `13`, `17`, `19`-`23`) | 🧪 research |
 | SD-card recording browser (`get_record_file.cgi`, separate session required for playback) | 🧪 research |
 | Change Wi-Fi flow (`set_wifi.cgi` + SSID scan; opt-in confirmed flow with 2.4 GHz / password-typo / IP-change safeguards) | 🔜 planned (low priority) |
@@ -99,11 +101,12 @@ Legend: ✅ implemented · 🔜 planned · 🧪 research in progress · 🔬 not
 
 ## Tested hardware (compatibility)
 
-As of `v0.1.0`, all development and live verification happened on the maintainer's own hardware:
+Development and live verification happened on the maintainer's own hardware:
 
-- **EVERSECU dual-lens camera** (fixed + PTZ lens), paired with the O-KAM Pro app.
+- **EVERSECU dual-lens camera** (fixed + PTZ lens, firmware `ZH161.8.53.31`, classic `PPPP` UDP `32108` transport), paired with the O-KAM Pro app.
+- **O-KAM / VeePai camera** (firmware `10.201.120.54`, newer `HLP2P` / V4 UDP `65530` transport), live-verified including cross-subnet / double-NAT routing.
 
-Other O-KAM / EVERSECU / VStarCam-family models (single-lens, wired, battery, different firmware) are **untested**. The integration feature-detects (`haveMotor`, `haveWifi`, lens count) and degrades gracefully, but behavior may differ. If yours works (or doesn't), reporting the model + firmware via the camera-report issue template helps everyone.
+Other O-KAM / EVERSECU / VStarCam-family models (single-lens, wired, battery, different firmware) are **untested**. The integration feature-detects (`haveMotor`, `haveWifi`, lens count, and `PPPP` vs `HLP2P` transport) and degrades gracefully, but behavior may differ. If yours works (or doesn't), reporting the model + firmware via the camera-report issue template helps everyone.
 
 
 ## Contributing
