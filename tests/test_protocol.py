@@ -157,6 +157,29 @@ class TestOkamClientCommands(unittest.TestCase):
         self.assertEqual(pdict["loginpas"], "plaintext88")
         self.assertNotIn("userId", pdict)
 
+    def test_imaging_and_led_ai_commands(self) -> None:
+        self.client.flip_mode(self.session, 3)
+        path, params = self.session.request.call_args.args
+        self.assertEqual(path, "camera_control.cgi")
+        self.assertEqual((dict(params)["param"], dict(params)["value"]), ("5", "3"))
+        with self.assertRaises(ValueError):
+            self.client.flip_mode(self.session, 4)
+
+        self.client.osd(self.session, False)
+        _, params = self.session.request.call_args.args
+        self.assertEqual((dict(params)["param"], dict(params)["value"]), ("10", "0"))
+
+        self.client.hide_led(self.session, True)
+        path, params = self.session.request.call_args.args
+        self.assertEqual(path, "trans_cmd_string.cgi")
+        p = dict(params)
+        self.assertEqual((p["cmd"], p["command"], p["hide_led_disable"]), ("2125", "0", "1"))
+
+        self.client.humanoid_frame(self.session, True)
+        _, params = self.session.request.call_args.args
+        p = dict(params)
+        self.assertEqual((p["cmd"], p["command"], p["bHumanoidFrame"]), ("2126", "0", "1"))
+
 
 class TestAdopt(unittest.TestCase):
     def test_adopt_mints_credentials_and_unlocks_rtsp(self) -> None:
@@ -353,6 +376,38 @@ class TestValidationAndResilience(unittest.TestCase):
                 cloud_import.fetch_cloud_cameras("user@example.com", "wrong")
 
         self.assertEqual(sum("/login/token" in u for u in calls), 1)
+
+    def test_hlp2p_parse_uid_and_beacon_roundtrip(self) -> None:
+        import struct
+
+        from okam import hlp2p
+
+        self.assertEqual(hlp2p.parse_transport_uid("ABCD-012345-XYZ"), (b"ABCD", 12345))
+        self.assertEqual(hlp2p.parse_transport_uid("ABCD012345"), (b"ABCD", 12345))
+        self.assertIsNone(hlp2p.parse_transport_uid("bad"))
+
+        pt = struct.pack("<II4sI", hlp2p._HLP2P_APP_ID, 0, b"ABCD", 12345)
+        pkt = b"\x03" + hlp2p._aes_enc(hlp2p._HLP2P_KEY_418, pt)
+        self.assertEqual(hlp2p.decode_beacon(pkt), ("ABCD-012345", b"ABCD", 12345))
+
+        probe = hlp2p.build_discovery_probe()
+        self.assertEqual(len(probe), 17)
+        self.assertEqual(probe[0], 0x00)
+        reply_pt = struct.pack("<I", hlp2p._HLP2P_APP_ID) + b"ABCD00012345"
+        reply = b"\x01" + hlp2p._aes_enc(hlp2p._HLP2P_KEY_418, reply_pt) + b"XYZAB"
+        self.assertEqual(hlp2p.decode_discovery_reply(reply), "ABCD-012345")
+
+    def test_parse_subnet_cidr(self) -> None:
+        from okam.discovery import parse_subnet_cidr
+
+        net = parse_subnet_cidr("192.168.20.0/24")
+        self.assertEqual(str(net), "192.168.20.0/24")
+        net_star = parse_subnet_cidr("192.168.20.*")
+        self.assertEqual(str(net_star), "192.168.20.0/24")
+        with self.assertRaises(ValueError):
+            parse_subnet_cidr("10.0.0.0/16")
+        with self.assertRaises(ValueError):
+            parse_subnet_cidr("not-a-subnet")
 
 
 if __name__ == "__main__":
