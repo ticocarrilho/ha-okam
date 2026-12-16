@@ -1,7 +1,13 @@
-# Open research questions
+# Open protocol research (unverified / work in progress)
 
-Items here are **not yet live-verified**. Move them to `cgi-reference.md` only after testing
-against a real camera. See AGENTS.md rule 4.
+This file is the **contributor and developer scratchpad** for firmware disassembly notes,
+unverified CGI parameters, and open protocol questions.
+
+- **Do not treat items here as confirmed behavior.** Everything in this file is unverified
+  against live hardware unless explicitly noted.
+- Once an item is executed and confirmed on a real camera, move it to
+  [`cgi-reference.md`](cgi-reference.md) with the firmware version and date (see `AGENTS.md` rule 4).
+- User-facing planned features belong in the roadmap table in [`README.md`](../../README.md).
 
 ## 1. Alarm event delivery (blocks: camera-native motion/humanoid binary_sensor)
 
@@ -97,7 +103,10 @@ and `SendMotoCmd` (`0x510d50`):
 `CgiCameraControl` (`0x415448`) dispatches into `H264VideoControlProc` (`0x5ebe14`, 101-entry jump
 table at `0x78ea00`). Live-verified params are in `cgi-reference.md` (`14`, `24`, `25`, `33`);
 additional disassembled params awaiting live verification:
-- Image/OSD: `1` brightness, `2` contrast, `3` env/flicker, `5` mirror/flip (`H264SetMirrFlip`),
+- Image/OSD: `1` brightness, `2` contrast, `3` env/flicker (anti-flicker / mains
+  frequency, 50 Hz vs 60 Hz - value encoding unknown: `0/1`? literal `50/60`?
+  per-sensor or global? readback key in `get_camera_params.cgi` unknown; needs a
+  live test under flickering light before any select is shipped), `5` mirror/flip (`H264SetMirrFlip`),
   `7` defaults, `8` saturation, `9` hue, `10` OSD (`H264OsdShow`).
 - Stream: `6` / `12` / `17` FPS (main/sub/subsub; `12` clamped `[5,30]`), `13` / `19` / `20`
   bitrate (main/sub/subsub; `13` clamped `[128,4096]`), `21` / `22` / `23` rate mode.

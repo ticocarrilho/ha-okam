@@ -79,7 +79,7 @@ control), see the **[Setup guide](docs/setup-guide.md)**.
 | Expanded Keep-App ONVIF controls (presets, home, clock sync, imaging via ONVIF `10080` without cloud) | 🧪 research |
 | Multi-subnet discovery (CIDR scan; manual IP entry already works cross-subnet) | 🔜 planned |
 | Speaker / media player (TTS, talk-back over P2P channel 3, IMA-ADPCM 8 kHz mono) | 🔜 protocol known |
-| Image, AI & lens controls (flip/mirror, OSD, brightness/contrast, hide LED, dual-lens linkage, AI sensitivity) | 🧪 research |
+| Image, AI & lens controls (flip/mirror, 50/60 Hz anti-flicker, OSD, brightness/contrast, hide LED, dual-lens linkage, AI sensitivity) | 🧪 research |
 | Zoom & PTZ speed controls (`camera_control.cgi` params `30`/`31`/`32` & `100`) | 🧪 research |
 | FPS / bitrate / rate-mode selects (`camera_control.cgi` params `6`, `12`, `13`, `17`, `19`-`23`) | 🧪 research |
 | SD-card recording browser (`get_record_file.cgi`, separate session required for playback) | 🧪 research |
@@ -95,7 +95,7 @@ Legend: ✅ implemented · 🔜 planned · 🧪 research in progress · 🔬 not
 - [RTSP & Frigate guide](docs/rtsp-frigate.md) - RTSP streams (single & multi-lens), ONVIF, and NVR config
 - [go2rtc guide](docs/go2rtc.md) - WebRTC low latency and snapshots
 - [Debug logging](docs/debug-logging.md) - troubleshooting
-- [Protocol reference](docs/protocol/cgi-reference.md), [cloud credential import](docs/protocol/cloud-import.md), & [open research](docs/protocol/research.md) - for contributors
+- [Protocol reference](docs/protocol/cgi-reference.md) (live-verified), [cloud credential import](docs/protocol/cloud-import.md), & [open research](docs/protocol/research.md) (unverified contributor notes)
 
 ## Tested hardware (compatibility)
 
