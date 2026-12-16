@@ -119,11 +119,14 @@ EVERSECU. "O-KAM" and related names are used solely to identify camera compatibi
   Their MIT license requires this attribution; their notices are preserved in the cipher module.
 - **[alejandr003/CamReverse]** - independent O-KAM reverse-engineering, used as a cross-reference
   during research (all claims here were additionally verified against real hardware).
+- **[feletoch/-O-KAM-local-control-research]** - independent O-KAM local control research and
+  protocol documentation, used as a reference during development.
 - **thingino-firmware community** - compiled-in CGI endpoint discovery method.
 - VStarCam / veesky official CGI documentation - cross-reference for command semantics.
 
 [vstarcam-p2p-decrypt]: https://github.com/BrownFineSecurity/vstarcam-p2p-decrypt
 [alejandr003/CamReverse]: https://github.com/alejandr003/CamReverse
+[feletoch/-O-KAM-local-control-research]: https://github.com/feletoch/-O-KAM-local-control-research
 
 ## License
 
