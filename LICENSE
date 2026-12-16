@@ -19,10 +19,3 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-
----
-
-Third-party notice: the P2P substitution cipher table and algorithm documented
-by Brown Fine Security (https://github.com/BrownFineSecurity/vstarcam-p2p-decrypt)
-are used under the MIT license; their attribution is preserved in the cipher
-module and in the protocol documentation.

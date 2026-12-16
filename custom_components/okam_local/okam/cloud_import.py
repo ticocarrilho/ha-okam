@@ -8,12 +8,12 @@ control runs 100% locally over P2P UDP while keeping the stock O-KAM app working
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import hashlib
 import json
 import urllib.error
 import urllib.parse
 import urllib.request
+from dataclasses import dataclass
 
 from cryptography.hazmat.primitives import padding
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes

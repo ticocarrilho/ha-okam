@@ -290,6 +290,7 @@ class TestValidationAndResilience(unittest.TestCase):
 
     def test_cloud_derive_owner_password_and_fetch(self) -> None:
         import hashlib
+
         from cryptography.hazmat.primitives import padding
         from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
         from okam import cloud_import

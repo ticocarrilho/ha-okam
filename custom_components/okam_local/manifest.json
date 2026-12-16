@@ -3,7 +3,7 @@
   "name": "O-KAM Local",
   "codeowners": ["@ticocarrilho"],
   "config_flow": true,
-  "dependencies": ["stream"],
+  "dependencies": ["http", "stream"],
   "documentation": "https://github.com/ticocarrilho/ha-okam",
   "integration_type": "device",
   "iot_class": "local_polling",

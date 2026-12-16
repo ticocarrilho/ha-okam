@@ -12,7 +12,6 @@ import logging
 from urllib.parse import quote
 
 from aiohttp import ClientError
-
 from homeassistant.components.camera import Camera, CameraEntityFeature
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
