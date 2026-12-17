@@ -57,9 +57,20 @@ class OkamClient:
             params.append(("userId", c.user_id))
         return params
 
-    def request(self, session: OkamSession, path: str,
-                extra: list[tuple[str, str]], expect: str = "result=") -> dict[str, str]:
-        body = session.request(path, self._base() + extra, expect=expect)
+    def request(
+        self,
+        session: OkamSession,
+        path: str,
+        extra: list[tuple[str, str]],
+        expect: str = "result=",
+        grace: float | None = None,
+    ) -> dict[str, str]:
+        if grace is None:
+            body = session.request(path, self._base() + extra, expect=expect)
+        else:
+            body = session.request(
+                path, self._base() + extra, expect=expect, grace=grace
+            )
         return parse_vars(body)
 
     # -- status --------------------------------------------------------------
@@ -147,14 +158,14 @@ class OkamClient:
         self.request(session, "decoder_control.cgi", [
             ("command", str(cmd)), ("onestep", "1" if onestep else "0"),
             ("motor_speed", str(speed)),
-        ])
+        ], grace=0.05)
 
     def ptz_stop(self, session: OkamSession, direction: str) -> None:
         cmd = {"up": 1, "down": 3, "left": 5, "right": 7}.get(direction)
         if cmd is None:
             raise ValueError(f"invalid direction: {direction}")
         self.request(session, "decoder_control.cgi",
-                     [("command", str(cmd)), ("onestep", "0")])
+                     [("command", str(cmd)), ("onestep", "0")], grace=0.05)
 
     def ptz_center(self, session: OkamSession) -> None:
         self.request(session, "decoder_control.cgi", [("command", "25"), ("onestep", "0")])

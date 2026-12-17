@@ -22,6 +22,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 
 from .const import CONF_RTSP_PASSWORD, DEFAULT_DEVICE_PASSWORD, POLL_INTERVAL_SECONDS
 from .okam.commands import OkamClient
+from .okam.nvr import NvrError, OkamNvrClient, OsdConfig
 from .okam.onvif import OnvifPtzClient
 from .okam.session import Credentials, OkamError, OkamSession, SessionConfig
 
@@ -43,6 +44,7 @@ class OkamData:
     motion_armed: str = "0"
     siren_status: str = "0"
     wifi_rssi: int | None = None
+    osd: OsdConfig | None = None
 
 
 class OkamCoordinator(DataUpdateCoordinator[OkamData]):
@@ -74,6 +76,7 @@ class OkamCoordinator(DataUpdateCoordinator[OkamData]):
         self._force_heavy = False
         self._onvif: OnvifPtzClient | None = None
         self._ptz_stop_unsub = None
+        self.ptz_busy = False
         self.go2rtc_names: dict[str, str] = {}
         self.go2rtc_enabled = False
         self.platforms: list = []
@@ -128,6 +131,12 @@ class OkamCoordinator(DataUpdateCoordinator[OkamData]):
             data.hide_led_disable = self.data.hide_led_disable
             data.humanoid_frame = self.data.humanoid_frame
             data.wifi_rssi = self.data.wifi_rssi
+            data.osd = self.data.osd
+            if self.is_coexist and self._heavy:
+                try:
+                    data.osd = OkamNvrClient(self.creds.host, timeout=2.0).get_osd()
+                except NvrError:
+                    pass
             return
         try:
             data.camera_params = self._call(
@@ -167,6 +176,10 @@ class OkamCoordinator(DataUpdateCoordinator[OkamData]):
                 data.wifi_rssi = rssi if rssi is not None else self.data.wifi_rssi
             except OkamError:
                 data.wifi_rssi = self.data.wifi_rssi
+        try:
+            data.osd = OkamNvrClient(self.creds.host, timeout=2.0).get_osd()
+        except NvrError:
+            data.osd = self.data.osd
 
     def _poll(self) -> OkamData:
         _LOGGER.debug("polling %s", self.creds.host)
@@ -276,3 +289,44 @@ class OkamCoordinator(DataUpdateCoordinator[OkamData]):
             raise HomeAssistantError(f"ONVIF PTZ stop failed: {err}") from err
         if not ok:
             raise HomeAssistantError("ONVIF PTZ stop rejected by camera")
+
+    async def async_set_osd(
+        self,
+        *,
+        text: str | None = None,
+        show_text: bool | None = None,
+        show_date: bool | None = None,
+        text_position: int | None = None,
+        date_position: int | None = None,
+    ) -> OsdConfig:
+        """Update live H.264 OSD overlay via TCP 9001 without rebooting."""
+        nvr = OkamNvrClient(self.creds.host)
+
+        def _apply() -> OsdConfig:
+            base = self.data.osd
+            if base is None:
+                base = nvr.get_osd()
+            next_alias = base.alias if text is None else text
+            if show_text is None:
+                next_name_enable = (
+                    bool(next_alias.strip()) if text is not None else base.name_enable
+                )
+            else:
+                next_name_enable = bool(show_text)
+            updated = OsdConfig(
+                alias=next_alias,
+                name_enable=next_name_enable,
+                date_enable=base.date_enable if show_date is None else bool(show_date),
+                name_pos=base.name_pos if text_position is None else int(text_position),
+                date_pos=base.date_pos if date_position is None else int(date_position),
+            )
+            nvr.set_osd(updated)
+            return updated
+
+        try:
+            updated = await self.hass.async_add_executor_job(_apply)
+        except NvrError as err:
+            raise HomeAssistantError(f"O-KAM OSD update failed: {err}") from err
+        self.data.osd = updated
+        self.async_set_updated_data(self.data)
+        return updated

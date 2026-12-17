@@ -74,3 +74,12 @@ several of them were learned the hard way (a batched probe once factory-reset a 
     file paths, removed config keys), add a regression check to
     `tests/test_manifest_and_translations.py` (see `test_no_stale_references`) so the old
     identifier cannot silently return; skip adding tests for routine UI copy edits.
+
+## Public-doc hygiene (remote-visible files)
+
+18. **Never reference local artifacts in anything that ships.** Files under `.git/findings/`
+    (FINDINGS/HANDOFF), paths on the maintainer's machine (e.g. probe/dump directories),
+    internal session names, and private notes must never be named in README, `docs/`,
+    strings/services files, release notes, or commit messages. Those readers only have
+    the public repo; a dangling local reference is a broken link and leaks workflow
+    internals. Describe the work itself ("static trace pending"), never where the notes live.

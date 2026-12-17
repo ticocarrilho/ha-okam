@@ -53,8 +53,16 @@ code are distributed. Everything below was verified live against real devices un
   Auth = WS-UsernameToken Digest, user `admin`, password = `WebPwd` (`ExPwd`).
 - **RTSP**: port 10554 = PTZ lens, port **10555** = fixed lens; `/tcp/av0_0` (main) and
   `/tcp/av0_1` (sub). Digest auth, realm `RTSPD`, user `admin`, password = `WebPwd` (`ExPwd`).
+- **Local NVR command channel (TCP `9001`, live-verified 2026-12-17 on both `ZH161.8.53.31` and `10.201.120.54`)**:
+  - 20-byte little-endian header: `<IIIII` (`magic=0x5a6b7c8d`, `cmd`, `payload_len`, `ssrc`, `zlib.crc32(hdr[:16])`).
+  - Login `cmd=0x1000` XOR-encrypted with static 16-byte key (`462ae3bb62a646e1c5f4b6a1f96f6eaa`), payload `{"key":0,"user":"admin","passwd":"123456"}`, returns `{"key":<int>}`.
+  - Post-login payloads use a 16-byte repeating XOR key derived as `MD5("tVsipKer(c:%08x.s:%08x)" % (0, key))`.
+  - `cmd=0x2017` (`get_osd`) returns `{"alias":"","DateEnable":1,"NameEnable":0,"eDatePos":0,"eNamePos":3}`; `cmd=0x2018` (`set_osd`) updates live H.264 OSD overlay text, visibility, and corner positions (`0..3`) on all lenses immediately without reboot (`alias` is string; `NameEnable`/`DateEnable`/`eNamePos`/`eDatePos` must be JSON integers).
+  - `cmd=0x1011` (`get_status`) returns `{"bTalk":0,"bPtzReset":0,"bPtzTour":0}`.
+  - Corner indexes are not portable across firmwares (observed live 2026-12-17: index `1` is top-left on `ZH161.8.53.31` but bottom-right on `10.201.120.54`). Do not assume a fixed corner per index. See `research.md` section 17.
 - Telnet backdoor: `trans_cmd_string.cgi?cmd=2101&command=1` enables (until reboot),
   login `vstarcam2017`/`20170912` = root. `command=2` disables. Port 23.
+  See [Firmware dump guide](../firmware-dump.md) to dump your camera firmware.
 - Unknown CGI → `var cgi="not support"`. Unknown trans_cmd cmd → bare `var cmd=<N>;` echo.
 
 ## Credentials lifecycle

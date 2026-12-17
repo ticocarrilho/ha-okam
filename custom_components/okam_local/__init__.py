@@ -31,6 +31,7 @@ from .const import (
 )
 from .coordinator import OkamCoordinator
 from .okam.discovery import discover
+from .okam.nvr import MAX_OSD_TEXT_LEN
 from .okam.session import Credentials
 
 PLATFORMS = [
@@ -39,11 +40,13 @@ PLATFORMS = [
     Platform.NUMBER,
     Platform.SWITCH,
     Platform.SELECT,
+    Platform.TEXT,
     Platform.BUTTON,
     Platform.SENSOR,
 ]
 COEXIST_PLATFORMS = [
     Platform.CAMERA,
+    Platform.TEXT,
     Platform.BUTTON,
     Platform.SENSOR,
 ]
@@ -116,6 +119,11 @@ ATTR_ONESTEP = "onestep"
 ATTR_PRESET = "preset"
 ATTR_AXIS = "axis"
 ATTR_ENABLE = "enable"
+ATTR_TEXT = "text"
+ATTR_SHOW_TEXT = "show_text"
+ATTR_SHOW_DATE = "show_date"
+ATTR_TEXT_POSITION = "text_position"
+ATTR_DATE_POSITION = "date_position"
 
 PTZ_MOVE_SCHEMA = cv.make_entity_service_schema(
     {
@@ -139,6 +147,19 @@ PATROL_SCHEMA = cv.make_entity_service_schema(
     }
 )
 CENTER_SCHEMA = cv.make_entity_service_schema({})
+SET_OSD_SCHEMA = cv.make_entity_service_schema(
+    {
+        vol.Optional(ATTR_TEXT): vol.All(cv.string, vol.Length(max=MAX_OSD_TEXT_LEN)),
+        vol.Optional(ATTR_SHOW_TEXT): cv.boolean,
+        vol.Optional(ATTR_SHOW_DATE): cv.boolean,
+        vol.Optional(ATTR_TEXT_POSITION): vol.All(
+            vol.Coerce(int), vol.Range(min=0, max=3)
+        ),
+        vol.Optional(ATTR_DATE_POSITION): vol.All(
+            vol.Coerce(int), vol.Range(min=0, max=3)
+        ),
+    }
+)
 
 
 def _coordinator_for(hass: HomeAssistant, call: ServiceCall) -> OkamCoordinator:
@@ -214,6 +235,16 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
             )
         await coordinator.async_command(lambda client, session: client.ptz_center(session))
 
+    async def handle_set_osd(call: ServiceCall) -> None:
+        coordinator = _coordinator_for(hass, call)
+        await coordinator.async_set_osd(
+            text=call.data.get(ATTR_TEXT),
+            show_text=call.data.get(ATTR_SHOW_TEXT),
+            show_date=call.data.get(ATTR_SHOW_DATE),
+            text_position=call.data.get(ATTR_TEXT_POSITION),
+            date_position=call.data.get(ATTR_DATE_POSITION),
+        )
+
     ensure_qr_view(hass)
 
     hass.services.async_register(
@@ -233,6 +264,9 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
     )
     hass.services.async_register(
         DOMAIN, "center", handle_center, schema=CENTER_SCHEMA
+    )
+    hass.services.async_register(
+        DOMAIN, "set_osd", handle_set_osd, schema=SET_OSD_SCHEMA
     )
 
     async def _async_discover_cameras(_now=None) -> None:
@@ -297,7 +331,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         reg = er.async_get(hass)
         for ent in er.async_entries_for_config_entry(reg, entry.entry_id):
             keep = (
-                ent.domain == "camera"
+                ent.domain in ("camera", "text")
                 or (ent.domain == "sensor" and not ent.unique_id.endswith("_wifi_rssi"))
                 or (
                     ent.domain == "button"

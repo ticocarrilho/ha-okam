@@ -2,14 +2,25 @@
 
 from __future__ import annotations
 
+import asyncio
+
 from homeassistant.components.button import ButtonDeviceClass, ButtonEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.util import dt as dt_util
 
 from .coordinator import OkamCoordinator
 from .entity import OkamEntity
+
+# How long the motor is driven per nudge. Measured on ZH161: steps ~= 520/s
+# after a ~0.3s start-up, so 0.3s gave ~105 steps and 0.75s gives ~330.
+PTZ_NUDGE_HOLD = 0.75
+# Only race a P2P move when ONVIF has not answered by then. Benchmarked on the
+# same camera: ONVIF move median 0.03s (11/12 fast), P2P move median 0.38s and
+# several runs where the motor swept the whole range, so P2P is a last resort.
+PTZ_HEDGE_AFTER = 1.0
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_entities) -> None:
@@ -94,10 +105,11 @@ PTZ_ICONS = {
 
 
 class OkamPTZMove(OkamEntity, ButtonEntity):
-    """Start a PTZ move; the camera stops it automatically after ~3 seconds.
+    """Short, guarded PTZ nudge (~0.4 seconds) that awaits completion.
 
-    Press = 3-second nudge (safe, no runaway motion). The PTZ stop button
-    stops immediately if needed before the auto-stop fires.
+    Ignores rapid repeat taps while a nudge is already in progress so impatient
+    clicks do not queue up multiple delayed moves. For continuous press-and-hold
+    movement, use the `okam_local.ptz_move` and `okam_local.ptz_stop` services.
     """
 
     def __init__(self, coordinator: OkamCoordinator, entry_id: str, direction: str) -> None:
@@ -106,22 +118,83 @@ class OkamPTZMove(OkamEntity, ButtonEntity):
         self._attr_icon = PTZ_ICONS[direction]
         self._direction = direction
 
+    async def _redundant_stop(self, direction: str) -> None:
+        """Stop over ONVIF and P2P at once, then ONVIF again.
+
+        Measured on a ZH161 camera: the ONVIF Stop alone took 0.16s to 1.5s,
+        and the motor keeps running until it lands (about 500 steps/s), which
+        caused overshoot. Racing a second path plus one repeat bounds that.
+        """
+
+        def _p2p_stop(client, session) -> None:
+            client.ptz_stop(session, direction)
+
+        tasks = [self.coordinator.async_onvif_stop()]
+        if not self.coordinator.is_coexist:
+            tasks.append(self.coordinator.async_command(_p2p_stop))
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(*tasks, return_exceptions=True), timeout=2.0
+            )
+        except TimeoutError:
+            pass
+        try:
+            await asyncio.sleep(0.15)
+            await self.coordinator.async_onvif_stop()
+        except Exception:  # noqa: BLE001 - best-effort repeat
+            pass
+
     async def async_press(self) -> None:
-        direction = self._direction
-
-        if self.coordinator.is_coexist:
-            await self.coordinator.async_onvif_move(direction, speed=0.5)
-            self.coordinator.schedule_ptz_stop(2.0, self.coordinator.async_onvif_stop)
+        if self.coordinator.ptz_busy:
             return
+        self.coordinator.ptz_busy = True
+        direction = self._direction
+        coord = self.coordinator
 
-        async def stop_later() -> None:
-            await self.coordinator.async_command(
-                lambda client, session: client.ptz_stop(session, direction))
+        def _p2p_move(client, session) -> None:
+            client.ptz_move(session, direction, speed=10)
 
-        await self.coordinator.async_command(
-            lambda client, session: client.ptz_move(session, direction, speed=10))
-        # auto-stop 3 seconds later; another PTZ press or PTZ stop cancels early
-        self.coordinator.schedule_ptz_stop(3.0, stop_later)
+        async def _move_hedged() -> list[asyncio.Task]:
+            """Start the move on ONVIF; if it is slow, race a P2P move.
+
+            The camera's ONVIF server occasionally takes 0.5s to 5s to accept a
+            move. Returns the move tasks so late arrivals can be re-stopped.
+            """
+            tasks = [asyncio.ensure_future(coord.async_onvif_move(direction, speed=0.5))]
+            done, _ = await asyncio.wait(tasks, timeout=PTZ_HEDGE_AFTER)
+            onvif_ok = bool(done) and tasks[0].exception() is None
+            if not onvif_ok and not coord.is_coexist:
+                tasks.append(asyncio.ensure_future(coord.async_command(_p2p_move)))
+            pending = set(tasks)
+            while pending:
+                done, pending = await asyncio.wait(
+                    pending, return_when=asyncio.FIRST_COMPLETED
+                )
+                if any(t.exception() is None for t in done):
+                    return tasks
+            raise HomeAssistantError("PTZ move failed on every path")
+
+        tasks: list[asyncio.Task] = []
+        try:
+            tasks = await _move_hedged()
+            try:
+                await asyncio.sleep(PTZ_NUDGE_HOLD)
+            finally:
+                late = [t for t in tasks if not t.done()]
+                await self._redundant_stop(direction)
+                if late:
+                    # A slow move can land after our stop and would run the
+                    # motor on. Wait for it, then stop again.
+                    await asyncio.wait(late, timeout=6.0)
+                    await self._redundant_stop(direction)
+        finally:
+            for t in tasks:
+                if not t.done():
+                    t.cancel()
+            for t in tasks:
+                if t.done() and not t.cancelled():
+                    t.exception()  # mark retrieved
+            self.coordinator.ptz_busy = False
 
 
 class OkamPTZStop(OkamEntity, ButtonEntity):

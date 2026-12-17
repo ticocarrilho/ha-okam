@@ -296,10 +296,14 @@ class Hlp2pSession:
         path: str,
         params: dict[str, str] | list[tuple[str, str]],
         expect: str = "result=",
+        grace: float | None = None,
     ) -> str:
         """Send a CGI request over HLP2P and return the reassembled response body."""
         if self.sock is None or self.peer is None:
             raise OkamError("HLP2P session is not open")
+        grace_window = (
+            min(0.3, self.config.grace_window) if grace is None else grace
+        )
         req_bytes = f"GET /{path.lstrip('/')}?{encode_query(params)}".encode("utf-8")
         hdr_8 = b"\x01\x0a\x00\x00" + struct.pack("<I", len(req_bytes))
 
@@ -328,6 +332,8 @@ class Hlp2pSession:
             while time.monotonic() < deadline:
                 if grace_until is not None and time.monotonic() >= grace_until:
                     break
+                if grace_until is not None and grace_window < 0.25:
+                    self.sock.settimeout(max(0.02, grace_window))
                 try:
                     pkt, _addr = self.sock.recvfrom(65535)
                 except TimeoutError:
@@ -361,7 +367,7 @@ class Hlp2pSession:
                         if re.search(r"result=\s*-\d+", combined):
                             raise OkamError(f"{path} failed: {combined.strip()[:120]}")
                         if expect in combined:
-                            grace_until = time.monotonic() + min(0.3, self.config.grace_window)
+                            grace_until = time.monotonic() + grace_window
             if decoded_chunks:
                 combined = "\n".join(decoded_chunks)
                 if expect in combined or "result=" in combined:

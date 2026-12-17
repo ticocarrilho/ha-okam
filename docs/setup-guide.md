@@ -15,11 +15,14 @@ You can run your camera **100% locally** (no O-KAM app) or **keep the O-KAM app 
 | Spotlight, siren, night mode, IR-cut | Yes | Yes | No |
 | Speaker & microphone volume sliders | Yes | Yes | No |
 | Image orientation, OSD timestamp, hide status LED | Yes | Yes | No |
+| Live OSD overlay text and corner positions (`OSD text` entity, `set_osd` service) | Yes | Yes | Yes |
 | Humanoid tracking, detection box, motion arming | Yes | Yes | No |
 | Clock sync, restart, WiFi signal | Yes | Yes | CPU / memory / users only |
 | O-KAM Pro mobile app still works | No (cloud removed) | Yes | Yes |
 | O-KAM login needed | Never | Once at setup (never saved) | Never |
 | Works 100% offline (WAN blocked) | Yes | Yes (after setup; app needs internet) | Needs internet for the phone app |
+
+The overlay uses the local TCP 9001 channel, so it works in no-login mode too.
 
 ---
 

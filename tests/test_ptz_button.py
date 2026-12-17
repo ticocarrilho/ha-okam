@@ -1,0 +1,202 @@
+"""Unit tests for OkamPTZMove hedged nudge and late-arrival stop protection."""
+
+from __future__ import annotations
+
+import asyncio
+import importlib.util
+import sys
+import types
+import unittest
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock, patch
+
+_INTEGRATION_DIR = Path(__file__).resolve().parents[1] / "custom_components" / "okam_local"
+
+
+class _FakeHomeAssistantError(Exception):
+    pass
+
+
+def _load_button_module():
+    """Import custom_components.okam_local.button with minimal HA stubs."""
+    ha = types.ModuleType("homeassistant")
+    ha_comp = types.ModuleType("homeassistant.components")
+    ha_btn = types.ModuleType("homeassistant.components.button")
+    ha_btn.ButtonDeviceClass = types.SimpleNamespace(RESTART="restart")
+    ha_btn.ButtonEntity = type("ButtonEntity", (), {})
+
+    ha_ce = types.ModuleType("homeassistant.config_entries")
+    ha_ce.ConfigEntry = object
+
+    ha_core = types.ModuleType("homeassistant.core")
+    ha_core.HomeAssistant = object
+
+    ha_exc = types.ModuleType("homeassistant.exceptions")
+    ha_exc.HomeAssistantError = _FakeHomeAssistantError
+
+    ha_helpers = types.ModuleType("homeassistant.helpers")
+    ha_entity = types.ModuleType("homeassistant.helpers.entity")
+    ha_entity.EntityCategory = types.SimpleNamespace(CONFIG="config", DIAGNOSTIC="diagnostic")
+
+    ha_util = types.ModuleType("homeassistant.util")
+    ha_dt = types.ModuleType("homeassistant.util.dt")
+    ha_dt.now = MagicMock()
+    ha_util.dt = ha_dt
+
+    pkg_cc = types.ModuleType("custom_components")
+    pkg_okam = types.ModuleType("custom_components.okam_local")
+    pkg_okam.__path__ = [str(_INTEGRATION_DIR)]
+
+    coord_mod = types.ModuleType("custom_components.okam_local.coordinator")
+    coord_mod.OkamCoordinator = object
+
+    entity_mod = types.ModuleType("custom_components.okam_local.entity")
+
+    class _FakeOkamEntity:
+        def __init__(self, coordinator, entry_id: str, key: str) -> None:
+            self.coordinator = coordinator
+            self.entry_id = entry_id
+            self.key = key
+
+    entity_mod.OkamEntity = _FakeOkamEntity
+
+    stubs = {
+        "homeassistant": ha,
+        "homeassistant.components": ha_comp,
+        "homeassistant.components.button": ha_btn,
+        "homeassistant.config_entries": ha_ce,
+        "homeassistant.core": ha_core,
+        "homeassistant.exceptions": ha_exc,
+        "homeassistant.helpers": ha_helpers,
+        "homeassistant.helpers.entity": ha_entity,
+        "homeassistant.util": ha_util,
+        "homeassistant.util.dt": ha_dt,
+        "custom_components": pkg_cc,
+        "custom_components.okam_local": pkg_okam,
+        "custom_components.okam_local.coordinator": coord_mod,
+        "custom_components.okam_local.entity": entity_mod,
+    }
+    spec = importlib.util.spec_from_file_location(
+        "custom_components.okam_local.button",
+        _INTEGRATION_DIR / "button.py",
+    )
+    assert spec and spec.loader
+    with patch.dict(sys.modules, stubs):
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+    return mod
+
+
+def _make_coordinator(is_coexist: bool = False) -> MagicMock:
+    coord = MagicMock()
+    coord.ptz_busy = False
+    coord.is_coexist = is_coexist
+    coord.async_onvif_move = AsyncMock(return_value=True)
+    coord.async_onvif_stop = AsyncMock(return_value=True)
+    coord.async_command = AsyncMock(return_value=None)
+    return coord
+
+
+class TestOkamPTZMove(unittest.IsolatedAsyncioTestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.btn_mod = _load_button_module()
+
+    async def test_fast_onvif_skips_p2p_hedge(self) -> None:
+        coord = _make_coordinator(is_coexist=False)
+        btn = self.btn_mod.OkamPTZMove(coord, "entry1", "left")
+
+        with (
+            patch.object(self.btn_mod, "PTZ_HEDGE_AFTER", 0.05),
+            patch.object(self.btn_mod, "PTZ_NUDGE_HOLD", 0.01),
+            patch.object(btn, "_redundant_stop", new=AsyncMock()) as stop_mock,
+        ):
+            await btn.async_press()
+
+        coord.async_onvif_move.assert_awaited_once_with("left", speed=0.5)
+        coord.async_command.assert_not_awaited()
+        stop_mock.assert_awaited_once_with("left")
+        self.assertFalse(coord.ptz_busy)
+
+    async def test_slow_onvif_hedges_with_p2p_and_restops_late_arrival(self) -> None:
+        coord = _make_coordinator(is_coexist=False)
+        release_onvif = asyncio.Event()
+
+        async def slow_onvif(direction: str, speed: float = 0.5) -> bool:
+            await release_onvif.wait()
+            return True
+
+        coord.async_onvif_move = AsyncMock(side_effect=slow_onvif)
+        btn = self.btn_mod.OkamPTZMove(coord, "entry1", "right")
+
+        stop_calls: list[str] = []
+
+        async def record_stop(direction: str) -> None:
+            stop_calls.append(direction)
+            if len(stop_calls) == 1:
+                # Simulate the stalled ONVIF move landing right after our first stop.
+                release_onvif.set()
+
+        with (
+            patch.object(self.btn_mod, "PTZ_HEDGE_AFTER", 0.02),
+            patch.object(self.btn_mod, "PTZ_NUDGE_HOLD", 0.01),
+            patch.object(btn, "_redundant_stop", new=AsyncMock(side_effect=record_stop)),
+        ):
+            await btn.async_press()
+
+        coord.async_onvif_move.assert_awaited_once_with("right", speed=0.5)
+        coord.async_command.assert_awaited_once()
+        # First stop after hold, second stop after the late ONVIF move lands.
+        self.assertEqual(stop_calls, ["right", "right"])
+        self.assertFalse(coord.ptz_busy)
+
+    async def test_busy_guard_ignores_overlapping_press(self) -> None:
+        coord = _make_coordinator(is_coexist=False)
+        coord.ptz_busy = True
+        btn = self.btn_mod.OkamPTZMove(coord, "entry1", "up")
+
+        await btn.async_press()
+
+        coord.async_onvif_move.assert_not_awaited()
+        coord.async_command.assert_not_awaited()
+        self.assertTrue(coord.ptz_busy)
+
+    async def test_coexist_mode_never_calls_p2p(self) -> None:
+        coord = _make_coordinator(is_coexist=True)
+
+        async def slightly_slow_onvif(direction: str, speed: float = 0.5) -> bool:
+            await asyncio.sleep(0.03)
+            return True
+
+        coord.async_onvif_move = AsyncMock(side_effect=slightly_slow_onvif)
+        btn = self.btn_mod.OkamPTZMove(coord, "entry1", "down")
+
+        with (
+            patch.object(self.btn_mod, "PTZ_HEDGE_AFTER", 0.01),
+            patch.object(self.btn_mod, "PTZ_NUDGE_HOLD", 0.01),
+            patch("asyncio.sleep", wraps=asyncio.sleep),
+        ):
+            await btn.async_press()
+
+        coord.async_command.assert_not_awaited()
+        self.assertGreaterEqual(coord.async_onvif_stop.await_count, 2)
+        self.assertFalse(coord.ptz_busy)
+
+    async def test_all_paths_fail_raises_and_resets_busy(self) -> None:
+        coord = _make_coordinator(is_coexist=False)
+        coord.async_onvif_move = AsyncMock(side_effect=RuntimeError("onvif down"))
+        coord.async_command = AsyncMock(side_effect=RuntimeError("p2p down"))
+        btn = self.btn_mod.OkamPTZMove(coord, "entry1", "left")
+
+        with (
+            patch.object(self.btn_mod, "PTZ_HEDGE_AFTER", 0.01),
+            patch.object(self.btn_mod, "PTZ_NUDGE_HOLD", 0.01),
+        ):
+            with self.assertRaises(_FakeHomeAssistantError):
+                await btn.async_press()
+
+        self.assertFalse(coord.ptz_busy)
+
+
+if __name__ == "__main__":
+    unittest.main()

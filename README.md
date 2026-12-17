@@ -69,6 +69,7 @@ control), see the **[Setup guide](docs/setup-guide.md)**.
 | Siren (with adaptive fast polling for the camera's ~10s auto-stop) | ✅ implemented |
 | IR-cut + night mode (B&W / full-color / smart) | ✅ implemented |
 | Image orientation (normal / vertical flip / horizontal mirror / both) + OSD timestamp | ✅ implemented |
+| Dynamic live OSD text overlay (`OSD text` entity + `okam_local.set_osd` service via TCP `9001`, burns HA sensor text onto video & SD recordings without reboot) | ✅ implemented |
 | Hide status LED + humanoid tracking, detection box & motion-alarm arming switches | ✅ implemented |
 | Classic `PPPP` (UDP `32108`) & newer `HLP2P` / V4 (UDP `65530`) P2P transports (auto-detected, NAT/cross-subnet friendly on `HLP2P`) | ✅ implemented |
 | Diagnostic sensors (CPU, memory, active sessions, WiFi signal dBm) + pre-sanitized **Download diagnostics** | ✅ implemented |
@@ -97,6 +98,7 @@ Legend: ✅ implemented · 🔜 planned · 🧪 research in progress · 🔬 not
 - [RTSP & Frigate guide](docs/rtsp-frigate.md) - RTSP streams (single & multi-lens), ONVIF, and NVR config
 - [go2rtc guide](docs/go2rtc.md) - WebRTC low latency and snapshots
 - [Debug logging](docs/debug-logging.md) - troubleshooting
+- [Firmware dump guide](docs/firmware-dump.md) - back up your own camera firmware
 - [Protocol reference](docs/protocol/cgi-reference.md) (live-verified), [cloud credential import](docs/protocol/cloud-import.md), & [open research](docs/protocol/research.md) (unverified contributor notes)
 
 ## Tested hardware (compatibility)

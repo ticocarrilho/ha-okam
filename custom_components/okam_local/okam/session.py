@@ -174,8 +174,13 @@ class OkamSession:
 
     # -- request/response ----------------------------------------------------
 
-    def request(self, path: str, params: dict[str, str] | list[tuple[str, str]],
-                expect: str = "result=") -> str:
+    def request(
+        self,
+        path: str,
+        params: dict[str, str] | list[tuple[str, str]],
+        expect: str = "result=",
+        grace: float | None = None,
+    ) -> str:
         """Send one CGI request, return the accumulated response body text.
 
         `expect` is a token the response body must contain. On a long-lived
@@ -184,7 +189,7 @@ class OkamSession:
         cannot be mistaken for the current answer.
         """
         if self._hlp2p is not None:
-            return self._hlp2p.request(path, params, expect=expect)
+            return self._hlp2p.request(path, params, expect=expect, grace=grace)
         if self.sock is None:
             raise OkamError("use session as a context manager")
         query = encode_query(params)
@@ -193,12 +198,15 @@ class OkamSession:
         errors: list[str] = []
         for attempt in range(1, self.config.retries + 1):
             try:
-                return self._request_once(request, expect)
+                return self._request_once(request, expect, grace=grace)
             except OkamError as err:
                 errors.append(str(err))
         raise OkamError(f"request failed after {self.config.retries} attempts: {errors[-1]}")
 
-    def _request_once(self, request: bytes, expect: str) -> str:
+    def _request_once(
+        self, request: bytes, expect: str, grace: float | None = None
+    ) -> str:
+        grace_window = self.config.grace_window if grace is None else grace
         # drain any stale frames already queued before asking
         self.sock.settimeout(0.01)  # type: ignore[union-attr]
         try:
@@ -218,8 +226,10 @@ class OkamSession:
         seen: set[bytes] = set()
         got_result = False
         while time.monotonic() < deadline:
-            if got_result and time.monotonic() - last_rx > self.config.grace_window:
+            if got_result and time.monotonic() - last_rx > grace_window:
                 break
+            if got_result and grace_window < 0.25:
+                self.sock.settimeout(max(0.02, grace_window))  # type: ignore[union-attr]
             try:
                 packet, address = self.sock.recvfrom(65535)  # type: ignore[union-attr]
             except TimeoutError:

@@ -278,3 +278,9 @@ firmware (`10.201.120.54`, MIPS32):
   `/tmp/mount.txt`, `/tmp/veepai_vuid.txt`, `/mnt/sda0/sd_dbg.txt`. Raw log stream is `/dev/logdev`.
 - **`set_debug_mode.cgi` (`0x4319d8`)**: does **not** change log verbosity; toggles a
   `/proc/net/route` debug flag (`0x90f974`).
+
+## 17. TCP 9001 OSD corner index mapping differs by firmware (observed live, cause unverified)
+
+- Observed live on 2026-12-17 with the TCP 9001 `set_osd` command: corner index `1` rendered top-left on `ZH161.8.53.31` and bottom-right on `10.201.120.54`, with the same integration code and values.
+- Static trace pending (not yet run): map `eNamePos`/`eDatePos` to region coordinates in both encoder binaries and explain the difference before any fixed corner meanings are documented in `cgi-reference.md`.
+- Until that trace is done, treat corner indexes as firmware-specific.

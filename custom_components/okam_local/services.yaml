@@ -18,8 +18,8 @@ ptz_move:
             - "left"
             - "right"
     speed:
-      name: Speed
-      description: Motor speed 1-10 (10 is fastest).
+      name: Speed (optional)
+      description: Optional compatibility parameter (1-10). Ignored by most O-KAM/ZH firmwares where manual motor speed is fixed in hardware.
       default: 10
       selector:
         number:
@@ -114,3 +114,43 @@ center:
   target:
     entity:
       integration: okam_local
+
+set_osd:
+  name: Set OSD overlay
+  description: Update the live H.264 on-screen display text, date visibility, and corner positions without rebooting.
+  target:
+    entity:
+      integration: okam_local
+  fields:
+    text:
+      name: Overlay text
+      description: Custom text burned into the video stream (max 48 characters). Pass an empty string to clear and hide the text overlay.
+      example: "Porch | 22C"
+      selector:
+        text:
+    show_text:
+      name: Show text overlay
+      description: Explicitly show or hide the custom text overlay (defaults to enabled when non-empty text is provided).
+      selector:
+        boolean:
+    show_date:
+      name: Show date/time overlay
+      description: Show or hide the camera timestamp overlay.
+      selector:
+        boolean:
+    text_position:
+      name: Text position
+      description: Screen corner index (0-3) for the custom text overlay.
+      selector:
+        number:
+          min: 0
+          max: 3
+          step: 1
+    date_position:
+      name: Date position
+      description: Screen corner index (0-3) for the date/time overlay.
+      selector:
+        number:
+          min: 0
+          max: 3
+          step: 1
