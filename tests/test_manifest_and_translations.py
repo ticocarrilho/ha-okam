@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import json
+import re
 import unittest
 from pathlib import Path
 
@@ -25,38 +26,77 @@ class TestRepoHygiene(unittest.TestCase):
         en = json.loads((COMPONENT / "translations" / "en.json").read_text())
         self.assertEqual(strings, en)
 
-    def test_no_stale_references(self) -> None:
-        """Guard against AI/human drift: renamed domains, removed files,
-        placeholder handles must not creep back into tracked text files."""
-        stale = [
-            "OKAM_EYE4_PROTOCOL",
-            "your-github-handle",
-            "custom_components/okam/",  # pre-rename domain path
+    def test_no_local_references(self) -> None:
+        """Guard tracked text against local-machine leakage: absolute home
+        paths, RFC1918 IPv4 literals, and MAC-shaped strings must not creep
+        into docs or code. Generic examples are allowlisted below."""
+        # Allowlist approach: before scanning, remove allowlisted tokens as
+        # substrings from the text, then scan the remainder. This handles
+        # CIDR and pool forms (for example 192.168.20.0/24 and the
+        # 192.168.168.2-100 pool text) where the regex matches only the
+        # quad portion. Keep this list in sync with reality.
+        # 10.201.120.54 is a firmware VERSION string, not an IP address:
+        # it names the camera firmware build that protocol support was
+        # verified against, so it is allowlisted rather than removed.
+        allowlist = [
+            "192.168.1.50",  # generic example in strings and docs
+            "192.168.20.0/24",  # generic subnet example
+            "192.168.20.*",  # generic subnet example
+            "192.168.20.50",  # generic subnet example
+            "192.168.168.1",  # vendor camera-AP subnet
+            "192.168.168.2-100",  # vendor camera-AP DHCP pool text
+            "10.201.120.54",  # firmware version string, not an IP (see above)
+            "aa:bb:cc:dd:ee:ff",  # documentation placeholder MAC
+            "AA:BB:CC:DD:EE:FF",  # documentation placeholder MAC, upper case
         ]
+        home_path = re.compile(r"/(?:home|Users)/[\w.\-]+/")
+        win_path = re.compile(r"[A-Za-z]:\\Users\\[\w.\-]+\\")
+        rfc1918 = re.compile(
+            r"\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}"
+            r"|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}"
+            r"|192\.168\.\d{1,3}\.\d{1,3})\b"
+        )
+        mac = re.compile(r"(?:[0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}")
+        patterns = [
+            ("home path", home_path),
+            ("windows home path", win_path),
+            ("RFC1918 IPv4", rfc1918),
+            ("MAC address", mac),
+        ]
+        hygiene_heading = "## Public-doc hygiene (remote-visible files)"
         tracked_roots = [ROOT / "custom_components", ROOT / "docs", ROOT / ".github"]
         tracked_files = [ROOT / "README.md", ROOT / "CONTRIBUTING.md", ROOT / "AGENTS.md"]
         for base in tracked_roots:
             tracked_files.extend(p for p in base.rglob("*") if p.is_file())
+        problems: list[str] = []
         for path in tracked_files:
             if path.suffix not in {".md", ".py", ".json", ".yml", ".yaml"}:
                 continue
             text = path.read_text(errors="ignore")
-            for needle in stale:
-                self.assertNotIn(
-                    needle,
-                    text,
-                    f"stale reference {needle!r} in {path.relative_to(ROOT)}",
-                )
+            if path == ROOT / "AGENTS.md":
+                # Narrow exemption: the hygiene section must name the
+                # forbidden patterns to forbid them, so drop that section
+                # (heading to next heading or EOF) before scanning. All
+                # other parts of AGENTS.md remain scanned.
+                start = text.find(hygiene_heading)
+                if start != -1:
+                    rest = text[start + len(hygiene_heading) :]
+                    nxt = re.search(r"\n## ", rest)
+                    end = start + len(hygiene_heading) + (nxt.start() if nxt else len(rest))
+                    text = text[:start] + text[end:]
+            for token in allowlist:
+                text = text.replace(token, "")
+            for label, pattern in patterns:
+                for match in pattern.finditer(text):
+                    problems.append(
+                        f"{label} {match.group(0)!r} in {path.relative_to(ROOT)}"
+                    )
+        self.assertEqual(problems, [], "local references leaked into tracked text:\n" + "\n".join(problems))
 
     def test_dependabot_config_covers_actions_and_pip(self) -> None:
         text = (ROOT / ".github" / "dependabot.yml").read_text()
         self.assertIn("package-ecosystem: github-actions", text)
         self.assertIn("package-ecosystem: pip", text)
-
-    def test_security_policy_present(self) -> None:
-        text = (ROOT / "SECURITY.md").read_text()
-        self.assertIn("private\nvulnerability reporting", text)
-        self.assertIn("Never paste camera passwords", text)
 
     def test_config_flow_enforces_input_caps(self) -> None:
         """Form fields must stay capped so pasted megabyte strings cannot

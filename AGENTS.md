@@ -72,7 +72,7 @@ several of them were learned the hard way (a batched probe once factory-reset a 
     to the old name/path and fix them, (b) run `pytest` and `ruff check` and leave both green,
     (c) update the canonical doc in the same change. For structural renames or deletions (domains,
     file paths, removed config keys), add a regression check to
-    `tests/test_manifest_and_translations.py` (see `test_no_stale_references`) so the old
+    `tests/test_manifest_and_translations.py` (see `test_no_local_references` for the tracked-file scanning pattern) so the old
     identifier cannot silently return; skip adding tests for routine UI copy edits.
 
 ## Public-doc hygiene (remote-visible files)
