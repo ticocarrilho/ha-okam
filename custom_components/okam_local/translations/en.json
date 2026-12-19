@@ -132,29 +132,42 @@
     "step": {
       "init": {
         "title": "Configure O-KAM camera",
-        "description": "Leave **External go2rtc URL** blank to use Home Assistant's built-in video stream. Enter your go2rtc URL (for example `http://127.0.0.1:1984`) only if you run an external go2rtc instance. Saving reloads the camera automatically.",
+        "description": "Leave **External go2rtc URL** blank to use Home Assistant's built-in video stream. Saving reloads the camera automatically.\n\n**Local motion detection (Full Local mode only, opt-in):**\n- Uses temporary telnet cycles at setup and repair (closed right after).\n- May send one cloud probe push after a camera reboot before repair.\n- Camera enforces a 30s alert lockout (extendable up to 300s).\n- Motion trigger only: no guarantee for a stationary person.\n- If Home Assistant uses HTTPS, a plain-HTTP sidecar listens on the event port below.",
         "data": {
           "rtsp_password": "RTSP / local password",
           "go2rtc_url": "External go2rtc URL",
-          "login_token": "Login token"
+          "login_token": "Login token",
+          "local_detection": "Enable local motion detection (experimental)",
+          "detection_hold_seconds": "Motion hold time (seconds)",
+          "event_port": "Event receiver port (HTTPS fallback)",
+          "event_strict_peer": "Require matching camera IP"
         },
         "data_description": {
           "rtsp_password": "Password for live video (usually 888888, or the local password you set in the O-KAM app).",
           "go2rtc_url": "Optional (e.g. http://127.0.0.1:1984). Leave blank to use HA's built-in stream.",
-          "login_token": "Advanced - filled automatically during setup. Leave unchanged unless restoring."
+          "login_token": "Advanced - filled automatically during setup. Leave unchanged unless restoring.",
+          "local_detection": "Off by default. Installs temporary /tmp/push.ini and checks health automatically.",
+          "detection_hold_seconds": "How long Motion stays ON after an event (10-600s, default 60s). New alerts extend it.",
+          "event_port": "Used only when Home Assistant runs HTTPS (default 3002; camera cannot speak TLS).",
+          "event_strict_peer": "Optional hardening. Leave off if Docker NAT rewrites the camera source IP."
         }
       }
     },
     "error": {
       "invalid_input": "That entry is too long or contains characters the camera cannot use. Shorten it and try again.",
       "invalid_url": "Enter a full URL starting with http:// or https:// (or leave blank).",
-      "cannot_connect": "Could not reach the camera to update the RTSP password. Check that it is online and try again."
+      "cannot_connect": "Could not reach the camera to update the RTSP password. Check that it is online and try again.",
+      "local_detection_owner_only": "Local motion detection requires Full Local mode (not available in Keep O-KAM App mode)."
     }
   },
   "issues": {
     "go2rtc_recommended": {
       "title": "O-KAM camera: could not reach configured go2rtc URL",
       "description": "Home Assistant could not connect to the External go2rtc URL you set in Configure, so it fell back to the built-in stream. Check your go2rtc URL in Configure, or clear it to use the built-in stream."
+    },
+    "local_detection_repair_failed": {
+      "title": "O-KAM camera: local motion detection repair failed",
+      "description": "Home Assistant failed 3 consecutive times to restore /tmp/push.ini on the camera. Check that the camera is online, reachable on your LAN, and has a valid push server config."
     }
   }
 }

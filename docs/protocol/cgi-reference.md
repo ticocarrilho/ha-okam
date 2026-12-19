@@ -118,12 +118,23 @@ Stream params through this CGI are inert on `ZH161.8.53.31` (live-verified 2026-
 - **2125** (verified 2026-12-16): `command=0&hide_led_disable=<0|1>` status LED hide/show; `command=1` read -> `hide_led_disable`.
 - **2126** (verified 2026-12-16): `command=0&bHumanoidFrame=<0|1>&sensitive=<N>` humanoid detection box & sensitivity; `command=1` read -> `sensitive, bHumanoidFrame`.
 - **2127**: `command=0&enable=<0|1>` humanoid tracking; `command=1` read → `enable, track_status`.
+- **2017** (write and readback keys verified on `ZH161.8.53.31` 2026-12-19): `command=2&mark=212&motion_push_plan_enable=5&motion_push_plan1=2144989184&` latches humanoid push enable (`0x05`) and all-day schedule (`0x7fd9f000`, 00:00-23:59 all 7 days) into `/system/param/timingPlanInfo.ini` (bytes `100..103` and `116..119`). `mark=` presence is required (not compared against `212` in that handler). On `ZH161.8.53.31`, `enable=5` produced a natural humanoid event (~68s into a single 120s armed walk-in window), while `enable=6` was silent across 150s + 120s armed windows. Readback `command=11&mark=212&type=2&` returns `motion_push_enable` (live readback key) and `motion_push_plan1`; the write side remains `motion_push_plan_enable`. Stock-app stomp behavior remains open in [research/alarms-and-recording.md](research/alarms-and-recording.md).
 - **2101**: `command=1/2` telnet enable/disable (reboot clears; response prepends a `\x00` byte).
 - **2161**: `command=0` read preset slots (echo-only on this unit).
-- (from firmware/docs, untested live here: 2017 record/push schedules, 2108 strobe /
+- (from firmware/docs, untested live here: 2108 strobe /
   `Alarm_autoCountdown`, 2123 detection zones `md_reign%d`/`pd_reign%d` `0..17`, 2135 custom alarm
   voice, 2204 TF record resolution, 4100/4101 dual-lens linkage, 2400/2401 AI configs. Note:
   `2106` is dead code and `2134` is not dispatched in `CgiGeneralTransor`.)
+
+## camera_control.cgi synthetic push probe & `/tmp/push.ini` multipart shapes (verified on `ZH161.8.53.31` 2026-12-18/19)
+
+- **Override file:** `/tmp/push.ini` (volatile tmpfs, cleared on reboot) containing `http://<host>:<port>\n` (plain ASCII, single LF, post-chop `11..127` chars / raw `12..128`) redirects the camera's push worker to the LAN receiver; without it, uploads go to the vendor cloud. Guarded telnet install (sha256-verified, port 23 closed afterward), probe delivery, and natural `action=41` reception were re-verified on `ZH161.8.53.31` on 2026-12-19.
+- **Synthetic probe:** `camera_control.cgi?param=102&value=1&idflag=8103&type=10&sensor=0&` enqueues a synthetic push upload (`action=40`, measured `+1.47s` on a plain-HTTP receiver answering `100 Continue`). Bypasses the IVS `enable==5` producer gate, so it tests transport only (not natural motion).
+- **Synthetic humanoid trigger:** `set_debug_alarm.cgi?type=2&` (verified 2026-12-19 with `enable=5` latched) produced `action=41` + JPEG (`6,749 B` file part, ~1s).
+- **Dual multipart POST shapes** (same binary; switched by `IsNvrClient()`):
+  - **Cloud arm (`IsNvrClient()==0`, observed 2026-12-19):** `POST / HTTP/1.1` with `Expect: 100-continue`, `notice` JSON part (`{"type":"10","action":"40"|"41",...}`), `file` part (raw JPEG `FF D8` mislabeled `Content-Type: application/gzip`), and HTTP `token:`/`master:` headers (cloud token - **never log raw headers**).
+  - **NVR arm (`IsNvrClient()==1`, observed 2026-12-18):** `POST / HTTP/1.1` with `Expect: 100-continue`, form parts `x:type`, `x:action`, `x:date`, `x:timeMS`, `x:channel`, `x:payload` (`{"guard_device": "1"}`), `x:file_id`, `key`, `token`, and `file` part (raw JPEG `FF D8` mislabeled `application/gzip`); no HTTP `token:`/`master:` headers.
+- See [research/alarms-and-recording.md](research/alarms-and-recording.md) for static constraints (`sp+0x16b0` pre-check, zero TLS, `ExUser` block, latency/lockout, TCP 9002 notes, and open live tests).
 
 ## set_alarm.cgi (motion arming)
 
@@ -135,7 +146,7 @@ Stream params through this CGI are inert on `ZH161.8.53.31` (live-verified 2026-
 - All `alarm_*` keys in `get_params.cgi` are config only. Under real motion, only `alarm_motion_armed` changed, and only because it was set by the test itself. Sensitivity and the other keys did not move.
 - `get_alarmlog.cgi` stayed at the empty 30-byte `log_text=""` body through an armed window with real motion in frame. Do not present polling or diffing this log as a motion signal.
 - `alarm_status` did not appear in `qrcode_str.cgi` over P2P in either armed or disarmed state. Firmware analysis also derives that key from arming config, not from live detection. Do not build a sensor on it.
-- A camera-native motion/humanoid binary sensor is not implementable on this firmware from these endpoints. See [research/alarms-and-recording.md](research/alarms-and-recording.md).
+- A camera-native motion/humanoid binary sensor is not implementable on this firmware from these polling endpoints. For the `/tmp/push.ini` push-override path, see the section above and [research/alarms-and-recording.md](research/alarms-and-recording.md).
 
 ## Other endpoints verified live
 

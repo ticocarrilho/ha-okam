@@ -2,7 +2,7 @@
 
 ## Status
 
-Unverified live. Firmware analysis shows real gSOAP handlers wired, but expanded ops (presets, home, imaging, clock) have not been live-tested in Keep-App mode.
+Partially open. Events are dead on `VE6...` units (static + live-consistent below). Firmware analysis shows real gSOAP handlers wired for presets, home, imaging, and clock, but those expanded ops have not been live-tested in Keep-App mode.
 
 ## Open question
 
@@ -12,10 +12,11 @@ Unverified live. Firmware analysis shows real gSOAP handlers wired, but expanded
 
 - `RelativeMove`/`AbsoluteMove`/`GetStatus` and snapshot delivery are already covered in [../cgi-reference.md](../cgi-reference.md) (Broken/fake section); do not re-test expecting them to work.
 
-In `libOnvif.so`, `CreatePullPointSubscription` is not compiled in at all (0 occurrences), and
-`GetEventProperties` returns a static topic set (`tns1:RuleEngine/CellMotionDetector/Motion`).
-`wsnt:Notify` templates exist (`0x1eec8`/`0x1f168`), but there is no subscription endpoint to
-attach to.
+ONVIF events are dead on `VE6...` units for real motion/humanoid triggers (static + live-consistent):
+
+- **No PullPoint or metadata stream:** `CreatePullPointSubscription`, `PullMessages`, `PauseSubscription`, `ResumeSubscription`, `SetEventProperties`, and `GetEventBrokers` are absent from `libOnvif.so` (0 occurrences), and capabilities XML explicitly declares `WSPullPointSupport="false"`, `WSSubscriptionPolicySupport="false"`, `RuleSupport="false"`, and `AnalyticsModuleSupport="false"`. There is no `vnd.onvif.metadata` RTSP stream (`Metadata` hits are WS-Discovery `MetadataVersion` only).
+- **Single topic, simulated heartbeats only:** `GetEventProperties` exposes only `tns1:RuleEngine/CellMotionDetector/Motion` (`IsMotion` boolean; zero `Human`/`Person`/`Object` or `VideoAnalytics` topics). Unauthenticated WS-BaseNotification `Subscribe`/`Renew`/`Unsubscribe` delivers `wsnt:Notify` POSTs (~10.1s simulated heartbeats, `simulate_enable=1`, `simulate_interval=10`), but live armed/held-presence runs produced `0` `IsMotion=true` notifications (all `false`).
+- **`VE6...` dead gates:** `build_Notify_xml` reads `MotionAlarmStatus`, set only by `OnvifMotionAlarmHappen`/`Last`/`Stop`. `OnvifMotionAlarmHappen` (`0x411ca0`, sole caller `0x4f3874` in `AlarmMotionProc`) requires either `0x4d19ac()` (`0xbf8580`, written only by `third_mqtt_message_cb`, which `Third_Mqtt_Init` `0x4cd130` kills on non-`BTA` VUIDs) or `0xbfa384` (dead setter `0x4f334c`, zero callers). `AlarmMainThreadProc` (humanoid path, `0x4f4114`) never calls `OnvifMotionAlarmHappen`/`Last` - it only calls `OnvifMotionAlarmStop` (`0x4f42c8`). See [alarms-and-recording.md](alarms-and-recording.md).
 
 Firmware analysis of `libOnvif.so` shows real gSOAP handlers wired to `onvif_set_cmd` (`0x799518` region)
 and `SendMotoCmd` (`0x510d50`):

@@ -86,3 +86,12 @@ several of them were learned the hard way (a batched probe once factory-reset a 
     strings/services files, release notes, or commit messages. Those readers only have
     the public repo; a dangling local reference is a broken link and leaks workflow
     internals. Describe the work itself ("static trace pending"), never where the notes live.
+19. **Never copy LLM session language into anything that ships.** Internal shorthand from
+    agent work - plan/version codenames ("Plan v2", "v1 never..."), model nicknames,
+    delegate/session names, "as implemented in the last run", or any wording that only
+    makes sense inside one chat - must never appear in README, `docs/`, code comments or
+    docstrings, strings/services files, release notes, or commit messages. Public readers
+    have no conversation context; describe the thing itself (feature behavior, firmware,
+    date, limit), never the session that produced it. Before finishing, grep tracked files
+    for session jargon (`Plan v`, `v1`, `v2`, model nicknames, `FINDINGS`, `HANDOFF`) and
+    remove anything a fresh reader cannot decode without our chats.

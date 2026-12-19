@@ -30,9 +30,13 @@ from homeassistant.helpers.network import NoURLAvailableError, get_url
 
 from . import ensure_qr_view, store_qr_svg
 from .const import (
+    CONF_DETECTION_HOLD_SECONDS,
     CONF_DEVICE_PASSWORD,
+    CONF_EVENT_PORT,
+    CONF_EVENT_STRICT_PEER,
     CONF_GO2RTC_URL,
     CONF_HOST,
+    CONF_LOCAL_DETECTION,
     CONF_LOGIN_TOKEN,
     CONF_NAME,
     CONF_OWNER_PASSWORD,
@@ -41,8 +45,12 @@ from .const import (
     CONF_USER_ID,
     CONF_VUID,
     DEFAULT_AREA,
+    DEFAULT_DETECTION_HOLD_SECONDS,
     DEFAULT_DEVICE_PASSWORD,
+    DEFAULT_EVENT_PORT,
+    DEFAULT_EVENT_STRICT_PEER,
     DEFAULT_GO2RTC_URL,
+    DEFAULT_LOCAL_DETECTION,
     DOMAIN,
 )
 from .okam import adopt as okam_adopt
@@ -938,6 +946,20 @@ class OkamOptionsFlow(config_entries.OptionsFlow):
             self._entry.options.get(CONF_LOGIN_TOKEN)
             or self._entry.data.get(CONF_LOGIN_TOKEN, "")
         )
+        current_local_det = bool(
+            self._entry.options.get(CONF_LOCAL_DETECTION, DEFAULT_LOCAL_DETECTION)
+        )
+        current_hold = int(
+            self._entry.options.get(
+                CONF_DETECTION_HOLD_SECONDS, DEFAULT_DETECTION_HOLD_SECONDS
+            )
+        )
+        current_port = int(
+            self._entry.options.get(CONF_EVENT_PORT, DEFAULT_EVENT_PORT)
+        )
+        current_strict_peer = bool(
+            self._entry.options.get(CONF_EVENT_STRICT_PEER, DEFAULT_EVENT_STRICT_PEER)
+        )
 
         if user_input is not None:
             g2_url = user_input.get(CONF_GO2RTC_URL, "").strip().rstrip("/")
@@ -949,6 +971,9 @@ class OkamOptionsFlow(config_entries.OptionsFlow):
                 new_pwd = user_input.get(CONF_RTSP_PASSWORD, "").strip() or current
                 if not _validate_text_length(new_pwd, MAX_PASSWORD_CHARS):
                     errors["base"] = "invalid_input"
+                # Reject local detection opt-in on coexist (ExUser 254) entries.
+                if not errors and is_coexist and user_input.get(CONF_LOCAL_DETECTION):
+                    errors["base"] = "local_detection_owner_only"
                 # In full-local mode, push an updated RTSP password to the camera
                 # so streams don't immediately break on reload.
                 if not errors and not is_coexist and new_pwd != current:
@@ -980,11 +1005,11 @@ class OkamOptionsFlow(config_entries.OptionsFlow):
                         errors["base"] = "cannot_connect"
 
             if not errors:
-                cleaned = {
+                cleaned: dict[str, Any] = {
                     CONF_RTSP_PASSWORD: new_pwd,
                     CONF_GO2RTC_URL: g2_url,
                 }
-                if not errors and not is_coexist:
+                if not is_coexist:
                     new_token = user_input.get(CONF_LOGIN_TOKEN, "").strip()
                     if new_token and not _validate_text_length(
                         new_token, MAX_TOKEN_CHARS
@@ -992,6 +1017,20 @@ class OkamOptionsFlow(config_entries.OptionsFlow):
                         errors["base"] = "invalid_input"
                     else:
                         cleaned[CONF_LOGIN_TOKEN] = new_token
+                    cleaned[CONF_LOCAL_DETECTION] = bool(
+                        user_input.get(CONF_LOCAL_DETECTION, False)
+                    )
+                    cleaned[CONF_DETECTION_HOLD_SECONDS] = int(
+                        user_input.get(
+                            CONF_DETECTION_HOLD_SECONDS, DEFAULT_DETECTION_HOLD_SECONDS
+                        )
+                    )
+                    cleaned[CONF_EVENT_PORT] = int(
+                        user_input.get(CONF_EVENT_PORT, DEFAULT_EVENT_PORT)
+                    )
+                    cleaned[CONF_EVENT_STRICT_PEER] = bool(
+                        user_input.get(CONF_EVENT_STRICT_PEER, False)
+                    )
                 if not errors:
                     return self.async_create_entry(title="", data=cleaned)
 
@@ -1006,6 +1045,16 @@ class OkamOptionsFlow(config_entries.OptionsFlow):
         if not is_coexist:
             fields[vol.Optional(CONF_LOGIN_TOKEN, default=current_token)] = _limited_text(
                 MAX_TOKEN_CHARS, optional=True
+            )
+            fields[vol.Optional(CONF_LOCAL_DETECTION, default=current_local_det)] = bool
+            fields[vol.Optional(CONF_DETECTION_HOLD_SECONDS, default=current_hold)] = (
+                vol.All(vol.Coerce(int), vol.Range(min=10, max=600))
+            )
+            fields[vol.Optional(CONF_EVENT_PORT, default=current_port)] = vol.All(
+                vol.Coerce(int), vol.Range(min=1024, max=65535)
+            )
+            fields[vol.Optional(CONF_EVENT_STRICT_PEER, default=current_strict_peer)] = (
+                bool
             )
         return self.async_show_form(
             step_id="init", data_schema=vol.Schema(fields), errors=errors

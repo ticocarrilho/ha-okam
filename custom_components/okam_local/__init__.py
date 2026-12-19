@@ -19,17 +19,22 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.event import async_track_time_interval
 
 from .const import (
+    CONF_DETECTION_BASELINE,
     CONF_DEVICE_PASSWORD,
+    CONF_EVENT_TOKEN,
     CONF_HOST,
+    CONF_LOCAL_DETECTION,
     CONF_LOGIN_TOKEN,
     CONF_OWNER_PASSWORD,
     CONF_RTSP_PASSWORD,
     CONF_TRANSPORT_UID,
     CONF_USER_ID,
     CONF_VUID,
+    DEFAULT_LOCAL_DETECTION,
     DOMAIN,
 )
 from .coordinator import OkamCoordinator
+from .local_detection import LocalDetectionManager
 from .okam.discovery import discover
 from .okam.nvr import MAX_OSD_TEXT_LEN
 from .okam.session import Credentials
@@ -323,12 +328,19 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     entry.runtime_data = coordinator
     entry.async_on_unload(entry.add_update_listener(_async_update_listener))
 
-    platforms = COEXIST_PLATFORMS if coordinator.is_coexist else PLATFORMS
+    local_detection_enabled = (
+        not coordinator.is_coexist
+        and bool(entry.options.get(CONF_LOCAL_DETECTION, DEFAULT_LOCAL_DETECTION))
+    )
+    platforms = list(COEXIST_PLATFORMS if coordinator.is_coexist else PLATFORMS)
+    if local_detection_enabled:
+        platforms.append(Platform.BINARY_SENSOR)
     coordinator.platforms = list(platforms)
+
+    reg = er.async_get(hass)
     if coordinator.is_coexist:
         # Remove stale full-local entities if this entry switched from full-local
         # to Keep-App coexistence mode so the device page has no ghost entities.
-        reg = er.async_get(hass)
         for ent in er.async_entries_for_config_entry(reg, entry.entry_id):
             keep = (
                 ent.domain in ("camera", "text")
@@ -340,7 +352,27 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             )
             if not keep:
                 reg.async_remove(ent.entity_id)
+    elif not local_detection_enabled:
+        # Remove stale motion binary_sensor entity when opt-in is turned off.
+        for ent in er.async_entries_for_config_entry(reg, entry.entry_id):
+            if ent.domain == "binary_sensor" and ent.unique_id.endswith("_local_motion"):
+                reg.async_remove(ent.entity_id)
+
+    has_persisted_detection = (
+        CONF_EVENT_TOKEN in entry.data or CONF_DETECTION_BASELINE in entry.data
+    )
+    if local_detection_enabled:
+        mgr = LocalDetectionManager(hass, entry, coordinator)
+        coordinator.detection_manager = mgr
+        entry.async_on_unload(coordinator.async_add_listener(mgr.on_coordinator_update))
+    elif has_persisted_detection:
+        # User disabled local detection (or switched to coexist): clean up camera state.
+        mgr = LocalDetectionManager(hass, entry, coordinator)
+        await mgr.async_uninstall()
+
     await hass.config_entries.async_forward_entry_setups(entry, platforms)
+    if coordinator.detection_manager is not None:
+        await coordinator.detection_manager.async_start()
     return True
 
 
@@ -351,8 +383,41 @@ async def _async_update_listener(hass: HomeAssistant, entry: ConfigEntry) -> Non
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     coordinator: OkamCoordinator = entry.runtime_data
+    if coordinator.detection_manager is not None:
+        await coordinator.detection_manager.async_stop()
+        coordinator.detection_manager = None
     platforms = coordinator.platforms or PLATFORMS
     unload_ok = await hass.config_entries.async_unload_platforms(entry, platforms)
     if unload_ok:
         await hass.async_add_executor_job(coordinator.close)
     return unload_ok
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Best-effort cleanup of `/tmp/push.ini` and baseline when entry is deleted."""
+    has_persisted_detection = (
+        CONF_EVENT_TOKEN in entry.data or CONF_DETECTION_BASELINE in entry.data
+    )
+    if not has_persisted_detection:
+        return
+    user_id = entry.data.get(CONF_USER_ID, "")
+    if not user_id:
+        return
+    creds = Credentials(
+        host=entry.data[CONF_HOST],
+        owner_password=entry.data[CONF_OWNER_PASSWORD],
+        user_id=user_id,
+        login_token=(
+            entry.options.get(CONF_LOGIN_TOKEN)
+            or entry.data.get(CONF_LOGIN_TOKEN, "")
+        ),
+        device_password=entry.data.get(CONF_DEVICE_PASSWORD, "888888"),
+        vuid=entry.data.get(CONF_VUID, ""),
+        transport_uid=entry.data.get(CONF_TRANSPORT_UID, ""),
+    )
+    coordinator = OkamCoordinator(hass, entry, creds)
+    try:
+        mgr = LocalDetectionManager(hass, entry, coordinator)
+        await mgr.async_uninstall()
+    finally:
+        await hass.async_add_executor_job(coordinator.close)

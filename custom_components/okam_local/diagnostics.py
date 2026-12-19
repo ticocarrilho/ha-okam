@@ -9,7 +9,9 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 
 from .const import (
+    CONF_DETECTION_BASELINE,
     CONF_DEVICE_PASSWORD,
+    CONF_EVENT_TOKEN,
     CONF_HOST,
     CONF_LOGIN_TOKEN,
     CONF_OWNER_PASSWORD,
@@ -30,6 +32,8 @@ TO_REDACT: set[str] = {
     CONF_VUID,
     CONF_TRANSPORT_UID,
     CONF_RTSP_PASSWORD,
+    CONF_EVENT_TOKEN,
+    CONF_DETECTION_BASELINE,
     # Raw camera status / param keys that could expose identity or credentials
     "deviceid",
     "realdeviceid",
@@ -57,6 +61,10 @@ TO_REDACT: set[str] = {
     "loginToken",
     "authkey",
     "token",
+    "key",
+    "master",
+    "push_url",
+    "timingPlanInfo",
 }
 
 
@@ -88,6 +96,15 @@ async def async_get_config_entry_diagnostics(
             "motion_armed": data.motion_armed,
             "siren_status": data.siren_status,
         },
+        "local_detection": (
+            {
+                "status": coordinator.detection_manager.state.status,
+                "repair_failures": coordinator.detection_manager.state.repair_failures,
+                "arm_mode_seen": coordinator.detection_manager.state.arm_mode_seen,
+            }
+            if coordinator.detection_manager is not None
+            else {"status": "disabled"}
+        ),
         "status": async_redact_data(dict(data.status), TO_REDACT),
         "camera_params": async_redact_data(dict(data.camera_params), TO_REDACT),
     }

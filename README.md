@@ -88,9 +88,22 @@ control), see the **[Setup guide](docs/setup-guide.md)**.
 | SD-card recording browser (`get_record_file.cgi`, separate session required for playback) | 🧪 research |
 | Change Wi-Fi flow (`set_wifi.cgi` + SSID scan; opt-in confirmed flow with 2.4 GHz / password-typo / IP-change safeguards) | 🔜 planned (low priority) |
 | Disable Wi-Fi for Ethernet cameras (diagnostic button, off by default since it erases saved Wi-Fi) | 🔜 planned |
-| Alarm-event binary sensors (camera-native push is cloud-only on `ZH161`; use Frigate/HA motion externally) | 🧪 research |
+| Alarm-event binary sensor (`Motion`, opt-in, Owner mode only, experimental) | 🧪 implemented (opt-in; live-verified on `ZH161.8.53.31` 2026-12-19, remaining tests open) |
 
 Legend: ✅ implemented · 🔜 planned · 🧪 research in progress · 🔬 not started
+
+### Local motion detection (opt-in, Owner mode only)
+
+Disabled by default in **Configure** (blocked in Keep O-KAM App no-login / `ExUser` mode). Uses a temporary `/tmp/push.ini` HTTP redirect plus dual health-repair checks so events arrive locally without flashing camera storage. While enabled, vendor cloud push alerts are redirected to Home Assistant.
+
+- **Motion trigger, not occupancy:** exposes `binary_sensor.<camera>_motion` (`device_class: motion`). The camera sends edge triggers only (no "all clear" event) and suppresses stationary subjects via its on-device displacement filter. Hold time defaults to `60s` (configurable `10-600s`; new alerts extend it) and resets OFF on HA restart.
+- **30s retrigger lockout:** static firmware analysis indicates a 30-second retrigger lockout between alerts (extendable up to 300s during continuous activity; live double-wave verification pending).
+- **Reboot blackout:** `/tmp/push.ini` lives in tmpfs and clears on camera reboot; blackout is typically ~1-2 minutes after reconnect (up to the 5-10 minute periodic probe interval on fast reboots). Before repair completes, a synthetic probe may send one upload to the vendor cloud.
+- **Temporary telnet & retries:** setup, repair, and disable use brief guarded telnet cycles (`cmd=2101`), always closed immediately afterward with a port-23 check. Failed setups or repairs retry with backoff (`60s -> 5m -> 15m -> 1h`) and raise a repair warning after 3 consecutive failures.
+- **Clean disable:** turning the option off removes `/tmp/push.ini`, restores the saved push-plan baseline, deletes the stored endpoint token, and closes telnet.
+- **HTTPS fallback:** the camera firmware cannot speak TLS. If Home Assistant runs HTTPS, a plain-HTTP sidecar listener automatically binds on port `3002` (configurable in Configure; live HTTPS sidecar test pending).
+- **Verification status:** live end-to-end smoke test passed on `ZH161.8.53.31` (2026-12-19: guarded install, probe `action=40` ignored by sensor, natural `action=41` received, port 23 closed). Second firmware (`10.201.120.54`), reboot blackout timing, stock-app overwrite behavior, and sensitivity/lockout sweeps remain open.
+- **Want true stationary presence or Keep-App no-login coexistence?** Use external RTSP inference (for example Frigate on `/tcp/av0_1` - see the [RTSP & Frigate guide](docs/rtsp-frigate.md)).
 
 ## Documentation
 

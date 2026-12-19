@@ -62,7 +62,7 @@ Local mode before changing `okam/commands.py` or [../cgi-reference.md](../cgi-re
   - `2125` (`CgiSetHideMode` @ `0x421830`): `hide_led_disable` (`sysparam+0xef8`, status LED toggle; no numeric clamp; live-verified base in [../cgi-reference.md](../cgi-reference.md)).
   - `2126` (`CgiSetPdConfigParam` @ `0x41ae6c`): `sensitive` (`+0xee2`), `bHumanoidFrame` (`+0xee9`), `humanoid_zoom` (`+0xef7`, gated on `0xc1e87c == 2`; no numeric clamps). (`bHumanoidFrame`/`sensitive` base is live-verified; see [../cgi-reference.md](../cgi-reference.md).)
   - `2204` (`CgiRecordResCmd`): TF record resolution.
-  - `2017` / `4113`: local record / push schedules with day masks.
+  - `2017` / `4113`: local record / push schedules with day masks (verified `2017` write in [../cgi-reference.md](../cgi-reference.md); `plan1` bit layout in [alarms-and-recording.md](alarms-and-recording.md)).
   - `4100` (`CgiPictureCorrection` @ `0x418540`): `command=0` triggers motor reset, `command=1`
     reads `picconrection_status`.
   - `4101` (`0x418724`, dual-lens linkage): `gblinkage_enable` (quirk: write stores `enable!=0 -> 2`

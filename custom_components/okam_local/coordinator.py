@@ -80,6 +80,7 @@ class OkamCoordinator(DataUpdateCoordinator[OkamData]):
         self.go2rtc_names: dict[str, str] = {}
         self.go2rtc_enabled = False
         self.platforms: list = []
+        self.detection_manager = None
 
     @property
     def is_coexist(self) -> bool:
@@ -226,6 +227,15 @@ class OkamCoordinator(DataUpdateCoordinator[OkamData]):
         """Run a client command on the persistent session (executor context)."""
         with self._lock:
             self._call(fn)
+
+    def run_returning(self, fn):
+        """Run fn(client, session) under the session lock and return its result."""
+        with self._lock:
+            return self._call(fn)
+
+    async def async_call(self, fn):
+        """Run fn(client, session) under the session lock from async context."""
+        return await self.hass.async_add_executor_job(self.run_returning, fn)
 
     def close(self) -> None:
         self.cancel_ptz_timer()

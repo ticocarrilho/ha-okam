@@ -315,3 +315,54 @@ class OkamClient:
         self.request(session, "set_alarm.cgi",
                      [("alarm_audio", "0"), ("motion_armed", "1" if enable else "0"),
                       ("motion_sensitivity", str(sensitivity))])
+
+    # -- push plan & synthetic alarm probe (Owner mode only) -------------------
+
+    def get_push_plan(self, session: OkamSession) -> dict[str, str]:
+        """Read motion push schedule via trans_cmd_string cmd=2017&command=11."""
+        return self.request(
+            session,
+            "trans_cmd_string.cgi",
+            [("cmd", "2017"), ("command", "11"), ("mark", "212"), ("type", "2")],
+            expect="result=",
+        )
+
+    def set_push_plan(self, session: OkamSession, enable: int, plan1: int) -> None:
+        """Write motion push plan enable + plan1 via cmd=2017&command=2.
+
+        `mark=212` is required by firmware; `enable=5` enables humanoid IVS
+        producer + consumer gates on ZH161.8.53.31.
+        """
+        self.request(
+            session,
+            "trans_cmd_string.cgi",
+            [
+                ("cmd", "2017"),
+                ("command", "2"),
+                ("mark", "212"),
+                ("motion_push_plan_enable", str(int(enable))),
+                ("motion_push_plan1", str(int(plan1))),
+            ],
+            expect="result=",
+        )
+
+    def trigger_alarm_probe(
+        self, session: OkamSession, alarm_type: int = 10, idflag: int = 8103
+    ) -> None:
+        """Trigger a synthetic push event via camera_control.cgi?param=102.
+
+        `alarm_type=10` emits action=40 (probe) through the camera's push
+        worker, verifying /tmp/push.ini delivery without touching IVS state.
+        """
+        self.request(
+            session,
+            "camera_control.cgi",
+            [
+                ("param", "102"),
+                ("value", "1"),
+                ("idflag", str(int(idflag))),
+                ("type", str(int(alarm_type))),
+                ("sensor", "0"),
+            ],
+            expect="result=",
+        )
