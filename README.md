@@ -75,6 +75,7 @@ control), see the **[Setup guide](docs/setup-guide.md)**.
 | Diagnostic sensors (CPU, memory, active sessions, WiFi signal dBm) + pre-sanitized **Download diagnostics** | ✅ implemented |
 | Clock sync button (`set_datetime.cgi`, for WAN-blocked cameras) | ✅ implemented |
 | Diagnostic Restart camera button + disabled-by-default Factory reset & Developer telnet controls | ✅ implemented |
+| Motion sensor (`binary_sensor.<camera>_motion`, opt-in, owner mode only) | 🧪 experimental |
 
 ### Planned & in research
 
@@ -88,26 +89,26 @@ control), see the **[Setup guide](docs/setup-guide.md)**.
 | SD-card recording browser (`get_record_file.cgi`, separate session required for playback) | 🧪 research |
 | Change Wi-Fi flow (`set_wifi.cgi` + SSID scan; opt-in confirmed flow with 2.4 GHz / password-typo / IP-change safeguards) | 🔜 planned (low priority) |
 | Disable Wi-Fi for Ethernet cameras (diagnostic button, off by default since it erases saved Wi-Fi) | 🔜 planned |
-| Alarm-event binary sensor (`Motion`, opt-in, Owner mode only, experimental) | 🧪 implemented (opt-in; live-verified on `ZH161.8.53.31` 2026-12-19, remaining tests open) |
 
 Legend: ✅ implemented · 🔜 planned · 🧪 research in progress · 🔬 not started
 
-### Local motion detection (opt-in, Owner mode only)
+### Local motion detection (experimental, opt-in)
 
-Disabled by default in **Configure** (blocked in Keep O-KAM App no-login / `ExUser` mode). Uses a temporary `/tmp/push.ini` HTTP redirect plus dual health-repair checks so events arrive locally without flashing camera storage. While enabled, vendor cloud push alerts are redirected to Home Assistant.
+Adds a `Motion` binary sensor driven by the camera's own person/motion detection. Events go straight from the camera to Home Assistant, with no cloud round-trip.
 
-- **Motion trigger, not occupancy:** exposes `binary_sensor.<camera>_motion` (`device_class: motion`). The camera sends edge triggers only (no "all clear" event) and suppresses stationary subjects via its on-device displacement filter. Hold time defaults to `60s` (configurable `10-600s`; new alerts extend it) and resets OFF on HA restart.
-- **30s retrigger lockout:** static firmware analysis indicates a 30-second retrigger lockout between alerts (extendable up to 300s during continuous activity; live double-wave verification pending).
-- **Reboot blackout:** `/tmp/push.ini` lives in tmpfs and clears on camera reboot; blackout is typically ~1-2 minutes after reconnect (up to the 5-10 minute periodic probe interval on fast reboots). Before repair completes, a synthetic probe may send one upload to the vendor cloud.
-- **Temporary telnet & retries:** setup, repair, and disable use brief guarded telnet cycles (`cmd=2101`), always closed immediately afterward with a port-23 check. Failed setups or repairs retry with backoff (`60s -> 5m -> 15m -> 1h`) and raise a repair warning after 3 consecutive failures.
-- **Clean disable:** turning the option off removes `/tmp/push.ini`, restores the saved push-plan baseline, deletes the stored endpoint token, and closes telnet.
-- **HTTPS fallback:** the camera firmware cannot speak TLS. If Home Assistant runs HTTPS, a plain-HTTP sidecar listener automatically binds on port `3002` (configurable in Configure; live HTTPS sidecar test pending).
-- **Verification status:** live end-to-end smoke test passed on `ZH161.8.53.31` (2026-12-19: guarded install, probe `action=40` ignored by sensor, natural `action=41` received, port 23 closed). Second firmware (`10.201.120.54`), reboot blackout timing, stock-app overwrite behavior, and sensitivity/lockout sweeps remain open.
-- **Want true stationary presence or Keep-App no-login coexistence?** Use external RTSP inference (for example Frigate on `/tcp/av0_1` - see the [RTSP & Frigate guide](docs/rtsp-frigate.md)).
+Enable it in **Settings -> Devices & services -> O-KAM Local -> your camera -> Configure -> Local motion detection**. It's off by default and needs an owner-login setup (not available in Keep O-KAM App no-login mode).
+
+- **Trigger, not presence:** the sensor turns on when the camera detects motion and stays on for a hold time (default 60 s, configurable 10-600 s). A person standing perfectly still won't keep it on.
+- **Cloud alerts are redirected:** while enabled, the camera's vendor push alerts go to Home Assistant instead. Turning the option off restores your original camera settings.
+- **Self-repairing:** if the camera reboots or its settings change, Home Assistant reinstalls the redirect automatically.
+- **Need true presence?** Use RTSP-based detection, e.g. Frigate (see the [RTSP & Frigate guide](docs/rtsp-frigate.md)).
+
+Details and known limitations: [Local motion detection guide](docs/local-motion.md).
 
 ## Documentation
 
 - [Setup guide](docs/setup-guide.md) - step-by-step cloud-free setup for new users
+- [Local motion detection](docs/local-motion.md) - experimental camera-driven Motion sensor
 - [WAN blocking guide](docs/wan-blocking.md) - keep the camera 100% offline
 - [RTSP & Frigate guide](docs/rtsp-frigate.md) - RTSP streams (single & multi-lens), ONVIF, and NVR config
 - [go2rtc guide](docs/go2rtc.md) - WebRTC low latency and snapshots

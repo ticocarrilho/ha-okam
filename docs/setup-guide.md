@@ -157,16 +157,9 @@ How the camera's control channel behaves across routers depends on which P2P tra
 
 ## Optional: Local motion detection (experimental)
 
-Local motion detection is **off by default**. Turn it on in **Settings -> Devices & services -> O-KAM Local -> Configure** if you want a `binary_sensor.<camera>_motion` entity without external NVR software.
+Local motion detection is off by default. Turn it on in **Settings -> Devices & services -> O-KAM Local -> Configure** if you want a `binary_sensor.<camera>_motion` entity without external NVR software.
 
-- **Owner mode only:** works in **Full Local** mode and **Keep App + 1-time login** mode. It is blocked in **Keep App (no login)** mode (`ExUser`).
-- **Cloud push caveat:** while enabled, camera push alerts are redirected to Home Assistant instead of the vendor cloud. If you keep the O-KAM app with 1-time login, opening the app may overwrite camera alarm settings.
-- **Motion trigger only:** the camera sends edge triggers only, with no "all clear" event. Stationary people may not re-trigger. Hold time defaults to `60s` (`10-600s`; new alerts extend it) and resets OFF on HA restart.
-- **Ports and HTTPS:** on plain-HTTP Home Assistant, events arrive on HA's normal port (`:8123`). If Home Assistant uses HTTPS, a plain-HTTP sidecar opens on port `3002` (configurable). The camera firmware cannot speak TLS.
-- **Temporary telnet & retries:** setup, repair, and disable open telnet briefly (`cmd=2101`) and close it right after with a port-23 check. Failed setups or repairs retry on `60s -> 5m -> 15m -> 1h` backoff and create a warning after 3 consecutive failures.
-- **Reboot blackout:** `/tmp/push.ini` lives in camera RAM and clears on reboot until repaired. A probe before repair may send one upload to the vendor cloud.
-- **Turning it off:** disabling the option removes `/tmp/push.ini`, restores your saved push-plan settings, deletes the stored token, and closes telnet. If the camera is offline during disable, `/tmp/push.ini` clears on the next camera reboot.
-- **Need stationary presence or Keep App (no login)?** Use external RTSP inference (see the [RTSP & Frigate guide](rtsp-frigate.md)).
+It needs an owner-login setup and is not available in Keep App no-login mode. Details, limitations, and turning it off: [Local motion detection](local-motion.md).
 
 ## Optional: Block the camera from the internet
 

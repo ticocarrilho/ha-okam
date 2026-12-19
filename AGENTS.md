@@ -3,6 +3,12 @@
 This project controls real cameras over a custom protocol. The rules below exist because
 several of them were learned the hard way (a batched probe once factory-reset a camera).
 
+## Commands
+- Tests: `pytest`
+- Lint: `ruff check`
+
+Both must be green before finishing any task.
+
 ## Hard rules
 
 1. **Credentials never in code or commits.** Device passwords, tokens, API keys, and captured
@@ -69,8 +75,11 @@ several of them were learned the hard way (a batched probe once factory-reset a 
     note (firmware version + date).
 16. **Config flow texts must be mobile-friendly**: short sentences, one decision per screen,
     instructions as short bullet lists (users run this on phones).
-17. **No-drift protocol (AI-assisted changes).** `docs/protocol/` is the single source of
-    truth for protocol facts - never duplicate them into root-level files. Before finishing
+17. **No-drift protocol (AI-assisted changes):** `docs/protocol/` is the canonical source
+    for protocol facts. Rules 5-12 above are short agent-facing reminders of the
+    highest-risk ones; when a fact changes, update the doc first, then this summary, and
+    keep this file free of facts not in the docs. Never duplicate protocol facts into
+    root-level files. Before finishing
     any task that renames, moves, or deletes anything: (a) grep the whole tree for references
     to the old name/path and fix them, (b) run `pytest` and `ruff check` and leave both green,
     (c) update the canonical doc in the same change. For structural renames or deletions (domains,
@@ -95,3 +104,11 @@ several of them were learned the hard way (a batched probe once factory-reset a 
     date, limit), never the session that produced it. Before finishing, grep tracked files
     for session jargon (`Plan v`, `v1`, `v2`, model nicknames, `FINDINGS`, `HANDOFF`) and
     remove anything a fresh reader cannot decode without our chats.
+20. **README and release notes describe user-facing behavior only.** No firmware strings,
+    test dates, probe/action codes, port checks, hex offsets, or "verified on / pending"
+    status. Verification lives in `docs/protocol/` (verified items, with a "verified on"
+    note) or `docs/protocol/research/` (open items). README may state a feature is
+    "experimental", never why in test terms.
+21. **Release notes structure:** What's new (user words, no protocol jargon) -> how to
+    enable -> known limitations -> fixes -> upgrade notes (say "None" if no breaking
+    changes). Anything that changes user-visible behavior is a Fix or Feature, not "Docs".
