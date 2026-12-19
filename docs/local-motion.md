@@ -28,7 +28,7 @@ The hold time is configurable from 10 to 600 seconds in Configure. It controls h
 - Setup, repair, and disable use brief telnet cycles. Telnet is closed immediately afterward, and Home Assistant verifies that the telnet port is closed.
 - On plain-HTTP Home Assistant, camera events arrive on the normal Home Assistant port (8123). If Home Assistant uses HTTPS, the camera cannot use TLS, so Home Assistant opens a plain-HTTP sidecar listener on port 3002 by default. The port can be changed in Configure.
 - A camera reboot can create a short gap before automatic repair finishes. During that gap, one test upload may still go to the vendor cloud before the local redirect is restored.
-- The camera has a 30-second alert lockout, extendable up to 300 seconds during continuous activity.
+- The camera appears to have a 30-second alert lockout, extendable up to 300 seconds during continuous activity. This is from firmware analysis and has not been live-verified yet.
 
 ## Limitations
 

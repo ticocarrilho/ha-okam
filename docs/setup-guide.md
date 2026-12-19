@@ -157,7 +157,7 @@ How the camera's control channel behaves across routers depends on which P2P tra
 
 ## Optional: Local motion detection (experimental)
 
-Local motion detection is off by default. Turn it on in **Settings -> Devices & services -> O-KAM Local -> Configure** if you want a `binary_sensor.<camera>_motion` entity without external NVR software.
+Local motion detection is off by default. Turn it on in **Settings -> Devices & services -> O-KAM Local -> your camera -> Configure -> Local motion detection** if you want a `binary_sensor.<camera>_motion` entity without external NVR software.
 
 It needs an owner-login setup and is not available in Keep App no-login mode. Details, limitations, and turning it off: [Local motion detection](local-motion.md).
 

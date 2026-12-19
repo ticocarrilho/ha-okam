@@ -106,9 +106,10 @@ Both must be green before finishing any task.
     remove anything a fresh reader cannot decode without our chats.
 20. **README and release notes describe user-facing behavior only.** No firmware strings,
     test dates, probe/action codes, port checks, hex offsets, or "verified on / pending"
-    status. Verification lives in `docs/protocol/` (verified items, with a "verified on"
-    note) or `docs/protocol/research/` (open items). README may state a feature is
-    "experimental", never why in test terms.
+    status - except the Tested hardware section in README, which lists the hardware and
+    firmware builds tested. Verification lives in `docs/protocol/` (verified items, with
+    a "verified on" note) or `docs/protocol/research/` (open items). README may state a
+    feature is "experimental", never why in test terms.
 21. **Release notes structure:** What's new (user words, no protocol jargon) -> how to
     enable -> known limitations -> fixes -> upgrade notes (say "None" if no breaking
     changes). Anything that changes user-visible behavior is a Fix or Feature, not "Docs".

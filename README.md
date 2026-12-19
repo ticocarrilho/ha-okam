@@ -90,7 +90,7 @@ control), see the **[Setup guide](docs/setup-guide.md)**.
 | Change Wi-Fi flow (`set_wifi.cgi` + SSID scan; opt-in confirmed flow with 2.4 GHz / password-typo / IP-change safeguards) | 🔜 planned (low priority) |
 | Disable Wi-Fi for Ethernet cameras (diagnostic button, off by default since it erases saved Wi-Fi) | 🔜 planned |
 
-Legend: ✅ implemented · 🔜 planned · 🧪 research in progress · 🔬 not started
+Legend: ✅ implemented · 🔜 planned · 🧪 research in progress / experimental · 🔬 not started
 
 ### Local motion detection (experimental, opt-in)
 
