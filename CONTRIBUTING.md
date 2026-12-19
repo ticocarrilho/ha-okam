@@ -5,14 +5,14 @@ Thanks for wanting to help! This project aims to give O-KAM / EVERSECU (VStarCam
 ## Ways to contribute
 
 - **Test on your hardware**: report which camera models and firmware versions work (or partially work) using the Camera Compatibility Report issue template.
-- **Protocol research**: help investigate open questions in [docs/protocol/research.md](docs/protocol/research.md) (QR provisioning, alarm event delivery, multi-user slots, etc.).
+- **Protocol research**: help investigate open questions in [docs/protocol/research.md](docs/protocol/research.md) (alarm event delivery, ONVIF capabilities, two-way audio, stream-param inertness, etc.).
 - **Translations**: add or improve language files under `custom_components/okam_local/translations/`.
 - **Code and docs**: bug fixes, new verified entities/commands, tests, and documentation improvements.
 
 ## Hard rules
 
 1. **Sanitize everything before posting or committing.** Never include real VUIDs, passwords, tokens, MAC addresses, private IPs, or raw `.pcap` captures in commits, issues, or PRs. For Home Assistant bug reports, prefer **Download diagnostics** on the O-KAM Local integration page (it redacts secrets automatically). Mask sensitive values in any manual logs (for example `VE680XXXXXXRDIC`, `<password>`).
-2. **Verify protocol claims on real hardware.** Any new CGI command added to `custom_components/okam_local/okam/commands.py` or [docs/protocol/cgi-reference.md](docs/protocol/cgi-reference.md) must have been executed live. Note the camera model, firmware version, and date tested. For PTZ/motor commands, a generic `ok` response is not proof (the camera silently ignores bad auth) - confirm physical movement or state readback. Put unverified findings in [docs/protocol/research.md](docs/protocol/research.md).
+2. **Verify protocol claims on real hardware.** Any new CGI command added to `custom_components/okam_local/okam/commands.py` or [docs/protocol/cgi-reference.md](docs/protocol/cgi-reference.md) must have been executed live. Note the camera model, firmware version, and date tested. For PTZ/motor commands, a generic `ok` response is not proof (the camera silently ignores bad auth) - confirm physical movement or state readback. Put unverified findings in [docs/protocol/research.md](docs/protocol/research.md) (via the topic files under `docs/protocol/research/`).
 3. **Never automate destructive commands without explicit user confirmation.** Do not invoke `restore_factory.cgi`, `set_formatsd.cgi`, `into_factory_mode.cgi`, `upgrade_firmware.cgi`, `reboot.cgi`, `set_wifi.cgi`, or `set_network.cgi` silently or in batch probes.
 
 ## Architecture and style conventions

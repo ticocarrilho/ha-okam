@@ -93,6 +93,34 @@ class TestRepoHygiene(unittest.TestCase):
                     )
         self.assertEqual(problems, [], "local references leaked into tracked text:\n" + "\n".join(problems))
 
+    def test_no_stale_research_section_references(self) -> None:
+        """Ban stale ``research.md section <N>`` pointers in tracked docs.
+
+        The research corpus is split into topic files under
+        ``docs/protocol/research/`` indexed by ``docs/protocol/research.md``;
+        numbered-section references must not silently return.
+        """
+        pattern = re.compile(r"research\.md[`\s,]+(?:section\s+|§)\d+", re.IGNORECASE)
+        tracked_files: list[Path] = []
+        docs_dir = ROOT / "docs"
+        tracked_files.extend(p for p in docs_dir.rglob("*") if p.is_file())
+        tracked_files.extend(ROOT.glob("*.md"))
+        problems: list[str] = []
+        for path in tracked_files:
+            if path.suffix != ".md":
+                continue
+            text = path.read_text(errors="ignore")
+            for match in pattern.finditer(text):
+                problems.append(
+                    f"{match.group(0)!r} in {path.relative_to(ROOT)}"
+                )
+        self.assertEqual(
+            problems,
+            [],
+            "stale research.md section references in tracked docs:\n"
+            + "\n".join(problems),
+        )
+
     def test_dependabot_config_covers_actions_and_pip(self) -> None:
         text = (ROOT / ".github" / "dependabot.yml").read_text()
         self.assertIn("package-ecosystem: github-actions", text)

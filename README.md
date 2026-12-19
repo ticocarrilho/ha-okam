@@ -87,6 +87,7 @@ control), see the **[Setup guide](docs/setup-guide.md)**.
 | FPS / bitrate / rate-mode selects (`camera_control.cgi` params `6`, `12`, `13`, `17`, `19`-`23`) | 🧪 research |
 | SD-card recording browser (`get_record_file.cgi`, separate session required for playback) | 🧪 research |
 | Change Wi-Fi flow (`set_wifi.cgi` + SSID scan; opt-in confirmed flow with 2.4 GHz / password-typo / IP-change safeguards) | 🔜 planned (low priority) |
+| Disable Wi-Fi for Ethernet cameras (diagnostic button, off by default since it erases saved Wi-Fi) | 🔜 planned |
 | Alarm-event binary sensors (camera-native push is cloud-only on `ZH161`; use Frigate/HA motion externally) | 🧪 research |
 
 Legend: ✅ implemented · 🔜 planned · 🧪 research in progress · 🔬 not started

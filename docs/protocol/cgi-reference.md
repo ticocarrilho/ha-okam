@@ -57,9 +57,9 @@ code are distributed. Everything below was verified live against real devices un
   - 20-byte little-endian header: `<IIIII` (`magic=0x5a6b7c8d`, `cmd`, `payload_len`, `ssrc`, `zlib.crc32(hdr[:16])`).
   - Login `cmd=0x1000` XOR-encrypted with static 16-byte key (`462ae3bb62a646e1c5f4b6a1f96f6eaa`), payload `{"key":0,"user":"admin","passwd":"123456"}`, returns `{"key":<int>}`.
   - Post-login payloads use a 16-byte repeating XOR key derived as `MD5("tVsipKer(c:%08x.s:%08x)" % (0, key))`.
-  - `cmd=0x2017` (`get_osd`) returns `{"alias":"","DateEnable":1,"NameEnable":0,"eDatePos":0,"eNamePos":3}`; `cmd=0x2018` (`set_osd`) updates live H.264 OSD overlay text, visibility, and corner positions (`0..3`) on all lenses immediately without reboot (`alias` is string; `NameEnable`/`DateEnable`/`eNamePos`/`eDatePos` must be JSON integers).
+  - `cmd=0x2017` (`get_osd`) returns `{"alias":"","DateEnable":1,"NameEnable":0,"eDatePos":0,"eNamePos":3}`; `cmd=0x2018` (`set_osd`) updates live H.264 OSD overlay text, visibility, and corner positions on all lenses immediately without reboot (`alias` is string; `NameEnable`/`DateEnable`/`eNamePos`/`eDatePos` must be JSON integers). Firmware analysis (2026-12-18) also shows the same values accepted nested as `{"osdConfig":{"dateEnable":<int>,"weekEnable":<int>,"datePos":<int>,"nameEnable":<int>,"namePos":<int>,"nameAlias":"<str>"}}`, while `get_osd` emits the flat form. Values above `3` take the default corner arm instead of being rejected.
   - `cmd=0x1011` (`get_status`) returns `{"bTalk":0,"bPtzReset":0,"bPtzTour":0}`.
-  - Corner indexes are not portable across firmwares (observed live 2026-12-17: index `1` is top-left on `ZH161.8.53.31` but bottom-right on `10.201.120.54`). Do not assume a fixed corner per index. See `research.md` section 17.
+  - Corner indexes are not portable across units (observed live 2026-12-17: index `1` is top-left on `ZH161.8.53.31` but bottom-right on `10.201.120.54`). Firmware analysis of both encoder binaries (2026-12-18) found the same OSD renderer in both: there is no enum-to-region table, the index selects a `switch` arm, and the arm then picks a resolution-code table driven by runtime sensor/resolution state. So the mismatch is runtime state, not a different enum order. Do not assume a fixed corner per index. Index `4` always takes the default arm and is closest to stable. Indexes `0` and `2` share one code path. Setting `datePos` equal to `namePos` is refused.
 - Telnet backdoor: `trans_cmd_string.cgi?cmd=2101&command=1` enables (until reboot),
   login `vstarcam2017`/`20170912` = root. `command=2` disables. Port 23.
   See [Firmware dump guide](../firmware-dump.md) to dump your camera firmware.
@@ -75,6 +75,7 @@ code are distributed. Everything below was verified live against real devices un
   (`0x4159d0`) explicitly deletes `network.ini` and wipes WiFi.
 - Query strings must end with a trailing `&` (firmware parser `0x432fcc`, used by
   `set_ipc_binding_info.cgi`, fails with `"not find &"` otherwise).
+- `set_ipc_binding_info.cgi` (`CgiSetIpcBindingInfo` @ `0x43dce4-0x43dd7c`): sent as the `binding_body` query key (JSON body with keys `authkey`, `security`, `A`, `D`, plus optional `U`/`name`); requires all 4 keys (`authkey`, `security`, `A`, `D`) to be present - omitting `security` fails. However, `0x4ffaac` copies `security` without validating its value, so hardcoding `"0" * 32` is safe and required. Note also that `0x43de68` only parses `"U"` when `atoi(D) > 0`.
 
 ## decoder_control.cgi (PTZ) - `?command=<N>&onestep=<0|1>&`
 
@@ -108,6 +109,8 @@ code are distributed. Everything below was verified live against real devices un
 | 24 / 25 | mic / speaker volume | 0-31 (readback `involume`/`outvolume`) |
 | 33 | night mode | 0 B&W, 1 full-color, 2 smart (readback `night_vision_mode`) |
 
+Stream params through this CGI are inert on `ZH161.8.53.31` (live-verified 2026-12): `param=13` (main bitrate, intent clamp `[128,4096]`, intended encoder value `value * 4/3`, so `2048` would be `2730` kbps), `param=12` (sub-stream FPS, intent clamp `[5,30]`), and the sibling stream params (`6`, `17`, `19`, `20`, `21`, `22`, `23`) return generic `ok` but produce no live encoder change and no persist (`system.ini` stayed byte-identical). Channel is always `0` for this CGI. The cause is an open item in [research/control-and-params.md](research/control-and-params.md#stream-param-inertness): a generic `ok` here is not proof the command ran. Send at most one `camera_control.cgi` change at a time. A second change sent while the first is still pending can be silently dropped after a 3 s wait (`wait last cmd do` in the camera log).
+
 ## trans_cmd_string.cgi - `?cmd=<N>&command=<C>&...`
 
 - **2109**: `command=0&light=<0|1>` spotlight, `&siren=<0|1>` siren (auto-off ~10 s),
@@ -127,6 +130,13 @@ code are distributed. Everything below was verified live against real devices un
 `set_alarm.cgi?motion_armed=<0|1>&motion_sensitivity=<level>` - readback via get_params
 (`alarm_motion_armed`, `alarm_motion_sensitivity`). Foscam-style extras documented by vendor.
 
+**No pollable alarm/motion state readback on `ZH161.8.53.31` (live-verified 2026-12-18).**
+
+- All `alarm_*` keys in `get_params.cgi` are config only. Under real motion, only `alarm_motion_armed` changed, and only because it was set by the test itself. Sensitivity and the other keys did not move.
+- `get_alarmlog.cgi` stayed at the empty 30-byte `log_text=""` body through an armed window with real motion in frame. Do not present polling or diffing this log as a motion signal.
+- `alarm_status` did not appear in `qrcode_str.cgi` over P2P in either armed or disarmed state. Firmware analysis also derives that key from arming config, not from live detection. Do not build a sensor on it.
+- A camera-native motion/humanoid binary sensor is not implementable on this firmware from these endpoints. See [research/alarms-and-recording.md](research/alarms-and-recording.md).
+
 ## Other endpoints verified live
 
 - `get_status.cgi` - full device status (incl. `haveMotor`, `support_mutil_sensor_stream`,
@@ -138,7 +148,7 @@ code are distributed. Everything below was verified live against real devices un
 - `get_misc.cgi` - PTZ internals: patrol rates, soft limits, `H/V_Motor_step`.
 - `set_datetime.cgi?now=<unix>&tz=<posix_offset>&ntp_enable=0&` (verified 2026-12-16) - sets
   camera clock and timezone; `ntp_enable=0` is required so the camera's NTP client does not
-  immediately overwrite `now` via its built-in fallback NTP pool.
+  immediately overwrite `now` via its built-in fallback NTP pool. Firmware note (`DateNtpThread` @ `0x4f6268`): when `ntp_enable=1`, the camera tries `time.nuri.net` -> `time.windows.com` -> `ntp.eye4.cn` -> `ntp2.eye4.cn` -> and only tries `ntp_svr` last; `ntp_enable=0` persists across reboots (`CgiSave`) and short-circuits `NtpGetTime` (`0x4f6040`).
 - `get_whiteled_value.cgi` / `set_whiteled_value.cgi?whiteled=<0-100>` - spotlight brightness.
 - `get_rtsp.cgi`, `get_onvif.cgi` / `set_onvif.cgi?onvifenable=<0|1>`, `get_pnp_server.cgi`,
   `get_record.cgi`, `get_alarmlog.cgi`, `get_log.cgi`, `get_wifi_scan_result.cgi` (AP list+RSSI),
@@ -147,12 +157,12 @@ code are distributed. Everything below was verified live against real devices un
   (verified 2026-12-16: `0`="reset succeeded" prompt only, `1`/`2`="use app to configure wifi",
   `3`="wireless connection succeeded", `4`="network connection failed", `5`-`7`=silent,
   `100`=loud siren/test audio, did not stop within 5 s before manual power-off), `callstatus.cgi`, `qrcode_str.cgi`,
-  `moto_step_correct.cgi`, `irled_pwm_ctrl.cgi` (param name unresolved; night test needed).
+  `moto_step_correct.cgi`, `irled_pwm_ctrl.cgi` (see [research/control-and-params.md](research/control-and-params.md); night test needed).
 - **Broken/fake (advertised, non-functional)**: ONVIF RelativeMove (200 OK, no motion),
   AbsoluteMove, GetStatus position (always 0.0/0.0); ONVIF zoom spaces. `snapshot.cgi` not in
   the P2P tunnel; ONVIF GetSnapshotUri returns a stale ephemeral port.
 - **Deliberately NOT probed**: `set_formatsd`, `into_factory_mode`, `restore_factory`,
-  `upgrade_firmware`, `set_users`, `set_wifi`/`set_network`, `set_ipc_binding_info`,
+  `upgrade_firmware`, `set_users`, `set_wifi`/`set_network`, `set_ipc_binding_info` (used in adoption; not probed ad-hoc),
   `record_fastplay` (known to deafen the tunnel).
 
 ## Device internals (via telnet root)

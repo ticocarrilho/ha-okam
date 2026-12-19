@@ -18,7 +18,8 @@ several of them were learned the hard way (a batched probe once factory-reset a 
    Protocol experiments can alter device state; assume every camera is someone's production
    device. Keep a full flash backup before risky experiments on any camera.
 4. **Verify before claiming.** Every protocol statement in `docs/protocol/` must have been
-   executed live. Unverified items belong in `docs/protocol/research.md`, explicitly marked.
+   executed live. Unverified items belong in `docs/protocol/research/` (indexed by
+   `docs/protocol/research.md`), explicitly marked.
    "It returned ok" is not verification for *motor* commands - these cameras ack generic ok for
    actions they silently ignore. Physical confirmation or a state readback is required.
 
@@ -60,8 +61,10 @@ several of them were learned the hard way (a batched probe once factory-reset a 
 
 ## Workflow
 
-14. Update `docs/protocol/research.md` (not scattered files) with open questions, and move items
-    out of it only when live-verified.
+14. Update the matching topic file under `docs/protocol/research/` (and its row in
+    `docs/protocol/research.md`) with open questions; do not append raw notes to the index file.
+    Move items to `cgi-reference.md` only when live-verified, leaving a link instead of
+    duplicating facts.
 15. New protocol discoveries go to `docs/protocol/cgi-reference.md` with a "verified on"
     note (firmware version + date).
 16. **Config flow texts must be mobile-friendly**: short sentences, one decision per screen,
