@@ -2000,6 +2000,8 @@ class TestDevicePageControlsAndReloadSuppression(unittest.IsolatedAsyncioTestCas
         ha_entity.EntityCategory = types.SimpleNamespace(CONFIG="config", DIAGNOSTIC="diagnostic")
         ha_event = types.ModuleType("homeassistant.helpers.event")
         ha_event.async_call_later = MagicMock()
+        ha_restore = types.ModuleType("homeassistant.helpers.restore_state")
+        ha_restore.RestoreEntity = type("RestoreEntity", (), {})
         ha_uc = types.ModuleType("homeassistant.helpers.update_coordinator")
 
         class _FakeDUC:
@@ -2053,6 +2055,7 @@ class TestDevicePageControlsAndReloadSuppression(unittest.IsolatedAsyncioTestCas
             "homeassistant.helpers": ha_helpers,
             "homeassistant.helpers.entity": ha_entity,
             "homeassistant.helpers.event": ha_event,
+            "homeassistant.helpers.restore_state": ha_restore,
             "homeassistant.helpers.update_coordinator": ha_uc,
             "custom_components": pkg_cc,
             "custom_components.okam_local": pkg_okam,

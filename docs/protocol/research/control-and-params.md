@@ -2,14 +2,15 @@
 
 ## Status
 
-Partially open. Verified `camera_control.cgi` params `1`/`2`/`3`/`5`/`8`/`10`/`14`/`24`/`25`/`33` live in [../cgi-reference.md](../cgi-reference.md). On `ZH161.8.53.31` (2026-12-22), `param=9` (hue) and `param=30/31/32` (zoom) had no effect and were removed from the integration. Remaining params, person sensitivity direction, stream-param inertness root cause, and patrol-stop semantics remain open.
+Partially open. Verified `camera_control.cgi` params `1`/`2`/`3`/`5`/`8`/`10`/`14`/`24`/`25`/`33`/`34`, `trans_cmd_string.cgi` `cmd=4109`, and `irled_pwm_ctrl.cgi` live in [../cgi-reference.md](../cgi-reference.md). On `ZH161.8.53.31` (2026-12-22), `param=9` (hue) and `param=30/31/32` (zoom) had no effect and were removed from the integration. Remaining params, person sensitivity direction, stream-param inertness root cause, and patrol-stop semantics remain open.
 
 ## Open question
 
 - Why do stream params return generic `ok` with no live encoder effect on `ZH161.8.53.31`?
 - Do `decoder_control.cgi` patrol commands `26`/`27`/`28`/`29` stop as firmware analysis suggests, or as currently documented?
 - `cmd=2126` `sensitive` direction semantics (`0..3`).
-- Remaining `camera_control.cgi` params (`7,36,100`) and `trans_cmd` items (`4100`/`4101`/`4102`, `irled_pwm_ctrl`) - live behavior?
+- Remaining `camera_control.cgi` params (`7,36,100`) and `trans_cmd` items (`4100`/`4101`/`4102`) - live behavior?
+- `get_status.cgi` `sdtotal`/`sdfree` unit semantics remain unverified (both reported `0` on the test camera with no SD card), so SD capacity sensors are skipped until tested with a card inserted.
 - Residual OSD note: which runtime sensor/resolution variable selects the OSD `switch` arm remains unknown (verified facts in [../cgi-reference.md](../cgi-reference.md)).
 
 ## Findings / what was tried
@@ -27,6 +28,9 @@ table at `0x78ea00`). Live-verified params `5`, `10`, `14`, `24`, `25`, `33` are
 - Image flip/mirror & OSD (firmware analysis, unverified live; live-verified basics in [../cgi-reference.md](../cgi-reference.md)):
   - `5` mirror/flip (`H264SetMirrFlip` @ `0x5ec084` -> `VideoMirrorFlipSet` @ `0x5ecd80`, readback `flip` @ `0x42b490`; exact enum: `0` normal, `1` vertical flip, `2` horizontal mirror, `3` both, `>=4` coerced to `0`).
   - `10` OSD (`H264OsdShow` @ `0x5ec2dc`, readback `OSDEnable` @ `0x42b410`; `0` off, any non-zero coerced to `1`).
+  - `34` date format (live-verified on `ZH161.8.53.31`, 2026-12-22, see [../cgi-reference.md](../cgi-reference.md); firmware details: `H264VideoControlProc` jump table `0x78ea00[34]` -> `0x5ec928`): writes `value & 0xff` verbatim to `sysparam+789` (`0x315`, `lbu`/`sb`) and calls `SysParamSave` (`0x530e18` -> `/system/param/system.ini`). No HTTP/CGI readback key exists in `get_camera_params.cgi` or `get_params.cgi`.
+    - Exact `strftime` table in OSD renderer (`0x5f0980..0x5f0dd8`, format strings `0x78f2f4..0x78f4a8`): `0` (or default/other) = `%Y-%m-%d`, `1` = `%m-%d-%Y`, `2` = `%d-%m-%Y`. (When `osdConfig.weekEnable` at `0xc1e7a0+283` is non-zero, 5 or 8 spaces are inserted between date and time depending on `*(uint8_t*)(0xc1e7a0+126)`.)
+    - **Encoding inversion warning:** P2P JSON command `0x1004` (`0x4deafc`, key `"dateformat"`, `0x4deb18..0x4debdc`) swaps `1` and `2`: `0 -> 0` (`%Y-%m-%d`), `1 -> 2` (`%d-%m-%Y`), `2 -> 1` (`%m-%d-%Y`).
 - Stream: `6` / `12` / `17` FPS (main/sub/subsub; `12` clamped `[5,30]`), `13` / `19` / `20`
   bitrate (main/sub/subsub; `13` clamped `[128,4096]`, intended encoder value `value * 4/3`;
   too-small values land on `4096`, not `128`, due to `movz`/`movn` idiom),
@@ -70,11 +74,14 @@ Local mode before changing `okam/commands.py` or [../cgi-reference.md](../cgi-re
     and `enable==0 -> 1`, while getter emits `1` when stored value is `2` else `2`, so `0` reads
     back as `2`; treat `!= "1"` as off).
   - `4102` (`CgiDayRebootSet` @ `0x41889c`): `command`, `ctrl`, `reboot_time` (scheduled reboot).
+  - `4109` (`0x421d4c -> 0x422538 -> 0x41f7c0 -> 0x418fe8`, live-verified on `ZH161.8.53.31`, 2026-12-22, see [../cgi-reference.md](../cgi-reference.md)): OSD 12/24-hour clock format, key `osd_12h_mode`, stored as signed byte at `sysparam+46` (`0x2e`, `lb`/`sb`), persisted asynchronously via `SysParamSaveNote` (`0x4345f0` -> background `SysParamSave` thread). `command=0&` reads back `osd_12h_mode=<0|1>;`; `command=1&osd_12h_mode=<0|1>&` writes and echoes it. Passes the same `320(s8)` privilege byte to `0x41f7c0` as `cmd=2125` (though `0x41f7c0` never reads `72(s8)`; auth gating is handled by the outer CGI/P2P dispatcher). `get_params.cgi` (`0x428e98`) emits hardcoded `12h_mode_support=1` (`0x42b070`) and `support_osd_adjustment=1` (`0x42b0a4`). In the OSD `strftime` renderer (`0x5f0980..0x5f0dd8`), `0` renders `%H:%M:%S` (24-hour) and `1` renders `%I:%M:%S %p` (12-hour). Quirk: when `weekEnable != 0` (`0x5f099c`), any non-zero byte triggers 12-hour format; when `weekEnable == 0` (`0x5f0ca4..0x5f0d7c`), only `1` triggers 12-hour format; always send `0` or `1`.
   - **DANGEROUS `4117` (DO NOT CALL)**: runs `rm -rf /system/param/vuid*; rm -rf /system/param/factory.ini; rm -rf /mnt/sda0/vuidbak` (`0x74dfbc`), wiping device identity.
   - Dead/unhandled `trans_cmd` IDs (bare echo): `2000`, `2001`, `2002`, `2003`, `2005`, `2014`, `2015`, `2106` (active on `BMW1` battery cameras; see [firmware-and-hardware.md](firmware-and-hardware.md)),
     `2134`, `2401`, `3000`, `3100`, `3200`.
-- `irled_pwm_ctrl.cgi` (`0x43e32c`): `common=0` reads IR LED PWM (`sysparam+0xefc`);
-  `common=1&value=<1..100>` sets IR LED brightness (`IR_Led_SetDute`).
+- `irled_pwm_ctrl.cgi` (`0x43e32c`, implemented and live-verified on `ZH161.8.53.31`, 2026-12-22; see [../cgi-reference.md](../cgi-reference.md)):
+  - `common=0` reads signed byte `sysparam+0xefc` (`0xc4edcc + 3836`) and formats `var value=%d;\r\n` via `0x432420` (response key: `value`, no `result=`).
+  - `common=1&value=<0..100>` checks `0 <= value <= 100` (`slti 101`, `bltz`; values outside `0..100` are silently skipped without clamping). When the value differs from `sysparam+0xefc`, it writes `seb(value)`, calls `IR_Led_SetDute(value)` (`0x4838f8`, `white_led.c:391`, which sets `enable = (duty > 0) ? 1 : 0`, logs `input duty = %d%%, enable = %d`, and calls `IR_Led_PwmSet` @ `0x483750`), and calls `SysParamSaveNote()` (`0x4345f0`). Always echoes `var value=%d;\r\n` (no `result=`).
+  - Other `common` values produce an empty response.
 - `set_moto_run.cgi` (`0x416050`): takes no query params; moves at last speed set by
   `set_faccamcontrol.cgi?speed=N` (no absolute positioning).
 - Capability flags in `get_status.cgi`: `haveWifi`, `haveMic`, `haveHorn`, `haveMotor`, and
@@ -85,8 +92,22 @@ Local mode before changing `okam/commands.py` or [../cgi-reference.md](../cgi-re
   arms never read it (step timing lives in out-of-tree `motor_iic.ko`/`motor_spi.ko` + `HwConfig`
   calibration constants).
 
+### Cloud / server blocking switches (firmware analysis, unverified live)
+
+No on-device equivalent exists for per-server or global cloud-block toggles (all/P2P/relay/streaming):
+
+- **No firewall or global cloud-disable flag:** rootfs ships no `iptables`/`nft` (only `ip`, `route`, `netstat`, `telnetd`), and no CGI or `sysparam` flag disables outbound cloud traffic as a whole.
+- **Endpoints are split across separate `/system/param/` files and hardcoded fallbacks:** `P2pString.ini`, `vpp2p.ini`, `mqtt_host.ini`, `third_mqtt_host.ini`, `MqttIotCfg.ini` (`set_mqtt_iot_cfg.cgi`, forbidden without approval), `pushServer.ini` / `pushServer_mqtt.ini`, `thirdCloudPush.ini`, `guard_report_h001.ini`, `cloud_24h_param.ini`, and `auto_up.ini`, plus hardcoded `eye4.cn` hostnames (`ntp.eye4.cn`, `ntp2.eye4.cn`, `vsgm_m%d.eye4.cn`, `vsgm_r%d.eye4.cn`, `vsgg_r%d.eye4.cn`, `vptk_m%d.eye4.cn`, `vptk_r%d.eye4.cn`, and device-log HTTP endpoint on port `9103`).
+- **`mqtt_black_file.ini` (`0x4b8c04..0x4b8e70`) is not a block switch:** it stores an internal MQTT reconnect-backoff timestamp (`blacked_time_tmp`, `blacked_countdown_time`).
+- **P2P server (`P2pString.ini` @ `0x453828`/`0x45391c`, `vpp2p.ini` @ `0x4b8070`):** `vpp2p.ini` holds `uid=`, `pass=`, `init=`. No CGI disables WAN P2P while preserving local LAN P2P. When `P2pString.ini` is absent/empty, firmware falls back to hardcoded encrypted init strings (`0x757b8c..0x757fd0`). Overwriting with invalid/unreachable init strings risks breaking `PPPP_Initialize` / `VPP2P_Init` (which this integration itself relies on for local P2P control).
+  - **Offline side effects:** on every 5th failed P2P heartbeat (`0x4569b4` via `0x456fd8`), `P2pCheckThread` rewrites `/etc/resolv.conf` to add `114.114.114.114` or `223.5.5.5` if missing; if `/etc/resolv.conf` yields zero `nameserver` entries, `P2pCheckThread` (`0x45723c..0x457308`) falls back in memory to `223.5.5.5`/`223.6.6.6` or `8.8.8.8`/`8.8.4.4` for its DNS probe without writing those to `/etc/resolv.conf`. It also tracks a 7200 s offline window in `/system/param/P2pNotOnlineRebootTime.bin` (`checkP2pNotOnlineRebootTime` @ `0x4567e0`, `SaveP2pNotOnlineRebootTime` @ `0x4568f0`, caller `0x45740c..0x45742c`; no reboot call was located directly in that branch).
+  - `get_pnp_server.cgi` (`0x430a60`) / `set_pnp_server.cgi` (`0x43c3a4`) manage legacy `pnpserver`/`pnpport`/`pnpuser`/`pnppwd`/`sysver` fields, not CS2 `PPPP` or `vpp2p`. Likewise, `set_factory_param.cgi` (`0x43a744`) is a high-risk factory-provisioning CGI (MAC/`alarm_server`/`pnpserver`), and `shangyun_disable`/`vpp2p_disable` (`0x4bdde8`) are MQTT-shadow-only flags with no HTTP CGI (`shangyun_disable` also stops local P2P via `0x458368`).
+- **Relay server:** no standalone relay toggle or config file. CS2 `PPPP` packs master and relay servers into the same `InitString`; DNS fallback constructs both master (`vsgm_m%d.eye4.cn`, `vptk_m%d.eye4.cn`) and relay (`vsgm_r%d.eye4.cn`, `vsgg_r%d.eye4.cn`, `vptk_r%d.eye4.cn`) names from hardcoded format strings (`0x758cf8..0x758d74`, xrefs `0x45788c..0x457cbc`).
+- **Streaming server:** no standalone cloud streaming-server block toggle or host CGI. App/cloud live video rides over P2P; `cloud_24h_param.ini` (`0x4c2944`/`0x4c2acc`, `24HCloudVideo`) is populated via MQTT shadow (`shadow/%s/update`). `rtmp_ctrl.cgi` (`0x4318c4`) takes only `ctrl` and `stream` (no host URL). `webrtc_profile.ini` holds audio AEC/AGC/NS/VAD DSP settings only (no server addresses).
+- **Network-level WAN blocking** (router firewall/VLAN rule) remains the only supported way to isolate the camera from cloud servers (see [../cgi-reference.md](../cgi-reference.md)).
+
 ## Next test
 
 - Telnet log capture to separate the 3 stream-inertness layers above (verify-level drop vs one-pending latch vs video worker never dispatching).
 - Live-test `decoder_control.cgi` `26`/`27`/`28`/`29` stop semantics in Full Local mode.
-- Live-test `2126` `sensitive` direction (and `humanoid_zoom`), `param=7/36/100`, `2204`, `2017`/`4113`, `4100`/`4101`/`4102`, and `irled_pwm_ctrl.cgi` (`common=0/1`) at night where relevant. For `param=9` (hue), capture encoder/ISP log lines for `IMAGE_TUNING_CID_BCSH_HUE` to check whether the kernel driver rejects or ignores ioctl `0xc01056c6` (`0x08000101`). Zoom (`param=30/31/32`) has no consumer on `ZH161.8.53.31` (`0xc0e958` write-only, `decoder_control.cgi` `84` is no-op `0x513080`); re-test only on optical-zoom hardware or a different firmware build. Never call `cmd=4117`.
+- Live-test `2126` `sensitive` direction (and `humanoid_zoom`), `param=7/36/100`, `2204`, `2017`/`4113`, and `4100`/`4101`/`4102`. For `param=9` (hue), capture encoder/ISP log lines for `IMAGE_TUNING_CID_BCSH_HUE` to check whether the kernel driver rejects or ignores ioctl `0xc01056c6` (`0x08000101`). Zoom (`param=30/31/32`) has no consumer on `ZH161.8.53.31` (`0xc0e958` write-only, `decoder_control.cgi` `84` is no-op `0x513080`); re-test only on optical-zoom hardware or a different firmware build. Never call `cmd=4117`.

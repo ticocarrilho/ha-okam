@@ -1,4 +1,4 @@
-"""Selects: day / night vision, night lighting, image orientation, anti-flicker, person sensitivity, motion alerts."""
+"""Selects: day / night vision, night lighting, image orientation, anti-flicker, clock formats, person sensitivity, motion alerts."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity import EntityCategory
+from homeassistant.helpers.restore_state import RestoreEntity
 
 from .const import CONF_LOCAL_DETECTION, DEFAULT_LOCAL_DETECTION
 from .coordinator import OkamCoordinator
@@ -26,6 +27,16 @@ ANTI_FLICKER_MODES = {
     "0": "auto",
     "1": "50_hz",
     "2": "60_hz",
+}
+CLOCK_TIME_FORMATS = {
+    "0": "24_hours",
+    "1": "12_hours",
+}
+# CGI camera_control param=34 mapping (differs from P2P JSON 0x1004 which swaps 1 and 2).
+CLOCK_DATE_FORMATS = {
+    "0": "year_month_day",
+    "1": "month_day_year",
+    "2": "day_month_year",
 }
 # Firmware direction semantics for cmd=2126 `sensitive` (0..3) are awaiting
 # live verification; keep labels neutral without guessing low-vs-high order.
@@ -48,6 +59,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
     ]
     if not coordinator.is_coexist:
         selects.append(OkamAntiFlickerMode(coordinator, entry.entry_id, "anti_flicker"))
+        selects.append(
+            OkamClockTimeFormat(coordinator, entry.entry_id, "clock_time_format")
+        )
+        selects.append(
+            OkamClockDateFormat(coordinator, entry.entry_id, "clock_date_format")
+        )
         selects.append(
             OkamHumanoidSensitivity(coordinator, entry.entry_id, "humanoid_sensitivity")
         )
@@ -147,6 +164,71 @@ class OkamAntiFlickerMode(OkamEntity, SelectEntity):
         self.coordinator.data.camera_params["mode"] = mode
         self.async_write_ha_state()
         await self.coordinator.async_request_heavy_refresh()
+
+
+class OkamClockTimeFormat(OkamEntity, SelectEntity):
+    """OSD 12/24-hour clock format (trans_cmd_string cmd=4109, osd_12h_mode)."""
+
+    _attr_name = "Clock time format"
+    _attr_translation_key = "clock_time_format"
+    _attr_icon = "mdi:clock-outline"
+    _attr_entity_category = EntityCategory.CONFIG
+    _attr_options = list(CLOCK_TIME_FORMATS.values())
+
+    @property
+    def current_option(self) -> str | None:
+        return CLOCK_TIME_FORMATS.get(self.coordinator.data.clock_12h_mode or "")
+
+    async def async_select_option(self, option: str) -> None:
+        mode = next((k for k, v in CLOCK_TIME_FORMATS.items() if v == option), None)
+        if mode is None:
+            raise HomeAssistantError(f"Unsupported clock time format: {option}")
+        await self.coordinator.async_command(
+            lambda client, session: client.clock_time_format(session, int(mode)),
+        )
+        self.coordinator.data.clock_12h_mode = mode
+        self.async_write_ha_state()
+        await self.coordinator.async_request_heavy_refresh()
+
+
+class OkamClockDateFormat(OkamEntity, RestoreEntity, SelectEntity):
+    """OSD date format (camera_control param=34).
+
+    The camera exposes no HTTP/CGI readback for date format, so state is
+    assumed from the last option selected or restored by Home Assistant;
+    camera-side changes made in the stock app are not reflected.
+    """
+
+    _attr_name = "Clock date format"
+    _attr_translation_key = "clock_date_format"
+    _attr_icon = "mdi:calendar-today"
+    _attr_entity_category = EntityCategory.CONFIG
+    _attr_assumed_state = True
+    _attr_options = list(CLOCK_DATE_FORMATS.values())
+
+    def __init__(self, coordinator: OkamCoordinator, entry_id: str, suffix: str) -> None:
+        super().__init__(coordinator, entry_id, suffix)
+        self._selected_option: str | None = None
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        last_state = await self.async_get_last_state()
+        if last_state is not None and last_state.state in self._attr_options:
+            self._selected_option = last_state.state
+
+    @property
+    def current_option(self) -> str | None:
+        return self._selected_option
+
+    async def async_select_option(self, option: str) -> None:
+        mode = next((k for k, v in CLOCK_DATE_FORMATS.items() if v == option), None)
+        if mode is None:
+            raise HomeAssistantError(f"Unsupported clock date format: {option}")
+        await self.coordinator.async_command(
+            lambda client, session: client.clock_date_format(session, int(mode)),
+        )
+        self._selected_option = option
+        self.async_write_ha_state()
 
 
 class OkamHumanoidSensitivity(OkamEntity, SelectEntity):

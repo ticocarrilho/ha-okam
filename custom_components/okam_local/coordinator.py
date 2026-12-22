@@ -43,6 +43,8 @@ class OkamData:
     hide_led_disable: str = "0"
     humanoid_frame: str = "0"
     humanoid_sensitive: str | None = None
+    clock_12h_mode: str | None = None
+    ir_led_brightness: str | None = None
     motion_armed: str = "0"
     siren_status: str = "0"
     wifi_rssi: int | None = None
@@ -170,6 +172,8 @@ class OkamCoordinator(DataUpdateCoordinator[OkamData]):
             data.hide_led_disable = self.data.hide_led_disable
             data.humanoid_frame = self.data.humanoid_frame
             data.humanoid_sensitive = self.data.humanoid_sensitive
+            data.clock_12h_mode = self.data.clock_12h_mode
+            data.ir_led_brightness = self.data.ir_led_brightness
             data.motion_armed = self.data.motion_armed
             data.wifi_rssi = self.data.wifi_rssi
             data.wifi_ssid = self.data.wifi_ssid
@@ -216,6 +220,34 @@ class OkamCoordinator(DataUpdateCoordinator[OkamData]):
                 data.humanoid_sensitive = self.data.humanoid_sensitive
         except OkamError:
             data.humanoid_sensitive = self.data.humanoid_sensitive
+        try:
+            clock_fmt = self._call(
+                lambda client, s: client.clock_time_format_status(s)
+            )
+            mode_val = clock_fmt.get("osd_12h_mode")
+            data.clock_12h_mode = (
+                mode_val if mode_val in ("0", "1") else self.data.clock_12h_mode
+            )
+        except OkamError:
+            data.clock_12h_mode = self.data.clock_12h_mode
+        try:
+            ir_raw = self._call(
+                lambda client, s: client.ir_led_brightness_status(s)
+            )
+            if ir_raw is not None:
+                try:
+                    ir_val = int(ir_raw)
+                except (TypeError, ValueError):
+                    ir_val = -1
+                data.ir_led_brightness = (
+                    str(ir_val)
+                    if 0 <= ir_val <= 100
+                    else self.data.ir_led_brightness
+                )
+            else:
+                data.ir_led_brightness = self.data.ir_led_brightness
+        except OkamError:
+            data.ir_led_brightness = self.data.ir_led_brightness
         try:
             armed, ssid = self._call(lambda client, s: client.motion_and_wifi_params(s))
             data.motion_armed = armed if armed is not None else self.data.motion_armed

@@ -12,18 +12,18 @@ You can run your camera **100% locally** (no O-KAM app) or **keep the O-KAM app 
 |---|---|---|---|
 | Live RTSP video (all lenses, main + sub) | Yes | Yes | Yes |
 | PTZ move, stop, presets & patrol | Yes | Yes | ONVIF move/stop only |
-| Spotlight, siren, night vision, night light mode | Yes | Yes | No |
+| Spotlight, siren, night vision, night light mode, IR light brightness | Yes | Yes | No |
 | Speaker & microphone volume sliders | Yes | Yes | No |
-| Image rotation, anti-flicker, brightness/contrast/saturation, show timestamp on video, hide status LED | Yes | Yes | No |
+| Image rotation, anti-flicker, brightness/contrast/saturation, show timestamp on video, clock time & date formats, hide status LED | Yes | Yes | No |
 | Live text overlay and corner positions (`Text on video` entity, `set_osd` service) | Yes | Yes | Yes |
 | Person tracking, show person outline, person sensitivity, motion detection | Yes | Yes | No |
 | Local motion detection (`Motion` binary sensor + `Last motion` image, opt-in) | Yes (opt-in) | Yes (opt-in; stops phone push while enabled) | No |
-| Clock sync, restart, WiFi signal | Yes | Yes | CPU / memory / active connections only |
+| Clock sync, restart, WiFi network & signal, main/sub stream bitrate & fps | Yes | Yes | Firmware version / CPU / memory / active connections only |
 | O-KAM Pro mobile app still works | No (cloud removed) | Yes | Yes |
 | O-KAM login needed | Never | Once at setup (never saved) | Never |
 | Works 100% offline (WAN blocked) | Yes | Yes (after setup; app needs internet) | Needs internet for the phone app |
 
-Text overlay works in no-login mode too. Person sensitivity (`Level 0` - `Level 3`, owner mode) adjusts how readily built-in person detection triggers; try the levels live to see which works best in your scene.
+Text overlay works in no-login mode too. Person sensitivity (`Level 0` - `Level 3`, owner mode) adjusts how readily built-in person detection triggers; try the levels live to see which works best in your scene. Clock date format remembers the last choice made in Home Assistant (the camera does not report its current date format, so changes made in the O-KAM app will not update HA).
 
 ---
 

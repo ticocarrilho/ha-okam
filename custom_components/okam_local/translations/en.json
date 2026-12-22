@@ -210,6 +210,21 @@
           "60_hz": "60 Hz"
         }
       },
+      "clock_time_format": {
+        "name": "Clock time format",
+        "state": {
+          "24_hours": "24 hours",
+          "12_hours": "12 hours"
+        }
+      },
+      "clock_date_format": {
+        "name": "Clock date format",
+        "state": {
+          "year_month_day": "Year-month-day",
+          "month_day_year": "Month-day-year",
+          "day_month_year": "Day-month-year"
+        }
+      },
       "humanoid_sensitivity": {
         "name": "Person sensitivity",
         "state": {

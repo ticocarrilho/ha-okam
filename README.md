@@ -72,10 +72,13 @@ control), see the **[Setup guide](docs/setup-guide.md)**.
 | Dynamic live text overlay (`Text on video` entity + `okam_local.set_osd` service, burns HA sensor text onto video & SD recordings without reboot) | ✅ implemented |
 | Hide status LED + Person tracking, Show person outline & Motion detection switches | ✅ implemented |
 | Multiple camera protocol generations supported automatically (including NAT/cross-subnet friendly newer models) | ✅ implemented |
-| Diagnostic sensors (CPU load, memory used, active connections, WiFi signal dBm) + pre-sanitized **Download diagnostics** | ✅ implemented |
+| Diagnostic sensors (firmware version, CPU load, memory used, active connections, WiFi network & signal dBm, main/sub stream bitrate & fps; WiFi & stream sensors in owner mode) + pre-sanitized **Download diagnostics** | ✅ implemented |
 | Clock sync button (for WAN-blocked cameras) | ✅ implemented |
 | Diagnostic Restart camera button + disabled-by-default Factory reset & Developer telnet controls | ✅ implemented |
 | Image tuning (Anti-flicker, Brightness, Contrast, Saturation; owner mode) | ✅ implemented |
+| Clock time format (24 hours / 12 hours; owner mode) | ✅ implemented |
+| Clock date format (Year-month-day / Month-day-year / Day-month-year; owner mode, remembers last HA choice; no camera readback so app changes do not sync) | ✅ implemented |
+| IR light brightness slider (0-100%; owner mode) | ✅ implemented |
 | Person sensitivity (`Level 0` - `Level 3`; owner mode) | 🧪 experimental |
 | Motion alerts (`Home Assistant` / `O-KAM app` selector) + Motion sensor (`binary_sensor.<camera>_motion`) + **Last motion** snapshot image (`image.<camera>_last_motion`, opt-in, owner mode only) | 🧪 experimental |
 

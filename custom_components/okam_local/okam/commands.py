@@ -179,6 +179,42 @@ class OkamClient:
         """Toggle on-screen timestamp overlay (param=10)."""
         self.request(session, "camera_control.cgi", [("param", "10"), ("value", "1" if enable else "0")])
 
+    def clock_time_format_status(self, session: OkamSession) -> dict[str, str]:
+        """Read OSD 12/24-hour clock format (cmd=4109, command=0 -> osd_12h_mode)."""
+        return self.request(
+            session,
+            "trans_cmd_string.cgi",
+            [("cmd", "4109"), ("command", "0")],
+            expect="osd_12h_mode",
+        )
+
+    def clock_time_format(self, session: OkamSession, mode: int) -> None:
+        """Set OSD 12/24-hour clock format (cmd=4109; 0=24-hour, 1=12-hour).
+
+        Only 0 and 1 are accepted because firmware treats other non-zero values
+        inconsistently depending on weekEnable.
+        """
+        if isinstance(mode, bool) or not isinstance(mode, int) or mode not in (0, 1):
+            raise ValueError("clock time format must be 0 or 1")
+        self.request(
+            session,
+            "trans_cmd_string.cgi",
+            [("cmd", "4109"), ("command", "1"), ("osd_12h_mode", str(mode))],
+        )
+
+    def clock_date_format(self, session: OkamSession, mode: int) -> None:
+        """Set OSD date format (param=34; 0=Y-m-d, 1=m-d-Y, 2=d-m-Y).
+
+        No HTTP/CGI readback exists for this setting.
+        """
+        if isinstance(mode, bool) or not isinstance(mode, int) or mode not in (0, 1, 2):
+            raise ValueError("clock date format must be 0..2")
+        self.request(
+            session,
+            "camera_control.cgi",
+            [("param", "34"), ("value", str(mode))],
+        )
+
     def anti_flicker_mode(self, session: OkamSession, mode: int) -> None:
         """Set environment/anti-flicker mode (param=3; 0=Auto, 1=50 Hz, 2=60 Hz)."""
         if not 0 <= mode <= 2:
@@ -216,6 +252,30 @@ class OkamClient:
 
     def spotlight_brightness(self, session: OkamSession, percent: int) -> None:
         self.request(session, "set_whiteled_value.cgi", [("whiteled", str(percent))])
+
+    def ir_led_brightness_status(self, session: OkamSession) -> str | None:
+        """Read IR LED PWM duty percentage (irled_pwm_ctrl.cgi?common=0 -> value)."""
+        return self.request(
+            session,
+            "irled_pwm_ctrl.cgi",
+            [("common", "0")],
+            expect="value=",
+        ).get("value")
+
+    def ir_led_brightness(self, session: OkamSession, percent: int) -> None:
+        """Set IR LED PWM duty percentage (irled_pwm_ctrl.cgi, 0..100).
+
+        Firmware checks 0 <= value <= 100 without clamping (0 disables PWM,
+        1..100 enables PWM) and echoes `var value=<N>;` without `result=`.
+        """
+        if isinstance(percent, bool) or not isinstance(percent, int) or not 0 <= percent <= 100:
+            raise ValueError("IR LED brightness must be 0..100")
+        self.request(
+            session,
+            "irled_pwm_ctrl.cgi",
+            [("common", "1"), ("value", str(percent))],
+            expect="value=",
+        )
 
     # -- PTZ (decoder_control) ---------------------------------------------------
 

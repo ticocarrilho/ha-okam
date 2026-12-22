@@ -1,4 +1,4 @@
-"""Number entities: volume, image tuning, and motion hold time."""
+"""Number entities: volume, image tuning, IR light brightness, and motion hold time."""
 
 from __future__ import annotations
 
@@ -15,6 +15,8 @@ VOLUME_MIN = 0
 VOLUME_MAX = 31
 IMAGE_PARAM_MIN = 0
 IMAGE_PARAM_MAX = 255
+IR_LED_MIN = 0
+IR_LED_MAX = 100
 MOTION_HOLD_MIN = 10
 MOTION_HOLD_MAX = 600
 
@@ -66,6 +68,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
                     method_name=method_name,
                 )
             )
+        entities.append(OkamIrLightBrightnessNumber(coordinator, entry.entry_id))
         entities.append(OkamMotionHoldNumber(coordinator, entry.entry_id))
     if entities:
         async_add_entities(entities)
@@ -167,6 +170,42 @@ class OkamImageNumber(OkamEntity, NumberEntity):
             lambda c, s: getattr(c, method_name)(s, level)
         )
         self.coordinator.data.camera_params[self._param_key] = str(level)
+        self.async_write_ha_state()
+        await self.coordinator.async_request_heavy_refresh()
+
+
+class OkamIrLightBrightnessNumber(OkamEntity, NumberEntity):
+    """IR LED PWM duty percentage slider (irled_pwm_ctrl.cgi, 0-100%)."""
+
+    _attr_name = "IR light brightness"
+    _attr_icon = "mdi:brightness-percent"
+    _attr_entity_category = EntityCategory.CONFIG
+    _attr_native_min_value = float(IR_LED_MIN)
+    _attr_native_max_value = float(IR_LED_MAX)
+    _attr_native_step = 1.0
+    _attr_native_unit_of_measurement = "%"
+    _attr_mode = NumberMode.SLIDER
+
+    def __init__(self, coordinator: OkamCoordinator, entry_id: str) -> None:
+        super().__init__(coordinator, entry_id, "ir_light_brightness")
+
+    @property
+    def native_value(self) -> float | None:
+        raw = self.coordinator.data.ir_led_brightness
+        if raw is None:
+            return None
+        try:
+            val = int(raw)
+        except (ValueError, TypeError):
+            return None
+        return float(max(IR_LED_MIN, min(IR_LED_MAX, val)))
+
+    async def async_set_native_value(self, value: float) -> None:
+        level = max(IR_LED_MIN, min(IR_LED_MAX, int(round(value))))
+        await self.coordinator.async_command(
+            lambda c, s: c.ir_led_brightness(s, level)
+        )
+        self.coordinator.data.ir_led_brightness = str(level)
         self.async_write_ha_state()
         await self.coordinator.async_request_heavy_refresh()
 

@@ -239,6 +239,67 @@ class TestOkamClientCommands(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     fn(self.session, bad)
 
+    def test_clock_format_commands(self) -> None:
+        self.session.request.return_value = "var osd_12h_mode=1;\nresult=0;"
+        parsed = self.client.clock_time_format_status(self.session)
+        self.assertEqual(parsed["osd_12h_mode"], "1")
+        path, params = self.session.request.call_args.args
+        self.assertEqual(path, "trans_cmd_string.cgi")
+        p = dict(params)
+        self.assertEqual((p["cmd"], p["command"]), ("4109", "0"))
+        self.assertEqual(self.session.request.call_args.kwargs["expect"], "osd_12h_mode")
+
+        self.session.request.return_value = "result=0;"
+        for mode in (0, 1):
+            self.session.request.reset_mock()
+            self.client.clock_time_format(self.session, mode)
+            path, params = self.session.request.call_args.args
+            self.assertEqual(path, "trans_cmd_string.cgi")
+            p = dict(params)
+            self.assertEqual(
+                (p["cmd"], p["command"], p["osd_12h_mode"]),
+                ("4109", "1", str(mode)),
+            )
+        for bad in (-1, 2, 3, True, False, 1.0, "1"):
+            with self.assertRaises(ValueError):
+                self.client.clock_time_format(self.session, bad)
+
+        for mode in (0, 1, 2):
+            self.session.request.reset_mock()
+            self.client.clock_date_format(self.session, mode)
+            path, params = self.session.request.call_args.args
+            self.assertEqual(path, "camera_control.cgi")
+            p = dict(params)
+            self.assertEqual((p["param"], p["value"]), ("34", str(mode)))
+        for bad in (-1, 3, True, False, 1.0, "1"):
+            with self.assertRaises(ValueError):
+                self.client.clock_date_format(self.session, bad)
+
+    def test_ir_led_brightness_commands(self) -> None:
+        self.session.request.return_value = "var value=65;\r\n"
+        self.assertEqual(self.client.ir_led_brightness_status(self.session), "65")
+        path, params = self.session.request.call_args.args
+        self.assertEqual(path, "irled_pwm_ctrl.cgi")
+        self.assertEqual(dict(params)["common"], "0")
+        self.assertEqual(self.session.request.call_args.kwargs["expect"], "value=")
+
+        self.session.request.return_value = ""
+        self.assertIsNone(self.client.ir_led_brightness_status(self.session))
+
+        self.session.request.return_value = "var value=0;\r\n"
+        for percent in (0, 1, 50, 100):
+            self.session.request.reset_mock()
+            self.client.ir_led_brightness(self.session, percent)
+            path, params = self.session.request.call_args.args
+            self.assertEqual(path, "irled_pwm_ctrl.cgi")
+            p = dict(params)
+            self.assertEqual((p["common"], p["value"]), ("1", str(percent)))
+            self.assertEqual(self.session.request.call_args.kwargs["expect"], "value=")
+
+        for bad in (-1, 101, True, False, 50.0, "50"):
+            with self.assertRaises(ValueError):
+                self.client.ir_led_brightness(self.session, bad)
+
     def test_humanoid_sensitivity_preserves_frame_and_validates(self) -> None:
         # When frame is None, reads current pd_config_status first in the same session.
         self.session.request.side_effect = [

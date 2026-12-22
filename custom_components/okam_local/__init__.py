@@ -358,12 +358,25 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         # Remove stale full-local entities if this entry switched from full-local
         # to Keep-App coexistence mode so the device page has no ghost entities.
         for ent in er.async_entries_for_config_entry(reg, entry.entry_id):
+            uid = ent.unique_id or ""
             keep = (
                 ent.domain in ("camera", "text")
-                or (ent.domain == "sensor" and not ent.unique_id.endswith("_wifi_rssi"))
+                or (
+                    ent.domain == "sensor"
+                    and not uid.endswith(
+                        (
+                            "_wifi_network",
+                            "_wifi_rssi",
+                            "_main_bitrate",
+                            "_main_fps",
+                            "_sub_bitrate",
+                            "_sub_fps",
+                        )
+                    )
+                )
                 or (
                     ent.domain == "button"
-                    and ent.unique_id.endswith(_COEXIST_BUTTON_SUFFIXES)
+                    and uid.endswith(_COEXIST_BUTTON_SUFFIXES)
                 )
             )
             if not keep:
@@ -371,7 +384,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     else:
         # Remove retired switch entities replaced by select entities.
         for ent in er.async_entries_for_config_entry(reg, entry.entry_id):
-            if ent.domain == "switch" and ent.unique_id.endswith(
+            if ent.domain == "switch" and (ent.unique_id or "").endswith(
                 ("_ircut", "_local_detection")
             ):
                 reg.async_remove(ent.entity_id)

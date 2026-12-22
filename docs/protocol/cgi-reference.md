@@ -112,6 +112,7 @@ code are distributed. Everything below was verified live against real devices un
 | 14 | IR-cut / day-night mode | `0` day (IR off), `1` auto, `2` night (IR on) (readback `ircut`, verified 2026-12-21 on `ZH161.8.53.31`) |
 | 24 / 25 | mic / speaker volume | 0-31 (readback `involume`/`outvolume`) |
 | 33 | night mode | 0 B&W, 1 full-color, 2 smart (readback `night_vision_mode`) |
+| 34 | OSD date format | `0` `%Y-%m-%d`, `1` `%m-%d-%Y`, `2` `%d-%m-%Y` (no HTTP/CGI readback; `value=1` visually verified 2026-12-22 on `ZH161.8.53.31` rendering `12-22-2026`, confirming CGI order over the P2P JSON `0x1004` swap; `0` and `2` from firmware `strftime` table, see [research/control-and-params.md](research/control-and-params.md)) |
 
 Stream params through this CGI are inert on `ZH161.8.53.31` (live-verified 2026-12): `param=13` (main bitrate, intent clamp `[128,4096]`, intended encoder value `value * 4/3`, so `2048` would be `2730` kbps), `param=12` (sub-stream FPS, intent clamp `[5,30]`), and the sibling stream params (`6`, `17`, `19`, `20`, `21`, `22`, `23`) return generic `ok` but produce no live encoder change and no persist (`system.ini` stayed byte-identical). Channel is always `0` for this CGI. The cause is an open item in [research/control-and-params.md](research/control-and-params.md#stream-param-inertness): a generic `ok` here is not proof the command ran. Send at most one `camera_control.cgi` change at a time. A second change sent while the first is still pending can be silently dropped after a 3 s wait (`wait last cmd do` in the camera log).
 
@@ -122,6 +123,7 @@ Stream params through this CGI are inert on `ZH161.8.53.31` (live-verified 2026-
 - **2125** (verified 2026-12-16): `command=0&hide_led_disable=<0|1>` status LED hide/show; `command=1` read -> `hide_led_disable`.
 - **2126** (verified 2026-12-16): `command=0&bHumanoidFrame=<0|1>&sensitive=<N>` humanoid detection box & sensitivity; `command=1` read -> `sensitive, bHumanoidFrame`.
 - **2127**: `command=0&enable=<0|1>` humanoid tracking; `command=1` read → `enable, track_status`.
+- **4109** (verified 2026-12-22 on `ZH161.8.53.31`, readback + visual check): `command=0` read -> `osd_12h_mode` (`0` = 24-hour `%H:%M:%S`, `1` = 12-hour `%I:%M:%S %p`); `command=1&osd_12h_mode=<0|1>` write and echo. Verified read `0` -> write `1` -> readback `1`, overlay changed to 12-hour with AM/PM (`03:02:23 PM`). Always send `0` or `1` (see [research/control-and-params.md](research/control-and-params.md) for the `weekEnable` quirk).
 - **2017** (write and readback keys verified on `ZH161.8.53.31` 2026-12-19): `command=2&mark=212&motion_push_plan_enable=5&motion_push_plan1=2144989184&` latches humanoid push enable (`0x05`) and all-day schedule (`0x7fd9f000`, 00:00-23:59 all 7 days) into `/system/param/timingPlanInfo.ini` (bytes `100..103` and `116..119`). `mark=` presence is required (not compared against `212` in that handler). On `ZH161.8.53.31`, `enable=5` produced a natural humanoid event (~68s into a single 120s armed walk-in window), while `enable=6` was silent across 150s + 120s armed windows. Readback `command=11&mark=212&type=2&` returns `motion_push_enable` (live readback key) and `motion_push_plan1`; the write side remains `motion_push_plan_enable`. Stock-app stomp behavior remains open in [research/alarms-and-recording.md](research/alarms-and-recording.md).
 - **2101**: `command=1/2` telnet enable/disable (reboot clears; response prepends a `\x00` byte).
 - **2161**: `command=0` read preset slots (echo-only on this unit).
@@ -160,7 +162,7 @@ Stream params through this CGI are inert on `ZH161.8.53.31` (live-verified 2026-
 
 ## Other endpoints verified live
 
-- `get_status.cgi` - full device status (incl. `haveMotor`, `support_mutil_sensor_stream`,
+- `get_status.cgi` - full device status (incl. `app_version`, e.g. `ZH161.8.53.31`, `haveMotor`, `support_mutil_sensor_stream`,
   `current_users/max_support_users` (max 4), `preset_value` bitmask, `watch_preset`).
 - `get_camera_params.cgi` - imaging/encoder params + `ircut`, `involume/outvolume`,
   `night_vision_mode`, `OSDEnable`, `speed` (PTZ speed), `cameratype=3`.
@@ -171,6 +173,7 @@ Stream params through this CGI are inert on `ZH161.8.53.31` (live-verified 2026-
   camera clock and timezone; `ntp_enable=0` is required so the camera's NTP client does not
   immediately overwrite `now` via its built-in fallback NTP pool. Firmware note (`DateNtpThread` @ `0x4f6268`): when `ntp_enable=1`, the camera tries `time.nuri.net` -> `time.windows.com` -> `ntp.eye4.cn` -> `ntp2.eye4.cn` -> and only tries `ntp_svr` last; `ntp_enable=0` persists across reboots (`CgiSave`) and short-circuits `NtpGetTime` (`0x4f6040`).
 - `get_whiteled_value.cgi` / `set_whiteled_value.cgi?whiteled=<0-100>` - spotlight brightness.
+- `irled_pwm_ctrl.cgi` (verified 2026-12-22 on `ZH161.8.53.31`, visual night check: slider `0`/`50`/`100` changed IR illumination as expected) - IR LED PWM duty percentage (`sysparam+0xefc`, persisted). `common=0` reads `var value=%d;` (no `result=` token); `common=1&value=<0..100>` writes and echoes `var value=%d;` (no `result=` token). Values outside `0..100` are ignored without clamping (static details in [research/control-and-params.md](research/control-and-params.md)).
 - `get_rtsp.cgi`, `get_onvif.cgi` / `set_onvif.cgi?onvifenable=<0|1>`, `get_pnp_server.cgi`,
   `get_record.cgi`, `get_alarmlog.cgi`, `get_log.cgi`, `get_wifi_scan_result.cgi` (AP list+RSSI;
   verified 2026-12-22 on `ZH161.8.53.31`: returns `ap_number=0` with empty arrays and no `ap_rssi`
@@ -183,7 +186,7 @@ Stream params through this CGI are inert on `ZH161.8.53.31` (live-verified 2026-
   (verified 2026-12-16: `0`="reset succeeded" prompt only, `1`/`2`="use app to configure wifi",
   `3`="wireless connection succeeded", `4`="network connection failed", `5`-`7`=silent,
   `100`=loud siren/test audio, did not stop within 5 s before manual power-off), `callstatus.cgi`, `qrcode_str.cgi`,
-  `moto_step_correct.cgi`, `irled_pwm_ctrl.cgi` (see [research/control-and-params.md](research/control-and-params.md); night test needed).
+  `moto_step_correct.cgi`.
 - **Broken/fake (advertised, non-functional)**: ONVIF RelativeMove (200 OK, no motion),
   AbsoluteMove, GetStatus position (always 0.0/0.0); ONVIF zoom spaces. `snapshot.cgi` not in
   the P2P tunnel; ONVIF GetSnapshotUri returns a stale ephemeral port.
