@@ -333,8 +333,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         and bool(entry.options.get(CONF_LOCAL_DETECTION, DEFAULT_LOCAL_DETECTION))
     )
     platforms = list(COEXIST_PLATFORMS if coordinator.is_coexist else PLATFORMS)
-    if local_detection_enabled:
-        platforms.append(Platform.BINARY_SENSOR)
+    if not coordinator.is_coexist:
+        platforms.extend([Platform.BINARY_SENSOR, Platform.IMAGE])
     coordinator.platforms = list(platforms)
 
     reg = er.async_get(hass)
@@ -352,32 +352,40 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             )
             if not keep:
                 reg.async_remove(ent.entity_id)
-    elif not local_detection_enabled:
-        # Remove stale motion binary_sensor entity when opt-in is turned off.
+    else:
+        # Remove retired switch entities replaced by select entities.
         for ent in er.async_entries_for_config_entry(reg, entry.entry_id):
-            if ent.domain == "binary_sensor" and ent.unique_id.endswith("_local_motion"):
+            if ent.domain == "switch" and ent.unique_id.endswith(
+                ("_ircut", "_local_detection")
+            ):
                 reg.async_remove(ent.entity_id)
 
     has_persisted_detection = (
         CONF_EVENT_TOKEN in entry.data or CONF_DETECTION_BASELINE in entry.data
     )
-    if local_detection_enabled:
+    if not coordinator.is_coexist:
         mgr = LocalDetectionManager(hass, entry, coordinator)
         coordinator.detection_manager = mgr
         entry.async_on_unload(coordinator.async_add_listener(mgr.on_coordinator_update))
     elif has_persisted_detection:
-        # User disabled local detection (or switched to coexist): clean up camera state.
+        # Switched to coexist: clean up camera state.
         mgr = LocalDetectionManager(hass, entry, coordinator)
         await mgr.async_uninstall()
 
     await hass.config_entries.async_forward_entry_setups(entry, platforms)
     if coordinator.detection_manager is not None:
-        await coordinator.detection_manager.async_start()
+        if local_detection_enabled:
+            await coordinator.detection_manager.async_start()
+        elif has_persisted_detection:
+            await coordinator.detection_manager.async_uninstall()
     return True
 
 
 async def _async_update_listener(hass: HomeAssistant, entry: ConfigEntry) -> None:
     """Reload integration when options (e.g. RTSP password or go2rtc URL) change."""
+    coordinator = getattr(entry, "runtime_data", None)
+    if coordinator is not None and coordinator.consume_suppress_reload():
+        return
     await hass.config_entries.async_reload(entry.entry_id)
 
 

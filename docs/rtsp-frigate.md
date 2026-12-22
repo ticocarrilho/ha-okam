@@ -15,8 +15,8 @@ local and pairs with this integration.
 
 - **User:** `admin`
 - **Password:** the camera's web password. Factory default is `888888` (vendor default).
-  If the camera was set up with the app and the password was changed, it is the `WebPwd`
-  value from the camera's params.
+  If the camera was set up with the app and the password was changed, use the custom
+  password you set in the O-KAM app (Plaintext password) or in Configure.
 - **Main stream:** high resolution (H.264, ~1024 kbps) - use for recording.
 - **Sub stream:** low resolution (~384 kbps) - use for motion detection; cheaper to decode,
   better latency.

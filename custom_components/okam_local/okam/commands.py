@@ -27,7 +27,10 @@ class DeviceStatus:
 
     @property
     def alarm_armed(self) -> bool:
-        return self.raw.get("alarm_motion_armed", "0") == "1"
+        return (
+            self.raw.get("alarm_motion_armed", self.raw.get("alarm_status", "0"))
+            == "1"
+        )
 
     @property
     def current_users(self) -> int:
@@ -83,6 +86,14 @@ class OkamClient:
         return self.request(session, "get_camera_params.cgi", [],
                             expect="cameratype")
 
+    def motion_armed_status(self, session: OkamSession) -> str | None:
+        """Read only alarm_motion_armed from get_params.cgi, discarding all other keys."""
+        params = self.request(
+            session, "get_params.cgi", [], expect="alarm_motion_armed"
+        )
+        val = params.get("alarm_motion_armed")
+        return val if val in ("0", "1") else None
+
     def wifi_rssi(self, session: OkamSession) -> int | None:
         """Return current WiFi RSSI in dBm from get_wifi_scan_result.cgi."""
         body = session.request(
@@ -118,9 +129,16 @@ class OkamClient:
 
     # -- imaging (camera_control) ----------------------------------------------
 
-    def ir_cut(self, session: OkamSession, on: bool) -> None:
+    def ir_cut_mode(self, session: OkamSession, mode: int) -> None:
+        """0 = day (IR off), 1 = auto, 2 = night (IR on)."""
+        if not 0 <= mode <= 2:
+            raise ValueError("IR-cut mode must be 0..2")
         self.request(session, "camera_control.cgi",
-                     [("param", "14"), ("value", "1" if on else "0")])
+                     [("param", "14"), ("value", str(mode))])
+
+    def ir_cut(self, session: OkamSession, on: bool) -> None:
+        """Backward-compatible wrapper: True = auto (1), False = day/IR off (0)."""
+        self.ir_cut_mode(session, 1 if on else 0)
 
     def night_mode(self, session: OkamSession, mode: int) -> None:
         """0 = B&W, 1 = full-color, 2 = smart."""
@@ -243,6 +261,7 @@ class OkamClient:
             session,
             "trans_cmd_string.cgi",
             [("cmd", "2101"), ("command", "1" if enable else "2")],
+            expect="2101",
         )
 
     def set_datetime(

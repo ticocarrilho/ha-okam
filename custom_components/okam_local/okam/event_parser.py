@@ -16,12 +16,14 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 ACTION_SYNTHETIC_PROBE = "40"
 JPEG_MAGIC = b"\xff\xd8"
 MAX_META_PART_BYTES = 16 * 1024
+MAX_JPEG_BYTES = 1024 * 1024
 _META_PART_NAMES = frozenset({"notice", "x:type", "x:action"})
+_NON_IMAGE_PART_NAMES = frozenset({"token", "key"})
 
 
 def _clean_short_field(value: object, max_len: int = 16) -> str | None:
@@ -57,6 +59,7 @@ class ParsedEvent:
     action: str | None
     has_jpeg: bool
     file_size: int
+    jpeg_bytes: bytes | None = field(default=None, repr=False)
 
     @property
     def is_probe(self) -> bool:
@@ -76,6 +79,7 @@ class EventAccumulator:
         self._saw_nvr_part = False
         self._has_jpeg = False
         self._file_size = 0
+        self._jpeg_bytes: bytes | None = None
 
     @staticmethod
     def needs_content(part_name: str | None) -> bool:
@@ -108,12 +112,24 @@ class EventAccumulator:
         if part_name.strip().lower().startswith("x:"):
             self._saw_nvr_part = True
 
-    def record_file_stats(self, *, prefix: bytes, size: int) -> None:
-        """Record discarded file-part size and JPEG SOI magic detection."""
+    def record_file_stats(
+        self,
+        *,
+        prefix: bytes,
+        size: int,
+        jpeg_bytes: bytes | None = None,
+    ) -> None:
+        """Record file-part size, JPEG SOI magic detection, and bounded snapshot bytes."""
         if is_jpeg_magic(prefix):
             self._has_jpeg = True
         if size > 0:
             self._file_size += size
+        if (
+            jpeg_bytes is not None
+            and is_jpeg_magic(jpeg_bytes)
+            and len(jpeg_bytes) <= MAX_JPEG_BYTES
+        ):
+            self._jpeg_bytes = jpeg_bytes
 
     def _parse_notice(self, raw: bytes) -> None:
         try:
@@ -144,6 +160,7 @@ class EventAccumulator:
             action=action,
             has_jpeg=self._has_jpeg,
             file_size=self._file_size,
+            jpeg_bytes=self._jpeg_bytes,
         )
 
 
@@ -155,10 +172,24 @@ def parse_event_parts(parts: Iterable[tuple[str, bytes]]) -> ParsedEvent:
         if acc.needs_content(name):
             acc.add_meta_part(name, raw_data[:MAX_META_PART_BYTES])
         elif name == "file":
-            acc.record_file_stats(prefix=raw_data[:2], size=len(raw_data))
+            retained = (
+                raw_data
+                if is_jpeg_magic(raw_data) and len(raw_data) <= MAX_JPEG_BYTES
+                else None
+            )
+            acc.record_file_stats(
+                prefix=raw_data[:2], size=len(raw_data), jpeg_bytes=retained
+            )
         else:
             acc.mark_part_seen(name)
             # Some firmware variants might omit name="file" or vary casing.
-            if is_jpeg_magic(raw_data[:2]):
-                acc.record_file_stats(prefix=raw_data[:2], size=len(raw_data))
+            if (
+                name not in _NON_IMAGE_PART_NAMES
+                and not name.startswith("x:")
+                and is_jpeg_magic(raw_data[:2])
+            ):
+                retained = raw_data if len(raw_data) <= MAX_JPEG_BYTES else None
+                acc.record_file_stats(
+                    prefix=raw_data[:2], size=len(raw_data), jpeg_bytes=retained
+                )
     return acc.build()

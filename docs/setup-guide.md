@@ -12,18 +12,18 @@ You can run your camera **100% locally** (no O-KAM app) or **keep the O-KAM app 
 |---|---|---|---|
 | Live RTSP video (all lenses, main + sub) | Yes | Yes | Yes |
 | PTZ move, stop, presets & patrol | Yes | Yes | ONVIF move/stop only |
-| Spotlight, siren, night mode, IR-cut | Yes | Yes | No |
+| Spotlight, siren, night vision, night light mode | Yes | Yes | No |
 | Speaker & microphone volume sliders | Yes | Yes | No |
-| Image orientation, OSD timestamp, hide status LED | Yes | Yes | No |
-| Live OSD overlay text and corner positions (`OSD text` entity, `set_osd` service) | Yes | Yes | Yes |
-| Humanoid tracking, detection box, motion arming | Yes | Yes | No |
-| Local motion detection (`Motion` binary sensor, opt-in) | Yes (off by default) | Yes (off by default; redirects app push) | No |
-| Clock sync, restart, WiFi signal | Yes | Yes | CPU / memory / users only |
+| Image rotation, show timestamp on video, hide status LED | Yes | Yes | No |
+| Live text overlay and corner positions (`Text on video` entity, `set_osd` service) | Yes | Yes | Yes |
+| Person tracking, show person outline, motion detection | Yes | Yes | No |
+| Local motion detection (`Motion` binary sensor + `Last motion` image, opt-in) | Yes (opt-in) | Yes (opt-in; stops phone push while enabled) | No |
+| Clock sync, restart, WiFi signal | Yes | Yes | CPU / memory / active connections only |
 | O-KAM Pro mobile app still works | No (cloud removed) | Yes | Yes |
 | O-KAM login needed | Never | Once at setup (never saved) | Never |
 | Works 100% offline (WAN blocked) | Yes | Yes (after setup; app needs internet) | Needs internet for the phone app |
 
-The overlay uses the local TCP 9001 channel, so it works in no-login mode too.
+Text overlay works in no-login mode too.
 
 ---
 
@@ -81,19 +81,19 @@ No WiFi, no QR code, and no O-KAM app needed.
 
 You have two options that both keep the O-KAM mobile app working:
 
-#### Option C1: Keep O-KAM app + all HA controls (1-time login, recommended)
+#### Option C1: Keep app + all controls (1-time login, recommended)
 
-Unlocks **every** local control (spotlight, siren, speaker/mic volume, night mode, IR-cut, presets, patrol, tracking, clock sync, WiFi signal, and all lenses) while keeping the O-KAM app untouched.
+Unlocks **every** local control (spotlight, siren, speaker/mic volume, night vision, night light mode, presets, patrol, person tracking, clock sync, WiFi signal, and all lenses) while keeping the O-KAM app untouched.
 
 1. In Home Assistant, go to **Settings -> Devices & services -> Add integration -> O-KAM Local** and pick the camera (or click **Configure -> Submit** on a discovery card).
-2. Choose **Keep O-KAM app + all HA controls (1-time login)**.
+2. Choose **Keep app + all controls (1-time login)**.
 3. Sign in once with your O-KAM email/username and password -> click **Submit**.
-   - Your O-KAM password is **never saved**; HA extracts only the camera's local credentials and auto-enables RTSP/ONVIF if needed.
+   - Your O-KAM password is **never saved**; HA extracts only the camera's local credentials and auto-enables live video and pan/tilt if needed.
    - *Signed up with Google or Apple (no password)?* Set an account password once in the O-KAM app under Account Settings, or use Option C2 below.
 
-#### Option C2: Keep O-KAM app + HA (no login - video & pan/tilt)
+#### Option C2: Keep app + video & PTZ (no login)
 
-No O-KAM login required; gives live video (all lenses), ONVIF pan/tilt, and CPU/memory/users sensors.
+No O-KAM login required; gives live video (all lenses), ONVIF pan/tilt, and CPU/memory/active connections sensors.
 
 1. Open the O-KAM app on your phone:
    - Open your camera -> tap the **gear icon** -> **Device Settings**
@@ -101,15 +101,15 @@ No O-KAM login required; gives live video (all lenses), ONVIF pan/tilt, and CPU/
    - Turn **Enable clear text password** ON
    - Enter a password (minimum 8 characters) -> tap **Submit**
 2. In Home Assistant, go to **Settings -> Devices & services -> Add integration -> O-KAM Local** and pick the camera.
-3. Choose **Keep O-KAM app + HA (no login - video & pan/tilt)**.
+3. Choose **Keep app + video & PTZ (no login)**.
 4. Enter a camera name and the exact local password you set in step 1 -> click **Submit**.
 
 ### Path D: Already in the O-KAM app -> Go fully local
 
-Use this to remove cloud/app ownership and unlock every control (PTZ, presets, patrol, spotlight, siren, night mode, tracking, clock sync, WiFi signal).
+Use this to remove cloud/app ownership and unlock every control (PTZ, center camera, presets, patrol, spotlight, siren, night vision, person tracking, clock sync, WiFi signal).
 
 1. In Home Assistant, go to **Settings -> Devices & services -> Add integration -> O-KAM Local** and pick the camera (or click **Configure -> Submit** on a discovery card).
-2. Choose **Go fully local (all controls, removes app)**.
+2. Choose **Fully local (removes app)**.
 3. Open the O-KAM app one last time:
    - Camera settings -> **Delete Device**.
    - **Important**: delete it from the *app*, do not hold the physical reset button on the camera. App-delete keeps your WiFi credentials intact while making the camera unowned.
@@ -128,7 +128,7 @@ When you enter a camera name (and optionally a custom RTSP password, which defau
 1. **Connects with the factory default** (`888888`).
 2. **Generates private local secrets** right inside Home Assistant: a random owner password, a random 64-byte login token, and a random numeric account ID (never sent to any cloud).
 3. **Binds the camera to Home Assistant** and rotates the camera's owner password away from `888888` so nothing else on your LAN can take it over.
-4. **Verifies the new credentials** and reads the camera's unique device ID (`vuid`).
+4. **Verifies the new credentials** and reads the camera's unique device ID.
 5. **Unlocks local RTSP** (port `10554` for the main lens, plus `10555+` on multi-lens models) and **ONVIF** (`10080`) immediately, with no reboot required.
 6. **Saves the credentials** in Home Assistant's config entry storage and creates all entities.
 
@@ -136,8 +136,8 @@ When you enter a camera name (and optionally a custom RTSP password, which defau
 
 ## Switching modes later
 
-- **From Keep O-KAM App to Full Local**: go to **Settings -> Devices & services -> Add integration -> O-KAM Local**, pick the camera, choose **Go fully local**, tap **Delete Device** in the O-KAM app, and finish **Set up this camera**. Home Assistant updates the existing entry in place and unlocks all full-local entities.
-- **From Full Local back to the O-KAM App**: enable and press **Factory reset (keeps WiFi)** in the device's **Diagnostic** card (disabled by default) or hold the physical reset button, then pair the camera in the O-KAM app. To keep it in HA too, re-add it via **Add integration -> O-KAM Local** in **Keep O-KAM app + HA** mode (or delete the old HA entry).
+- **From Keep O-KAM App to Full Local**: go to **Settings -> Devices & services -> Add integration -> O-KAM Local**, pick the camera, choose **Fully local (removes app)**, tap **Delete Device** in the O-KAM app, and finish **Set up this camera**. Home Assistant updates the existing entry in place and unlocks all full-local entities.
+- **From Full Local back to the O-KAM App**: enable and press **Factory reset (keeps WiFi)** in the device's **Diagnostic** card (disabled by default) or hold the physical reset button, then pair the camera in the O-KAM app. To keep it in HA too, re-add it via **Add integration -> O-KAM Local** in **Keep app + all controls (1-time login)** or **Keep app + video & PTZ (no login)** mode (or delete the old HA entry).
 
 ---
 
@@ -157,7 +157,7 @@ How the camera's control channel behaves across routers depends on which P2P tra
 
 ## Optional: Local motion detection (experimental)
 
-Local motion detection is off by default. Turn it on in **Settings -> Devices & services -> O-KAM Local -> your camera -> Configure -> Local motion detection** if you want a `binary_sensor.<camera>_motion` entity without external NVR software.
+Set **Motion alerts** to **Home Assistant** under **Configuration** on the camera's device page if you want a `binary_sensor.<camera>_motion` entity and an in-memory `image.<camera>_last_motion` snapshot without external NVR software. Your phone will stop getting O-KAM push alerts while **Motion alerts** is set to **Home Assistant**.
 
 It needs an owner-login setup and is not available in Keep App no-login mode. Details, limitations, and turning it off: [Local motion detection](local-motion.md).
 
@@ -168,5 +168,5 @@ In **Full Local** mode, the camera does not need internet access, though its fir
 ## Next steps
 
 - **Frigate / NVR**: see the [RTSP & Frigate guide](rtsp-frigate.md).
-- **Sub-second WebRTC live view**: see the [go2rtc guide](go2rtc.md) (built-in HA stream works out of the box; external `go2rtc` is opt-in under **Configure**).
+- **Sub-second WebRTC live view**: see the [go2rtc guide](go2rtc.md) (built-in HA stream works out of the box; external `go2rtc` is opt-in under **Configure -> Advanced**).
 - **Troubleshooting & bug reports**: see the [Debug logging guide](debug-logging.md). If streams do not load on an older setup, enable and press **Enable RTSP / ONVIF** in the device's **Diagnostic** card (disabled by default).

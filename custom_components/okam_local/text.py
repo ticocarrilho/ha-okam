@@ -25,7 +25,7 @@ async def async_setup_entry(
 class OkamOsdText(OkamEntity, TextEntity):
     """Live text burned onto the camera's H.264 video stream via TCP 9001 OSD."""
 
-    _attr_name = "OSD text"
+    _attr_name = "Text on video"
     _attr_icon = "mdi:subtitles-outline"
     _attr_entity_category = EntityCategory.CONFIG
     _attr_native_min = 0

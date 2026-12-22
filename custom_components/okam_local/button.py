@@ -67,7 +67,7 @@ class OkamPreset(OkamEntity, ButtonEntity):
 
 
 class OkamCenter(OkamEntity, ButtonEntity):
-    _attr_name = "Center / calibrate"
+    _attr_name = "Center camera"
     _attr_icon = "mdi:image-filter-center-focus"
 
     async def async_press(self) -> None:

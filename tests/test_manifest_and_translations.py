@@ -22,9 +22,37 @@ class TestRepoHygiene(unittest.TestCase):
         self.assertIn("name", hacs)
 
     def test_strings_and_en_translations_in_sync(self) -> None:
-        strings = json.loads((COMPONENT / "strings.json").read_text())
-        en = json.loads((COMPONENT / "translations" / "en.json").read_text())
+        strings_raw = (COMPONENT / "strings.json").read_bytes()
+        en_raw = (COMPONENT / "translations" / "en.json").read_bytes()
+        self.assertEqual(strings_raw, en_raw)
+        strings = json.loads(strings_raw)
+        en = json.loads(en_raw)
         self.assertEqual(strings, en)
+
+    def test_entity_state_keys_and_options_section_valid(self) -> None:
+        """hassfest requires entity.*.*.state keys to match ^[a-z0-9_]+$."""
+        strings = json.loads((COMPONENT / "strings.json").read_text())
+        key_re = re.compile(r"^[a-z0-9_]+$")
+        entity = strings.get("entity", {})
+        bad_keys: list[str] = []
+        for domain, entities in entity.items():
+            for ent_key, ent_def in entities.items():
+                for state_key in ent_def.get("state", {}):
+                    if not key_re.match(state_key):
+                        bad_keys.append(f"entity.{domain}.{ent_key}.state.{state_key}")
+        self.assertEqual(bad_keys, [], f"Invalid state translation keys: {bad_keys}")
+
+        # Verify expected options section for OkamOptionsFlow
+        adv_name = (
+            strings.get("options", {})
+            .get("step", {})
+            .get("init", {})
+            .get("sections", {})
+            .get("advanced", {})
+            .get("name")
+        )
+        self.assertIsInstance(adv_name, str)
+        self.assertTrue(adv_name.strip())
 
     def test_no_local_references(self) -> None:
         """Guard tracked text against local-machine leakage: absolute home

@@ -454,6 +454,9 @@ def run_guarded_telnet_cycle(
     port_check: Callable[[str, int], bool] | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
     connect_delay: float = 0.6,
+    connect_retries: int = 5,
+    connect_retry_delay: float = 0.4,
+    fresh_session_factory: Callable[[], OkamSession] | None = None,
 ) -> tuple[object, bool]:
     """Run `fn(tn)` inside a single cmd=2101 enable/disable cycle.
 
@@ -469,7 +472,17 @@ def run_guarded_telnet_cycle(
     try:
         if connect_delay > 0:
             sleep_fn(connect_delay)
-        tn = factory(host)
+        max_attempts = max(1, connect_retries)
+        for attempt in range(max_attempts):
+            try:
+                tn = factory(host)
+                break
+            except ConnectionRefusedError:
+                if attempt + 1 < max_attempts:
+                    sleep_fn(connect_retry_delay)
+                    continue
+                raise
+        assert tn is not None
         result = fn(tn)
     finally:
         if tn is not None:
@@ -480,7 +493,16 @@ def run_guarded_telnet_cycle(
         last_err: Exception | None = None
         for attempt in range(_TELNET_DISABLE_RETRIES):
             try:
-                client.telnet(session, False)
+                if attempt == 0:
+                    client.telnet(session, False)
+                elif fresh_session_factory is not None:
+                    with fresh_session_factory() as fresh_session:
+                        client.telnet(fresh_session, False)
+                elif isinstance(session, OkamSession):
+                    with OkamSession(client.creds, session.config) as fresh_session:
+                        client.telnet(fresh_session, False)
+                else:
+                    client.telnet(session, False)
                 last_err = None
                 break
             except (OkamError, OSError) as err:
@@ -503,6 +525,7 @@ def install_push_ini(
     telnet_factory: Callable[[str], TelnetTransport] | None = None,
     port_check: Callable[[str, int], bool] | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
+    fresh_session_factory: Callable[[], OkamSession] | None = None,
 ) -> PushIniResult:
     """Atomically install `/tmp/push.ini` (LF-only) with sha256 + fresh-cycle confirm."""
     payload = build_push_ini_bytes(url)
@@ -520,8 +543,9 @@ def install_push_ini(
             telnet_factory=telnet_factory,
             port_check=port_check,
             sleep_fn=sleep_fn,
+            fresh_session_factory=fresh_session_factory,
         )
-    except (OkamError, OSError, PushIniError) as err:
+    except (OSError, PushIniError) as err:
         return PushIniResult(ok=False, error=str(err))
 
     if isinstance(readback, bytes) and hashlib.sha256(readback).hexdigest() == expected_sha:
@@ -541,8 +565,9 @@ def install_push_ini(
             telnet_factory=telnet_factory,
             port_check=port_check,
             sleep_fn=sleep_fn,
+            fresh_session_factory=fresh_session_factory,
         )
-    except (OkamError, OSError, PushIniError) as err:
+    except (OSError, PushIniError) as err:
         return PushIniResult(ok=False, port23_closed=closed, error=str(err))
 
     if isinstance(reread, bytes) and hashlib.sha256(reread).hexdigest() == expected_sha:
@@ -580,6 +605,7 @@ def remove_push_ini(
     telnet_factory: Callable[[str], TelnetTransport] | None = None,
     port_check: Callable[[str, int], bool] | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
+    fresh_session_factory: Callable[[], OkamSession] | None = None,
 ) -> PushIniResult:
     """Remove `/tmp/push.ini` in a guarded telnet cycle with fresh-cycle confirmation."""
 
@@ -595,8 +621,9 @@ def remove_push_ini(
             telnet_factory=telnet_factory,
             port_check=port_check,
             sleep_fn=sleep_fn,
+            fresh_session_factory=fresh_session_factory,
         )
-    except (OkamError, OSError, PushIniError) as err:
+    except (OSError, PushIniError) as err:
         return PushIniResult(ok=False, error=str(err))
 
     if absent is True:
@@ -610,8 +637,9 @@ def remove_push_ini(
             telnet_factory=telnet_factory,
             port_check=port_check,
             sleep_fn=sleep_fn,
+            fresh_session_factory=fresh_session_factory,
         )
-    except (OkamError, OSError, PushIniError) as err:
+    except (OSError, PushIniError) as err:
         return PushIniResult(ok=False, port23_closed=closed, error=str(err))
 
     if still_present is False:
@@ -630,6 +658,7 @@ def read_timing_plan_baseline_telnet(
     telnet_factory: Callable[[str], TelnetTransport] | None = None,
     port_check: Callable[[str, int], bool] | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
+    fresh_session_factory: Callable[[], OkamSession] | None = None,
 ) -> dict[str, int] | None:
     """Read only baseline enable + plan1 ints from timingPlanInfo.ini via guarded telnet."""
     raw, _closed = run_guarded_telnet_cycle(
@@ -639,6 +668,7 @@ def read_timing_plan_baseline_telnet(
         telnet_factory=telnet_factory,
         port_check=port_check,
         sleep_fn=sleep_fn,
+        fresh_session_factory=fresh_session_factory,
     )
     if not isinstance(raw, bytes):
         return None
@@ -652,6 +682,7 @@ def check_push_server_configured_telnet(
     telnet_factory: Callable[[str], TelnetTransport] | None = None,
     port_check: Callable[[str, int], bool] | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
+    fresh_session_factory: Callable[[], OkamSession] | None = None,
 ) -> bool | None:
     """Check H4 pre-check (`pushServer.ini` / `guard_report_h001.ini`) without logging contents."""
 
@@ -668,7 +699,8 @@ def check_push_server_configured_telnet(
             telnet_factory=telnet_factory,
             port_check=port_check,
             sleep_fn=sleep_fn,
+            fresh_session_factory=fresh_session_factory,
         )
-    except (OkamError, OSError, PushIniError):
+    except (OSError, PushIniError):
         return None
     return is_push_server_configured(ps, gr)

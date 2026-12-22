@@ -1,4 +1,4 @@
-"""Switches: siren, IR-cut, humanoid tracking, motion-alarm arming."""
+"""Switches: siren, humanoid tracking, motion detection arming."""
 
 from __future__ import annotations
 
@@ -17,7 +17,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
     coordinator: OkamCoordinator = entry.runtime_data
     switches: list[SwitchEntity] = [
         OkamSiren(coordinator, entry.entry_id, "siren"),
-        OkamIRCut(coordinator, entry.entry_id, "ircut"),
         OkamOsdSwitch(coordinator, entry.entry_id, "osd"),
         OkamHideLedSwitch(coordinator, entry.entry_id, "hide_led"),
         OkamTracking(coordinator, entry.entry_id, "tracking"),
@@ -69,31 +68,8 @@ class OkamSiren(OkamEntity, SwitchEntity):
         self.async_write_ha_state()
 
 
-class OkamIRCut(OkamEntity, SwitchEntity):
-    _attr_name = "IR cut filter"
-    _attr_icon = "mdi:eye-circle"
-
-    @property
-    def is_on(self) -> bool:
-        return self.coordinator.data.ircut == "1"
-
-    async def async_turn_on(self, **kwargs) -> None:
-        await self.coordinator.async_command(
-            lambda client, session: client.ir_cut(session, True))
-        self.coordinator.data.ircut = "1"  # optimistic; poll confirms
-        self.coordinator.data.camera_params["ircut"] = "1"
-        self.async_write_ha_state()
-
-    async def async_turn_off(self, **kwargs) -> None:
-        await self.coordinator.async_command(
-            lambda client, session: client.ir_cut(session, False))
-        self.coordinator.data.ircut = "0"  # optimistic; poll confirms
-        self.coordinator.data.camera_params["ircut"] = "0"
-        self.async_write_ha_state()
-
-
 class OkamTracking(OkamEntity, SwitchEntity):
-    _attr_name = "Humanoid tracking"
+    _attr_name = "Person tracking"
     _attr_icon = "mdi:human-handsup"
 
     @property
@@ -114,7 +90,7 @@ class OkamTracking(OkamEntity, SwitchEntity):
 
 
 class OkamMotionArm(OkamEntity, SwitchEntity):
-    _attr_name = "Motion alarm"
+    _attr_name = "Motion detection"
     _attr_icon = "mdi:motion-sensor"
 
     @property
@@ -204,8 +180,9 @@ class OkamPatrolSwitch(OkamEntity, SwitchEntity):
 class OkamOsdSwitch(OkamEntity, SwitchEntity):
     """Toggle the camera's on-screen timestamp overlay (param=10)."""
 
-    _attr_name = "OSD timestamp"
+    _attr_name = "Show timestamp on video"
     _attr_icon = "mdi:clock-digital"
+    _attr_entity_category = EntityCategory.CONFIG
 
     @property
     def is_on(self) -> bool:
@@ -227,6 +204,7 @@ class OkamHideLedSwitch(OkamEntity, SwitchEntity):
 
     _attr_name = "Hide status LED"
     _attr_icon = "mdi:led-off"
+    _attr_entity_category = EntityCategory.CONFIG
 
     @property
     def is_on(self) -> bool:
@@ -250,8 +228,9 @@ class OkamHideLedSwitch(OkamEntity, SwitchEntity):
 class OkamHumanoidFrameSwitch(OkamEntity, SwitchEntity):
     """Toggle the humanoid detection bounding box on the video stream (cmd=2126)."""
 
-    _attr_name = "Humanoid detection box"
+    _attr_name = "Show person outline"
     _attr_icon = "mdi:vector-square"
+    _attr_entity_category = EntityCategory.CONFIG
 
     @property
     def is_on(self) -> bool:

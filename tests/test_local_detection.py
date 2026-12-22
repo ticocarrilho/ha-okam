@@ -1,4 +1,4 @@
-"""Unit tests for Plan v2 local motion detection (mocked only, no camera contact)."""
+"""Unit tests for local motion detection (mocked only, no camera contact)."""
 
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ from unittest.mock import MagicMock, patch
 _INTEGRATION_DIR = Path(__file__).resolve().parents[1] / "custom_components" / "okam_local"
 sys.path.insert(0, str(_INTEGRATION_DIR))
 
-from okam.event_parser import parse_event_parts  # noqa: E402
+from okam.event_parser import MAX_JPEG_BYTES, parse_event_parts  # noqa: E402
 from okam.push_ini import (  # noqa: E402
     GUARD_REPORT_INI_PATH,
     PUSH_INI_PATH,
@@ -35,6 +35,7 @@ from okam.push_ini import (  # noqa: E402
     PushIniError,
     build_push_ini_bytes,
     build_push_url,
+    check_push_server_configured_telnet,
     install_push_ini,
     is_push_server_configured,
     parse_push_plan_vars,
@@ -125,6 +126,8 @@ def _load_ha_modules():
     ha_http.HomeAssistantView = type("HomeAssistantView", (), {})
     ha_ce = types.ModuleType("homeassistant.config_entries")
     ha_ce.ConfigEntry = object
+    ha_const = types.ModuleType("homeassistant.const")
+    ha_const.EVENT_HOMEASSISTANT_STOP = "homeassistant_stop"
     ha_core = types.ModuleType("homeassistant.core")
     ha_core.HomeAssistant = object
     ha_helpers = types.ModuleType("homeassistant.helpers")
@@ -155,6 +158,7 @@ def _load_ha_modules():
         "homeassistant.components": ha_comp,
         "homeassistant.components.http": ha_http,
         "homeassistant.config_entries": ha_ce,
+        "homeassistant.const": ha_const,
         "homeassistant.core": ha_core,
         "homeassistant.helpers": ha_helpers,
         "homeassistant.helpers.issue_registry": ha_ir,
@@ -219,9 +223,13 @@ class _FakeClient:
         self.push_plan_reads = 0
         self.push_plan_response: dict[str, str] = {"result": "0", "motion_push_enable": "5", "motion_push_plan1": str(PUSH_PLAN1_ALL_DAY)}
         self.push_plan_writes: list[tuple[int, int]] = []
+        self.motion_arming_calls: list[tuple[bool, int]] = []
         self.probe_calls: list[int] = []
         self.fail_telnet_disable_times = 0
         self.on_probe = None
+
+    def motion_arming(self, session, enable: bool, sensitivity: int = 2) -> None:
+        self.motion_arming_calls.append((bool(enable), int(sensitivity)))
 
     def telnet(self, session, enable: bool) -> None:
         self.telnet_calls.append(enable)
@@ -254,9 +262,30 @@ class _FakeEntry:
         self.options = dict(options or {})
 
 
+class _FakeEventBus:
+    def __init__(self) -> None:
+        self._listeners: dict[str, list[object]] = {}
+
+    def async_listen_once(self, event_type: str, callback):
+        bucket = self._listeners.setdefault(event_type, [])
+        bucket.append(callback)
+
+        def _unsub() -> None:
+            if callback in bucket:
+                bucket.remove(callback)
+
+        return _unsub
+
+    async def async_fire(self, event_type: str) -> None:
+        callbacks = self._listeners.pop(event_type, [])
+        for cb in callbacks:
+            await cb(types.SimpleNamespace(event_type=event_type))
+
+
 class _FakeHass:
     def __init__(self) -> None:
         self.data: dict = {}
+        self.bus = _FakeEventBus()
         self.http = types.SimpleNamespace(ssl_certificate=None, server_port=8123, register_view=MagicMock())
         self.config_entries = types.SimpleNamespace(async_update_entry=self._update_entry)
         self._tasks: list[asyncio.Task] = []
@@ -358,6 +387,45 @@ class TestEventParser(unittest.TestCase):
         ev3 = parse_event_parts([("weird", b"hello"), ("file", b"NOTJPEG")])
         self.assertEqual(ev3.arm_mode, "unknown")
         self.assertFalse(ev3.has_jpeg)
+        self.assertIsNone(ev3.jpeg_bytes)
+
+    def test_jpeg_bytes_retained_capped_and_hidden_from_repr(self) -> None:
+        secret_jpeg = b"\xff\xd8\xff\xe0SECRET_SNAPSHOT_MARKER\xff\xd9"
+        ev = parse_event_parts([("notice", b'{"type":"10","action":"41"}'), ("file", secret_jpeg)])
+        self.assertTrue(ev.has_jpeg)
+        self.assertEqual(ev.jpeg_bytes, secret_jpeg)
+        self.assertEqual(ev.file_size, len(secret_jpeg))
+        self.assertNotIn("SECRET_SNAPSHOT_MARKER", repr(ev))
+
+        # Non-JPEG file part ignored
+        ev_non_jpeg = parse_event_parts([("file", b"NOT_A_JPEG_BYTES")])
+        self.assertFalse(ev_non_jpeg.has_jpeg)
+        self.assertIsNone(ev_non_jpeg.jpeg_bytes)
+
+        # Oversized JPEG (> MAX_JPEG_BYTES) still counts size and has_jpeg, but drops bytes
+        big_jpeg = b"\xff\xd8" + b"\x00" * (MAX_JPEG_BYTES - 1)
+        self.assertEqual(len(big_jpeg), MAX_JPEG_BYTES + 1)
+        ev_big = parse_event_parts([("file", big_jpeg)])
+        self.assertTrue(ev_big.has_jpeg)
+        self.assertEqual(ev_big.file_size, len(big_jpeg))
+        self.assertIsNone(ev_big.jpeg_bytes)
+
+        # Exact MAX_JPEG_BYTES is retained
+        exact_jpeg = b"\xff\xd8" + b"\x00" * (MAX_JPEG_BYTES - 2)
+        ev_exact = parse_event_parts([("file", exact_jpeg)])
+        self.assertTrue(ev_exact.has_jpeg)
+        self.assertEqual(ev_exact.jpeg_bytes, exact_jpeg)
+
+        # Secret/metadata parts starting with FF D8 are never retained
+        ev_secret = parse_event_parts(
+            [
+                ("token", b"\xff\xd8SECRET_TOKEN"),
+                ("key", b"\xff\xd8SECRET_KEY"),
+                ("x:payload", b"\xff\xd8SECRET_PAYLOAD"),
+            ]
+        )
+        self.assertFalse(ev_secret.has_jpeg)
+        self.assertIsNone(ev_secret.jpeg_bytes)
 
 
 class TestPushIni(unittest.TestCase):
@@ -530,6 +598,241 @@ class TestPushIni(unittest.TestCase):
         self.assertNotIn(PUSH_INI_PATH, shared)
         self.assertEqual(client.telnet_calls, [True, False])
 
+    def test_helpers_propagate_okam_error_and_catch_os_and_push_ini_errors(self) -> None:
+        url = build_push_url("198.51.100.5", 8123, "d" * 32)
+        expected = (url + "\n").encode("ascii")
+
+        class _DeadOnceClient(_FakeClient):
+            def __init__(self) -> None:
+                super().__init__()
+                self.sessions_seen: list[object] = []
+
+            def telnet(self, session, enable: bool) -> None:
+                self.sessions_seen.append(session)
+                if enable and session == "dead":
+                    raise OkamError("no response frames received")
+                super().telnet(session, enable)
+
+        def _reconnect_once(fn):
+            current = "dead"
+            try:
+                return fn(current)
+            except OkamError:
+                current = "fresh"
+                return fn(current)
+
+        # install_push_ini propagates OkamError and succeeds on fresh session
+        c1 = _DeadOnceClient()
+        shared1: dict[str, bytes] = {}
+        res1 = _reconnect_once(
+            lambda sess: install_push_ini(
+                c1,
+                sess,
+                url,
+                telnet_factory=lambda _h: _shared_tn(shared1),
+                port_check=lambda _h, _p: False,
+                sleep_fn=lambda _s: None,
+            )
+        )
+        self.assertTrue(res1.ok)
+        self.assertEqual(shared1[PUSH_INI_PATH], expected)
+        self.assertIn("dead", c1.sessions_seen)
+        self.assertIn("fresh", c1.sessions_seen)
+
+        # remove_push_ini propagates OkamError and succeeds on fresh session
+        c2 = _DeadOnceClient()
+        shared2 = {PUSH_INI_PATH: expected}
+        res2 = _reconnect_once(
+            lambda sess: remove_push_ini(
+                c2,
+                sess,
+                telnet_factory=lambda _h: _shared_tn(shared2),
+                port_check=lambda _h, _p: False,
+                sleep_fn=lambda _s: None,
+            )
+        )
+        self.assertTrue(res2.ok)
+        self.assertNotIn(PUSH_INI_PATH, shared2)
+        self.assertIn("dead", c2.sessions_seen)
+        self.assertIn("fresh", c2.sessions_seen)
+
+        # check_push_server_configured_telnet propagates OkamError and succeeds on fresh session
+        c3 = _DeadOnceClient()
+        shared3 = {PUSH_SERVER_INI_PATH: b"\x00" * 0x188, GUARD_REPORT_INI_PATH: b""}
+        res3 = _reconnect_once(
+            lambda sess: check_push_server_configured_telnet(
+                c3,
+                sess,
+                telnet_factory=lambda _h: _shared_tn(shared3),
+                port_check=lambda _h, _p: False,
+                sleep_fn=lambda _s: None,
+            )
+        )
+        self.assertIs(res3, False)
+        self.assertIn("dead", c3.sessions_seen)
+        self.assertIn("fresh", c3.sessions_seen)
+
+        # OSError and PushIniError still map to PushIniResult(ok=False) / None
+        for err in (OSError("socket reset"), PushIniError("bad commit")):
+            c_err = _FakeClient()
+            self.assertFalse(
+                install_push_ini(
+                    c_err,
+                    object(),
+                    url,
+                    telnet_factory=lambda _h, e=err: _FakeTelnet(fail_write=e),
+                    port_check=lambda _h, _p: False,
+                    sleep_fn=lambda _s: None,
+                ).ok
+            )
+            self.assertFalse(
+                remove_push_ini(
+                    c_err,
+                    object(),
+                    telnet_factory=lambda _h, e=err: _failing_remove_tn(e),
+                    port_check=lambda _h, _p: False,
+                    sleep_fn=lambda _s: None,
+                ).ok
+            )
+            self.assertIsNone(
+                check_push_server_configured_telnet(
+                    c_err,
+                    object(),
+                    telnet_factory=lambda _h, e=err: _failing_read_tn(e),
+                    port_check=lambda _h, _p: False,
+                    sleep_fn=lambda _s: None,
+                )
+            )
+
+    def test_guarded_cycle_retries_connect_on_connection_refused(self) -> None:
+        client = _FakeClient()
+        attempts = [0]
+        sleeps: list[float] = []
+
+        def _flaky_factory(_host: str) -> _FakeTelnet:
+            attempts[0] += 1
+            if attempts[0] < 3:
+                raise ConnectionRefusedError("refused")
+            return _FakeTelnet()
+
+        result, closed = run_guarded_telnet_cycle(
+            client,
+            object(),
+            lambda _tn: "ok",
+            telnet_factory=_flaky_factory,
+            port_check=lambda _h, _p: False,
+            sleep_fn=sleeps.append,
+            connect_delay=0.6,
+            connect_retries=5,
+            connect_retry_delay=0.4,
+        )
+        self.assertEqual(result, "ok")
+        self.assertTrue(closed)
+        self.assertEqual(attempts[0], 3)
+        self.assertEqual(sleeps, [0.6, 0.4, 0.4])
+        self.assertEqual(client.telnet_calls, [True, False])
+
+        # Exhausting retries re-raises ConnectionRefusedError and still disables telnet
+        client2 = _FakeClient()
+        attempts2 = [0]
+        sleeps2: list[float] = []
+
+        def _always_refused(_host: str) -> _FakeTelnet:
+            attempts2[0] += 1
+            raise ConnectionRefusedError("still refused")
+
+        with self.assertRaises(ConnectionRefusedError):
+            run_guarded_telnet_cycle(
+                client2,
+                object(),
+                lambda _tn: "unreachable",
+                telnet_factory=_always_refused,
+                port_check=lambda _h, _p: False,
+                sleep_fn=sleeps2.append,
+                connect_delay=0.6,
+                connect_retries=3,
+                connect_retry_delay=0.4,
+            )
+        self.assertEqual(attempts2[0], 3)
+        self.assertEqual(sleeps2, [0.6, 0.4, 0.4])
+        self.assertEqual(client2.telnet_calls, [True, False])
+
+    def test_guarded_cycle_uses_fresh_session_factory_on_disable_retry(self) -> None:
+        lifecycle: list[tuple[str, object]] = []
+
+        class _FreshSess:
+            def __init__(self, label: str) -> None:
+                self.label = label
+
+            def __enter__(self):
+                lifecycle.append(("enter", self.label))
+                return self
+
+            def __exit__(self, *exc):
+                lifecycle.append(("exit", self.label))
+                return None
+
+        class _DisableFailInitialClient(_FakeClient):
+            def __init__(self) -> None:
+                super().__init__()
+                self.calls: list[tuple[object, bool]] = []
+
+            def telnet(self, session, enable: bool) -> None:
+                self.calls.append((session, enable))
+                if not enable and session == "initial":
+                    raise OkamError("stale session")
+
+        client = _DisableFailInitialClient()
+        created = [0]
+
+        def _fresh_factory():
+            created[0] += 1
+            return _FreshSess(f"fresh-{created[0]}")
+
+        result, closed = run_guarded_telnet_cycle(
+            client,
+            "initial",
+            lambda _tn: "done",
+            telnet_factory=lambda _h: _FakeTelnet(),
+            port_check=lambda _h, _p: False,
+            sleep_fn=lambda _s: None,
+            fresh_session_factory=_fresh_factory,
+        )
+        self.assertEqual(result, "done")
+        self.assertTrue(closed)
+        self.assertEqual(created[0], 1)
+        self.assertEqual(lifecycle, [("enter", "fresh-1"), ("exit", "fresh-1")])
+        self.assertEqual(client.calls[0], ("initial", True))
+        self.assertEqual(client.calls[1], ("initial", False))
+        self.assertEqual(client.calls[2][1], False)
+        self.assertIsInstance(client.calls[2][0], _FreshSess)
+
+
+def _shared_tn(shared: dict[str, bytes]) -> _FakeTelnet:
+    tn = _FakeTelnet()
+    tn.files = shared
+    return tn
+
+
+def _failing_remove_tn(err: Exception) -> _FakeTelnet:
+    tn = _FakeTelnet()
+
+    def _boom(_path: str) -> None:
+        raise err
+
+    tn.remove_file = _boom  # type: ignore[method-assign]
+    return tn
+
+
+def _failing_read_tn(err: Exception) -> _FakeTelnet:
+    tn = _FakeTelnet()
+
+    def _boom(_path: str) -> bytes | None:
+        raise err
+
+    tn.read_file = _boom  # type: ignore[method-assign]
+    return tn
+
 
 class TestEventDispatcherSecurity(unittest.IsolatedAsyncioTestCase):
     @classmethod
@@ -619,6 +922,79 @@ class TestEventDispatcherSecurity(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("NVR_SECRET_FORM_TOKEN_888", joined)
         self.assertNotIn("KEY_777", joined)
         self.assertNotIn("t" * 32, joined)
+
+    async def test_multipart_jpeg_capture_split_chunk_secrets_and_cap(self) -> None:
+        disp, events = self._make_dispatcher()
+        cloud_jpeg = b"\xff\xd8\xff\xe0CLOUD_SNAP\xff\xd9"
+        nvr_jpeg = b"\xff\xd8\xff\xe0NVR_SNAP\xff\xd9"
+
+        # Cloud-arm POST retains JPEG bytes
+        req_cloud = _FakeRequest(
+            parts=[
+                ("notice", b'{"type":"10","action":"41"}'),
+                ("file", cloud_jpeg),
+            ]
+        )
+        resp = await disp.handle_request(req_cloud, "t" * 32)
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(events[-1].arm_mode, "cloud")
+        self.assertTrue(events[-1].has_jpeg)
+        self.assertEqual(events[-1].jpeg_bytes, cloud_jpeg)
+
+        # NVR-arm POST retains JPEG bytes and ignores secret parts
+        req_nvr = _FakeRequest(
+            parts=[
+                ("x:type", b"10"),
+                ("x:action", b"41"),
+                ("token", b"\xff\xd8FAKE_TOKEN_SNAP"),
+                ("key", b"\xff\xd8FAKE_KEY_SNAP"),
+                ("x:payload", b"\xff\xd8FAKE_PAYLOAD_SNAP"),
+                ("file", nvr_jpeg),
+            ]
+        )
+        resp = await disp.handle_request(req_nvr, "t" * 32)
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(events[-1].arm_mode, "nvr")
+        self.assertTrue(events[-1].has_jpeg)
+        self.assertEqual(events[-1].jpeg_bytes, nvr_jpeg)
+
+        # 1-byte chunk split across 0xFF and 0xD8 retains full JPEG
+        req_split = _FakeRequest(
+            parts=[("notice", b'{"type":"10","action":"41"}'), ("file", cloud_jpeg)],
+            chunk_size=1,
+        )
+        resp = await disp.handle_request(req_split, "t" * 32)
+        self.assertEqual(resp.status, 200)
+        self.assertTrue(events[-1].has_jpeg)
+        self.assertEqual(events[-1].jpeg_bytes, cloud_jpeg)
+
+        # Oversized JPEG (> MAX_JPEG_BYTES, still <= 2 MiB max_body_bytes) drops bytes
+        # while still firing motion with has_jpeg=True
+        big_jpeg = b"\xff\xd8" + b"\x11" * MAX_JPEG_BYTES
+        req_big = _FakeRequest(
+            parts=[("notice", b'{"type":"10","action":"41"}'), ("file", big_jpeg)],
+            chunk_size=64 * 1024,
+        )
+        resp = await disp.handle_request(req_big, "t" * 32)
+        self.assertEqual(resp.status, 200)
+        self.assertTrue(events[-1].has_jpeg)
+        self.assertEqual(events[-1].file_size, len(big_jpeg))
+        self.assertIsNone(events[-1].jpeg_bytes)
+
+        # Only secret parts (even with FF D8 prefix) never retain bytes
+        req_sec = _FakeRequest(
+            parts=[
+                ("x:type", b"10"),
+                ("x:action", b"41"),
+                ("token", b"\xff\xd8TOKEN_DATA"),
+                ("key", b"\xff\xd8KEY_DATA"),
+                ("x:payload", b"\xff\xd8PAYLOAD_DATA"),
+            ]
+        )
+        resp = await disp.handle_request(req_sec, "t" * 32)
+        self.assertEqual(resp.status, 200)
+        self.assertFalse(events[-1].has_jpeg)
+        self.assertIsNone(events[-1].jpeg_bytes)
 
 
 class TestLocalDetectionManager(unittest.IsolatedAsyncioTestCase):
@@ -1139,9 +1515,155 @@ class TestLocalDetectionManager(unittest.IsolatedAsyncioTestCase):
         await mgr.async_uninstall()
         self.assertNotIn(PUSH_INI_PATH, shared)
         self.assertEqual(client.push_plan_writes, [(1, 999999)])
+        self.assertEqual(client.motion_arming_calls, [(False, 2)])
         self.assertNotIn("event_token", entry.data)
         self.assertNotIn("detection_baseline", entry.data)
         self.assertEqual(mgr.state.status, "disabled")
+
+    async def test_install_auto_arms_when_zero_and_skips_when_one(self) -> None:
+        hass = _FakeHass()
+        entry = _FakeEntry(data={"event_token": "a" * 32})
+        client = _FakeClient()
+        coord = _FakeCoordinator(client)
+        coord.data.motion_armed = "0"
+        shared: dict[str, bytes] = {}
+
+        def _factory(_host: str) -> _FakeTelnet:
+            tn = _FakeTelnet()
+            tn.files = shared
+            return tn
+
+        mgr = self.ld_mod.LocalDetectionManager(
+            hass,
+            entry,
+            coord,
+            telnet_factory=_factory,
+            port_check=lambda _h, _p: False,
+            source_ip_fn=lambda _h: "198.51.100.1",
+            probe_timeout=0.02,
+        )
+        res = mgr._install_and_assert_sync(
+            client, object(), build_push_url("198.51.100.1", 8123, "a" * 32)
+        )
+        self.assertTrue(res.ok)
+        self.assertEqual(client.motion_arming_calls, [(True, 2)])
+        self.assertEqual(coord.data.motion_armed, "1")
+
+        # Already armed ("1") -> does not re-call motion_arming.
+        client.motion_arming_calls.clear()
+        res2 = mgr._install_and_assert_sync(
+            client, object(), build_push_url("198.51.100.1", 8123, "a" * 32)
+        )
+        self.assertTrue(res2.ok)
+        self.assertEqual(client.motion_arming_calls, [])
+
+    async def test_uninstall_does_not_disarm_when_baseline_was_one(self) -> None:
+        hass = _FakeHass()
+        entry = _FakeEntry(
+            data={
+                "event_token": "d" * 32,
+                "detection_baseline": {
+                    "motion_push_plan_enable": 1,
+                    "motion_push_plan1": 999999,
+                    "motion_armed": 1,
+                },
+            }
+        )
+        client = _FakeClient()
+        coord = _FakeCoordinator(client)
+        coord.data.motion_armed = "1"
+        shared = {PUSH_INI_PATH: b"http://198.51.100.1:8123/api/okam_local/event/d\n"}
+
+        def _factory(_host: str) -> _FakeTelnet:
+            tn = _FakeTelnet()
+            tn.files = shared
+            return tn
+
+        mgr = self.ld_mod.LocalDetectionManager(
+            hass,
+            entry,
+            coord,
+            telnet_factory=_factory,
+            port_check=lambda _h, _p: False,
+        )
+        await mgr.async_uninstall()
+        self.assertEqual(client.motion_arming_calls, [])
+        self.assertEqual(coord.data.motion_armed, "1")
+
+    async def test_in_place_on_off_on_lifecycle_no_duplicate_tasks(self) -> None:
+        hass = _FakeHass()
+        entry = _FakeEntry(entry_id="cam-cycle-1", data={"event_token": "a" * 32})
+        client = _FakeClient()
+        coord = _FakeCoordinator(client)
+        coord.data.motion_armed = "0"
+        shared: dict[str, bytes] = {}
+
+        def _factory(_host: str) -> _FakeTelnet:
+            tn = _FakeTelnet()
+            tn.files = shared
+            return tn
+
+        mgr = self.ld_mod.LocalDetectionManager(
+            hass,
+            entry,
+            coord,
+            telnet_factory=_factory,
+            port_check=lambda _h, _p: False,
+            source_ip_fn=lambda _h: "198.51.100.1",
+            probe_timeout=0.05,
+        )
+        unreg = unittest.mock.AsyncMock()
+        fake_ep = self.ev_mod.EndpointHandle(
+            use_sidecar=False, port=8123, async_unregister=unreg
+        )
+        with (
+            patch.object(
+                self.ld_mod,
+                "async_register_event_endpoint",
+                new=unittest.mock.AsyncMock(return_value=fake_ep),
+            ) as reg_mock,
+            patch.object(
+                mgr,
+                "_async_send_and_wait_probe",
+                new=unittest.mock.AsyncMock(return_value=True),
+            ),
+        ):
+            # ON
+            await mgr.async_start()
+            first_task = mgr._health_task
+            self.assertIsNotNone(first_task)
+            self.assertEqual(mgr.state.status, "active")
+            self.assertEqual(reg_mock.await_count, 1)
+            self.assertEqual(entry.data.get("detection_baseline", {}).get("motion_armed"), 0)
+            self.assertEqual(client.motion_arming_calls, [(True, 2)])
+            self.assertEqual(coord.data.motion_armed, "1")
+
+            # Duplicate async_start() while active is a no-op
+            await mgr.async_start()
+            self.assertEqual(reg_mock.await_count, 1)
+            self.assertIs(mgr._health_task, first_task)
+
+            # OFF (in-place uninstall)
+            await mgr.async_uninstall()
+            self.assertIsNone(mgr._health_task)
+            self.assertIsNone(mgr._endpoint)
+            self.assertEqual(mgr.state.status, "disabled")
+            self.assertEqual(client.motion_arming_calls, [(True, 2), (False, 2)])
+            self.assertEqual(coord.data.motion_armed, "0")
+            unreg.assert_awaited_once()
+
+            # ON again (clean restart without duplicate background tasks)
+            mgr.state.repair_failures = 2
+            mgr.state.consecutive_misses = 1
+            await mgr.async_start()
+            self.assertIsNotNone(mgr._health_task)
+            self.assertEqual(mgr.state.status, "active")
+            self.assertEqual(mgr.state.repair_failures, 0)
+            self.assertEqual(mgr.state.consecutive_misses, 0)
+            self.assertEqual(reg_mock.await_count, 2)
+            self.assertEqual(len(hass._background_task_names), 2)
+            self.assertEqual(client.motion_arming_calls, [(True, 2), (False, 2), (True, 2)])
+            await mgr.async_stop()
 
     async def test_coexist_gating_rejects_start(self) -> None:
         hass = _FakeHass()
@@ -1152,6 +1674,66 @@ class TestLocalDetectionManager(unittest.IsolatedAsyncioTestCase):
         await mgr.async_start()
         self.assertEqual(mgr.state.status, "error_coexist")
         self.assertEqual(client.telnet_calls, [])
+
+    async def test_ha_stop_event_cancels_health_loop_and_cleans_up(self) -> None:
+        hass = _FakeHass()
+        entry = _FakeEntry(entry_id="cam-stop-1", data={"event_token": "b" * 32})
+        client = _FakeClient()
+        coord = _FakeCoordinator(client)
+        mgr = self.ld_mod.LocalDetectionManager(
+            hass,
+            entry,
+            coord,
+            source_ip_fn=lambda _h: "198.51.100.1",
+        )
+        unreg = unittest.mock.AsyncMock()
+        fake_ep = self.ev_mod.EndpointHandle(
+            use_sidecar=False, port=8123, async_unregister=unreg
+        )
+        with (
+            patch.object(
+                self.ld_mod,
+                "async_register_event_endpoint",
+                new=unittest.mock.AsyncMock(return_value=fake_ep),
+            ),
+            patch.object(mgr, "_async_initial_setup", new=unittest.mock.AsyncMock()),
+        ):
+            await mgr.async_start()
+            self.assertIsNotNone(mgr._health_task)
+            self.assertIsNotNone(mgr._stop_unsub)
+            self.assertEqual(len(hass.bus._listeners.get("homeassistant_stop", [])), 1)
+
+            await hass.bus.async_fire("homeassistant_stop")
+            self.assertTrue(mgr._stopped)
+            self.assertIsNone(mgr._health_task)
+            self.assertIsNone(mgr._stop_unsub)
+            unreg.assert_awaited_once()
+
+        # Direct async_stop() on normal unload also unsubscribes the stop listener.
+        unreg2 = unittest.mock.AsyncMock()
+        fake_ep2 = self.ev_mod.EndpointHandle(
+            use_sidecar=False, port=8123, async_unregister=unreg2
+        )
+        mgr2 = self.ld_mod.LocalDetectionManager(
+            hass,
+            entry,
+            coord,
+            source_ip_fn=lambda _h: "198.51.100.1",
+        )
+        with (
+            patch.object(
+                self.ld_mod,
+                "async_register_event_endpoint",
+                new=unittest.mock.AsyncMock(return_value=fake_ep2),
+            ),
+            patch.object(mgr2, "_async_initial_setup", new=unittest.mock.AsyncMock()),
+        ):
+            await mgr2.async_start()
+            self.assertEqual(len(hass.bus._listeners.get("homeassistant_stop", [])), 1)
+            await mgr2.async_stop()
+            self.assertIsNone(mgr2._stop_unsub)
+            self.assertEqual(hass.bus._listeners.get("homeassistant_stop", []), [])
+            unreg2.assert_awaited_once()
 
 
 class _FakePtySocket:
@@ -1393,6 +1975,733 @@ class TestMinimalTelnetClient(unittest.TestCase):
             self.assertNotIn(f"{PUSH_INI_PATH}.tmp.b64", files)
         finally:
             tn.close()
+
+
+class TestDevicePageControlsAndReloadSuppression(unittest.IsolatedAsyncioTestCase):
+    def _load_platform_modules(self):
+        ha = types.ModuleType("homeassistant")
+        ha_comp = types.ModuleType("homeassistant.components")
+        ha_sw = types.ModuleType("homeassistant.components.switch")
+        ha_sw.SwitchDeviceClass = types.SimpleNamespace(SWITCH="switch")
+        ha_sw.SwitchEntity = type("SwitchEntity", (), {})
+        ha_sel = types.ModuleType("homeassistant.components.select")
+        ha_sel.SelectEntity = type("SelectEntity", (), {})
+        ha_num = types.ModuleType("homeassistant.components.number")
+        ha_num.NumberEntity = type("NumberEntity", (), {})
+        ha_num.NumberMode = types.SimpleNamespace(SLIDER="slider", BOX="box")
+        ha_ce = types.ModuleType("homeassistant.config_entries")
+        ha_ce.ConfigEntry = object
+        ha_core = types.ModuleType("homeassistant.core")
+        ha_core.HomeAssistant = object
+        ha_exc = types.ModuleType("homeassistant.exceptions")
+        ha_exc.HomeAssistantError = RuntimeError
+        ha_helpers = types.ModuleType("homeassistant.helpers")
+        ha_entity = types.ModuleType("homeassistant.helpers.entity")
+        ha_entity.EntityCategory = types.SimpleNamespace(CONFIG="config", DIAGNOSTIC="diagnostic")
+        ha_event = types.ModuleType("homeassistant.helpers.event")
+        ha_event.async_call_later = MagicMock()
+        ha_uc = types.ModuleType("homeassistant.helpers.update_coordinator")
+
+        class _FakeDUC:
+            def __class_getitem__(cls, item):
+                return cls
+
+            def __init__(self, hass, logger, *, config_entry, name, update_interval):
+                self.hass = hass
+                self.config_entry = config_entry
+                self.name = name
+                self.update_interval = update_interval
+
+        ha_uc.DataUpdateCoordinator = _FakeDUC
+        ha_uc.UpdateFailed = RuntimeError
+
+        pkg_cc = types.ModuleType("custom_components")
+        pkg_okam = types.ModuleType("custom_components.okam_local")
+        pkg_okam.__path__ = [str(_INTEGRATION_DIR)]
+
+        entity_mod = types.ModuleType("custom_components.okam_local.entity")
+
+        class _FakeOkamEntity:
+            def __init__(self, coordinator, entry_id: str, key: str) -> None:
+                self.coordinator = coordinator
+                self.entry_id = entry_id
+                self.key = key
+                self._state_writes = 0
+
+            def async_write_ha_state(self) -> None:
+                self._state_writes += 1
+
+        entity_mod.OkamEntity = _FakeOkamEntity
+
+        def _load(name: str, rel: str):
+            spec = importlib.util.spec_from_file_location(name, _INTEGRATION_DIR / rel)
+            assert spec and spec.loader
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules[name] = mod
+            spec.loader.exec_module(mod)
+            return mod
+
+        stubs = {
+            "homeassistant": ha,
+            "homeassistant.components": ha_comp,
+            "homeassistant.components.switch": ha_sw,
+            "homeassistant.components.select": ha_sel,
+            "homeassistant.components.number": ha_num,
+            "homeassistant.config_entries": ha_ce,
+            "homeassistant.core": ha_core,
+            "homeassistant.exceptions": ha_exc,
+            "homeassistant.helpers": ha_helpers,
+            "homeassistant.helpers.entity": ha_entity,
+            "homeassistant.helpers.event": ha_event,
+            "homeassistant.helpers.update_coordinator": ha_uc,
+            "custom_components": pkg_cc,
+            "custom_components.okam_local": pkg_okam,
+            "custom_components.okam_local.entity": entity_mod,
+        }
+        with patch.dict(sys.modules, stubs):
+            _load("custom_components.okam_local.const", "const.py")
+            _load("custom_components.okam_local.okam", "okam/__init__.py")
+            _load("custom_components.okam_local.okam.cipher", "okam/cipher.py")
+            _load("custom_components.okam_local.okam.session", "okam/session.py")
+            _load("custom_components.okam_local.okam.commands", "okam/commands.py")
+            _load("custom_components.okam_local.okam.nvr", "okam/nvr.py")
+            _load("custom_components.okam_local.okam.onvif", "okam/onvif.py")
+            coord_mod = _load("custom_components.okam_local.coordinator", "coordinator.py")
+            sw_mod = _load("custom_components.okam_local.switch", "switch.py")
+            sel_mod = _load("custom_components.okam_local.select", "select.py")
+            num_mod = _load("custom_components.okam_local.number", "number.py")
+        return coord_mod, sw_mod, sel_mod, num_mod
+
+    async def test_reload_suppression_selects_names_and_hold_number(self) -> None:
+        coord_mod, sw_mod, sel_mod, num_mod = self._load_platform_modules()
+        hass = _FakeHass()
+        entry = _FakeEntry(entry_id="e1", options={})
+        creds = Credentials(host="198.51.100.10", owner_password="pw", user_id="123456")
+        coord = coord_mod.OkamCoordinator(hass, entry, creds)
+        mgr = types.SimpleNamespace(
+            async_start=unittest.mock.AsyncMock(),
+            async_uninstall=unittest.mock.AsyncMock(),
+        )
+        coord.detection_manager = mgr
+        coord.async_update_listeners = MagicMock()
+
+        self.assertFalse(coord.consume_suppress_reload())
+        await coord.async_update_options_without_reload({"foo": 1})
+        self.assertEqual(entry.options, {"foo": 1})
+        self.assertTrue(coord.consume_suppress_reload())
+        # One-shot counter clears atomically on read.
+        self.assertFalse(coord.consume_suppress_reload())
+
+        # Empty update is a no-op and does not increment counter.
+        coord.update_entry_without_reload()
+        self.assertFalse(coord.consume_suppress_reload())
+
+        # Consecutive options + data updates (e.g. option toggle + token + baseline)
+        # are each suppressed independently.
+        await coord.async_update_options_without_reload({"bar": 2})
+        coord.update_entry_without_reload(data={"event_token": "a" * 32})
+        coord.update_entry_without_reload(
+            data={"event_token": "a" * 32, "detection_baseline": {"motion_armed": 0}}
+        )
+        self.assertTrue(coord.consume_suppress_reload())
+        self.assertTrue(coord.consume_suppress_reload())
+        self.assertTrue(coord.consume_suppress_reload())
+        self.assertFalse(coord.consume_suppress_reload())
+
+        # Unchanged update returning False rolls back the counter so a real
+        # subsequent Configure reload is not swallowed.
+        orig_update = hass.config_entries.async_update_entry
+        hass.config_entries.async_update_entry = lambda _entry, **_kw: False
+        coord.update_entry_without_reload(options={"bar": 2})
+        hass.config_entries.async_update_entry = orig_update
+        self.assertFalse(coord.consume_suppress_reload())
+
+        # Manager persistence helpers route through update_entry_without_reload.
+        entry.data.clear()
+        _, ld_mod, _ = _load_ha_modules()
+        mgr_real = ld_mod.LocalDetectionManager(hass, entry, coord)
+        tok = mgr_real._get_or_create_token()
+        self.assertEqual(len(tok), 32)
+        mgr_real._save_baseline({"motion_push_plan_enable": 1, "motion_armed": 0})
+        self.assertTrue(coord.consume_suppress_reload())
+        self.assertTrue(coord.consume_suppress_reload())
+        self.assertFalse(coord.consume_suppress_reload())
+        mgr_real._clear_persisted_state()
+        self.assertTrue(coord.consume_suppress_reload())
+        self.assertFalse(coord.consume_suppress_reload())
+
+        sel = sel_mod.OkamMotionAlertsSelect(coord, entry.entry_id)
+        self.assertEqual(sel.current_option, "O-KAM app")
+        with self.assertRaises(RuntimeError):
+            await sel.async_select_option("invalid destination")
+        await sel.async_select_option("Home Assistant")
+        self.assertTrue(entry.options["local_detection"])
+        self.assertEqual(sel.current_option, "Home Assistant")
+        self.assertTrue(coord.consume_suppress_reload())
+        mgr.async_start.assert_awaited_once()
+        self.assertEqual(coord.async_update_listeners.call_count, 1)
+
+        await sel.async_select_option("O-KAM app")
+        self.assertFalse(entry.options["local_detection"])
+        self.assertEqual(sel.current_option, "O-KAM app")
+        self.assertTrue(coord.consume_suppress_reload())
+        mgr.async_uninstall.assert_awaited_once()
+        self.assertEqual(coord.async_update_listeners.call_count, 2)
+
+        # Night vision select (3-state param=14)
+        commands_called: list[int] = []
+
+        async def _fake_async_command(fn):
+            fake_cli = types.SimpleNamespace(
+                ir_cut_mode=lambda _sess, mode: commands_called.append(mode)
+            )
+            fn(fake_cli, object())
+
+        coord.async_command = _fake_async_command
+        coord.async_request_heavy_refresh = unittest.mock.AsyncMock()
+        coord.data.ircut = "1"
+        dn = sel_mod.OkamDayNightMode(coord, entry.entry_id, "day_night_mode")
+        self.assertEqual(dn._attr_name, "Night vision")
+        self.assertEqual(dn._attr_translation_key, "day_night_mode")
+        self.assertEqual(dn._attr_entity_category, "config")
+        self.assertEqual(dn.current_option, "auto")
+        await dn.async_select_option("always_day")
+        self.assertEqual(coord.data.ircut, "0")
+        self.assertEqual(coord.data.camera_params["ircut"], "0")
+        self.assertEqual(dn.current_option, "always_day")
+        await dn.async_select_option("always_night")
+        self.assertEqual(coord.data.ircut, "2")
+        self.assertEqual(coord.data.camera_params["ircut"], "2")
+        self.assertEqual(dn.current_option, "always_night")
+        await dn.async_select_option("auto")
+        self.assertEqual(commands_called, [0, 2, 1])
+        self.assertEqual(coord.async_request_heavy_refresh.await_count, 3)
+        with self.assertRaises(RuntimeError):
+            await dn.async_select_option("invalid")
+
+        # Entity display names, categories, translation keys, and retired switch removal
+        self.assertEqual(sw_mod.OkamMotionArm._attr_name, "Motion detection")
+        self.assertEqual(sw_mod.OkamTracking._attr_name, "Person tracking")
+        self.assertFalse(hasattr(sw_mod.OkamTracking, "_attr_entity_category"))
+        self.assertEqual(sw_mod.OkamOsdSwitch._attr_name, "Show timestamp on video")
+        self.assertEqual(sw_mod.OkamOsdSwitch._attr_entity_category, "config")
+        self.assertEqual(sw_mod.OkamHideLedSwitch._attr_name, "Hide status LED")
+        self.assertEqual(sw_mod.OkamHideLedSwitch._attr_entity_category, "config")
+        self.assertEqual(sw_mod.OkamHumanoidFrameSwitch._attr_name, "Show person outline")
+        self.assertEqual(sw_mod.OkamHumanoidFrameSwitch._attr_entity_category, "config")
+        self.assertEqual(num_mod.OkamVolumeNumber._attr_entity_category, "config")
+        self.assertEqual(sel_mod.OkamNightMode._attr_name, "Night light mode")
+        self.assertEqual(sel_mod.OkamNightMode._attr_translation_key, "night_mode")
+        self.assertEqual(sel_mod.OkamNightMode._attr_entity_category, "config")
+        self.assertEqual(
+            sel_mod.NIGHT_MODES, {"0": "infrared", "1": "white_led", "2": "smart"}
+        )
+        self.assertEqual(sel_mod.OkamFlipMode._attr_name, "Image rotation")
+        self.assertEqual(sel_mod.OkamFlipMode._attr_translation_key, "flip_mode")
+        self.assertEqual(sel_mod.OkamFlipMode._attr_entity_category, "config")
+        self.assertEqual(
+            sel_mod.FLIP_MODES,
+            {
+                "0": "normal",
+                "1": "vertical_flip",
+                "2": "horizontal_mirror",
+                "3": "flip_mirror",
+            },
+        )
+        self.assertFalse(hasattr(sw_mod, "OkamIRCut"))
+        self.assertFalse(hasattr(sw_mod, "OkamLocalDetectionSwitch"))
+
+        num = num_mod.OkamMotionHoldNumber(coord, entry.entry_id)
+        self.assertEqual(num.native_value, 60.0)
+        await num.async_set_native_value(120.4)
+        self.assertEqual(entry.options["detection_hold_seconds"], 120)
+        self.assertEqual(num.native_value, 120.0)
+        self.assertTrue(coord.consume_suppress_reload())
+
+        # Clamps to 10..600
+        await num.async_set_native_value(2.0)
+        self.assertEqual(entry.options["detection_hold_seconds"], 10)
+        self.assertTrue(coord.consume_suppress_reload())
+        await num.async_set_native_value(999.0)
+        self.assertEqual(entry.options["detection_hold_seconds"], 600)
+        self.assertTrue(coord.consume_suppress_reload())
+
+        # Platform setup skips motion alerts & hold number in coexist mode
+        coexist_creds = Credentials(host="198.51.100.10", owner_password="pw", user_id="")
+        coexist_coord = coord_mod.OkamCoordinator(hass, entry, coexist_creds)
+        coexist_coord.data.status = {"haveMotor": "0", "haveHorn": "0", "haveMic": "0"}
+        coexist_entry = types.SimpleNamespace(entry_id="e2", runtime_data=coexist_coord)
+        added_sw: list = []
+        added_sel: list = []
+        added_num: list = []
+        await sw_mod.async_setup_entry(hass, coexist_entry, added_sw.extend)
+        await sel_mod.async_setup_entry(hass, coexist_entry, added_sel.extend)
+        await num_mod.async_setup_entry(hass, coexist_entry, added_num.extend)
+        self.assertFalse(
+            any(type(x).__name__ in ("OkamIRCut", "OkamLocalDetectionSwitch") for x in added_sw)
+        )
+        self.assertFalse(
+            any(isinstance(x, sel_mod.OkamMotionAlertsSelect) for x in added_sel)
+        )
+        self.assertEqual(added_num, [])
+
+
+class TestConfigFlowQrAndOptions(unittest.IsolatedAsyncioTestCase):
+    def _load_config_flow(self):
+        class _Key:
+            def __init__(self, key, default=None):
+                self.schema = key
+                self.default = default
+
+        class _Schema:
+            def __init__(self, schema):
+                self.schema = schema
+
+        class _Section:
+            def __init__(self, schema, options=None):
+                self.schema = schema
+                self.options = options or {}
+
+        vol_mod = types.ModuleType("voluptuous")
+        vol_mod.Schema = _Schema
+        vol_mod.Required = lambda key, default=None: _Key(key, default)
+        vol_mod.Optional = lambda key, default=None: _Key(key, default)
+        vol_mod.All = lambda *args: args
+        vol_mod.Length = lambda **kw: kw
+        vol_mod.In = lambda container: container
+        vol_mod.Coerce = lambda t: t
+        vol_mod.Range = lambda **kw: kw
+
+        class _FakeConfigFlow:
+            def __init_subclass__(cls, **kwargs):
+                super().__init_subclass__()
+
+            def async_show_form(self, *, step_id, data_schema=None, description_placeholders=None, errors=None):
+                return {
+                    "type": "form",
+                    "step_id": step_id,
+                    "data_schema": data_schema,
+                    "description_placeholders": description_placeholders or {},
+                    "errors": errors or {},
+                }
+
+        class _FakeOptionsFlow:
+            def async_show_form(self, *, step_id, data_schema=None, errors=None):
+                return {
+                    "type": "form",
+                    "step_id": step_id,
+                    "data_schema": data_schema,
+                    "errors": errors or {},
+                }
+
+            def async_create_entry(self, *, title, data):
+                return {"type": "create_entry", "title": title, "data": data}
+
+        ha = types.ModuleType("homeassistant")
+        ha_ce = types.ModuleType("homeassistant.config_entries")
+        ha_ce.ConfigFlow = _FakeConfigFlow
+        ha_ce.OptionsFlow = _FakeOptionsFlow
+        ha_ce.ConfigEntry = object
+        ha_core = types.ModuleType("homeassistant.core")
+        ha_core.callback = lambda fn: fn
+        ha_def = types.ModuleType("homeassistant.data_entry_flow")
+        ha_def.FlowResult = dict
+        ha_def.section = lambda schema, options=None: _Section(schema, options)
+        ha_helpers = types.ModuleType("homeassistant.helpers")
+        ha_sel = types.ModuleType("homeassistant.helpers.selector")
+        ha_sel.TextSelector = lambda cfg: cfg
+        ha_sel.TextSelectorConfig = lambda **kw: kw
+        ha_sel.TextSelectorType = types.SimpleNamespace(PASSWORD="password")
+        ha_net = types.ModuleType("homeassistant.helpers.network")
+        ha_net.NoURLAvailableError = RuntimeError
+        ha_net.get_url = MagicMock(return_value="http://198.51.100.1:8123")
+
+        pkg_cc = types.ModuleType("custom_components")
+        pkg_okam = types.ModuleType("custom_components.okam_local")
+        pkg_okam.__path__ = [str(_INTEGRATION_DIR)]
+        pkg_okam.ensure_qr_view = MagicMock()
+        pkg_okam.store_qr_svg = MagicMock(return_value="/api/okam_local/qr/test.svg")
+
+        def _load(name: str, rel: str):
+            spec = importlib.util.spec_from_file_location(name, _INTEGRATION_DIR / rel)
+            assert spec and spec.loader
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules[name] = mod
+            spec.loader.exec_module(mod)
+            return mod
+
+        stubs = {
+            "voluptuous": vol_mod,
+            "homeassistant": ha,
+            "homeassistant.config_entries": ha_ce,
+            "homeassistant.core": ha_core,
+            "homeassistant.data_entry_flow": ha_def,
+            "homeassistant.helpers": ha_helpers,
+            "homeassistant.helpers.selector": ha_sel,
+            "homeassistant.helpers.network": ha_net,
+            "custom_components": pkg_cc,
+            "custom_components.okam_local": pkg_okam,
+        }
+        with patch.dict(sys.modules, stubs):
+            _load("custom_components.okam_local.const", "const.py")
+            _load("custom_components.okam_local.okam", "okam/__init__.py")
+            _load("custom_components.okam_local.okam.cipher", "okam/cipher.py")
+            _load("custom_components.okam_local.okam.session", "okam/session.py")
+            _load("custom_components.okam_local.okam.commands", "okam/commands.py")
+            _load("custom_components.okam_local.okam.discovery", "okam/discovery.py")
+            _load("custom_components.okam_local.okam.hlp2p", "okam/hlp2p.py")
+            _load("custom_components.okam_local.okam.adopt", "okam/adopt.py")
+            _load("custom_components.okam_local.okam.cloud_import", "okam/cloud_import.py")
+            _load("custom_components.okam_local.okam.qr", "okam/qr.py")
+            cf_mod = _load("custom_components.okam_local.config_flow", "config_flow.py")
+        return cf_mod
+
+    async def test_qr_show_unpacks_probe_tuple_and_saves_tuid(self) -> None:
+        cf_mod = self._load_config_flow()
+        flow = cf_mod.OkamConfigFlow()
+
+        async def _exec(fn, *args):
+            return fn(*args)
+
+        flow.hass = types.SimpleNamespace(
+            async_add_executor_job=_exec,
+        )
+        flow._async_current_entries = lambda: []
+
+        with (
+            patch.object(cf_mod, "_safe_discover", return_value=["198.51.100.20"]),
+            patch.object(
+                cf_mod,
+                "_probe_factory_state",
+                return_value=("unbound", "HLP2P-TUID-TEST"),
+            ),
+        ):
+            res = await flow.async_step_qr_show({"next_step": "continue"})
+
+        self.assertEqual(res["type"], "form")
+        self.assertEqual(res["step_id"], "adopt_unbound")
+        self.assertEqual(flow._selected_host, "198.51.100.20")
+        self.assertEqual(flow._hlp2p_uids["198.51.100.20"], "HLP2P-TUID-TEST")
+
+    async def test_options_flow_advanced_section_and_preserves_motion_options(self) -> None:
+        cf_mod = self._load_config_flow()
+
+        async def _exec(fn, *args):
+            return fn(*args)
+
+        entry = _FakeEntry(
+            entry_id="opt-1",
+            data={
+                "host": "198.51.100.10",
+                "owner_password": "pw",
+                "user_id": "123456",
+                "login_token": "orig-tok",
+                "rtsp_password": "old",
+            },
+            options={
+                "local_detection": True,
+                "detection_hold_seconds": 180,
+                "event_port": 3005,
+                "event_strict_peer": False,
+            },
+        )
+        flow = cf_mod.OkamOptionsFlow(entry)
+        flow.hass = types.SimpleNamespace(
+            http=types.SimpleNamespace(ssl_certificate=None),
+            async_add_executor_job=_exec,
+        )
+
+        # Form schema: rtsp_password top-level, advanced section collapsed,
+        # no local_detection/detection_hold_seconds, no event_port without HTTPS.
+        form = await flow.async_step_init()
+        top_keys = {k.schema: v for k, v in form["data_schema"].schema.items()}
+        self.assertIn("rtsp_password", top_keys)
+        self.assertIn("advanced", top_keys)
+        self.assertNotIn("local_detection", top_keys)
+        self.assertNotIn("detection_hold_seconds", top_keys)
+        adv_section = top_keys["advanced"]
+        self.assertEqual(adv_section.options, {"collapsed": True})
+        adv_keys = {k.schema for k in adv_section.schema.schema}
+        self.assertEqual(adv_keys, {"go2rtc_url", "login_token", "event_strict_peer"})
+
+        # With HTTPS enabled, event_port appears inside advanced.
+        flow.hass.http.ssl_certificate = "/cert.pem"
+        form_https = await flow.async_step_init()
+        adv_keys_https = {
+            k.schema
+            for k in {k.schema: v for k, v in form_https["data_schema"].schema.items()}[
+                "advanced"
+            ].schema.schema
+        }
+        self.assertIn("event_port", adv_keys_https)
+
+        # Invalid URL inside advanced reports error.
+        bad = await flow.async_step_init(
+            {"rtsp_password": "old", "advanced": {"go2rtc_url": "ftp://bad"}}
+        )
+        self.assertEqual(bad["errors"], {"base": "invalid_url"})
+
+        # Valid submit unwraps advanced and preserves local_detection / hold.
+        res = await flow.async_step_init(
+            {
+                "rtsp_password": "old",
+                "advanced": {
+                    "go2rtc_url": "http://127.0.0.1:1984/",
+                    "login_token": "new-tok",
+                    "event_port": 3010,
+                    "event_strict_peer": True,
+                },
+            }
+        )
+        self.assertEqual(res["type"], "create_entry")
+        self.assertEqual(
+            res["data"],
+            {
+                "rtsp_password": "old",
+                "go2rtc_url": "http://127.0.0.1:1984",
+                "login_token": "new-tok",
+                "local_detection": True,
+                "detection_hold_seconds": 180,
+                "event_port": 3010,
+                "event_strict_peer": True,
+            },
+        )
+
+        # Coexist mode: advanced section contains only go2rtc_url.
+        coexist_entry = _FakeEntry(
+            entry_id="opt-2",
+            data={"host": "198.51.100.11", "owner_password": "pw", "user_id": ""},
+            options={},
+        )
+        coexist_flow = cf_mod.OkamOptionsFlow(coexist_entry)
+        coexist_flow.hass = types.SimpleNamespace(
+            http=types.SimpleNamespace(ssl_certificate="/cert.pem"),
+            async_add_executor_job=_exec,
+        )
+        c_form = await coexist_flow.async_step_init()
+        c_adv_keys = {
+            k.schema
+            for k in {k.schema: v for k, v in c_form["data_schema"].schema.items()}[
+                "advanced"
+            ].schema.schema
+        }
+        self.assertEqual(c_adv_keys, {"go2rtc_url"})
+
+
+class TestLastMotionImageEntity(unittest.IsolatedAsyncioTestCase):
+    def _load_image_module(self):
+        ev_mod, ld_mod, _ha_ir = _load_ha_modules()
+
+        ha = types.ModuleType("homeassistant")
+        ha_comp = types.ModuleType("homeassistant.components")
+        ha_img = types.ModuleType("homeassistant.components.image")
+
+        class _FakeImageEntity:
+            _attr_content_type = "image/jpeg"
+
+            def __init__(self, hass, verify_ssl: bool = False) -> None:
+                self.hass = hass
+                self.verify_ssl = verify_ssl
+                self.access_tokens: list[str] = ["tok-stub-1"]
+                self.content_type = self._attr_content_type
+
+            @property
+            def image_last_updated(self) -> datetime.datetime | None:
+                return None
+
+            @property
+            def state(self) -> str | None:
+                updated = self.image_last_updated
+                return updated.isoformat() if updated is not None else None
+
+            @property
+            def entity_picture(self) -> str | None:
+                if not self.access_tokens:
+                    return None
+                return f"/api/image_proxy/image.cam?token={self.access_tokens[-1]}"
+
+            async def async_added_to_hass(self) -> None:
+                return None
+
+            async def async_will_remove_from_hass(self) -> None:
+                return None
+
+        ha_img.ImageEntity = _FakeImageEntity
+        ha_ce = types.ModuleType("homeassistant.config_entries")
+        ha_ce.ConfigEntry = object
+        ha_core = types.ModuleType("homeassistant.core")
+        ha_core.HomeAssistant = object
+        ha_core.callback = lambda fn: fn
+
+        pkg_cc = types.ModuleType("custom_components")
+        pkg_okam = types.ModuleType("custom_components.okam_local")
+        pkg_okam.__path__ = [str(_INTEGRATION_DIR)]
+
+        entity_mod = types.ModuleType("custom_components.okam_local.entity")
+
+        class _FakeOkamEntity:
+            _attr_has_entity_name = True
+
+            def __init__(self, coordinator, entry_id: str, suffix: str) -> None:
+                self.coordinator = coordinator
+                self._entry_id = entry_id
+                vuid = coordinator.creds.vuid or coordinator.creds.host
+                self._attr_unique_id = f"{vuid}_{suffix}"
+                self._state_writes = 0
+
+            @property
+            def unique_id(self) -> str:
+                return self._attr_unique_id
+
+            @property
+            def name(self) -> str | None:
+                return getattr(self, "_attr_name", None)
+
+            def async_write_ha_state(self) -> None:
+                self._state_writes += 1
+
+            async def async_added_to_hass(self) -> None:
+                return None
+
+            async def async_will_remove_from_hass(self) -> None:
+                return None
+
+        entity_mod.OkamEntity = _FakeOkamEntity
+
+        coord_mod = types.ModuleType("custom_components.okam_local.coordinator")
+        coord_mod.OkamCoordinator = object
+
+        stubs = {
+            "homeassistant": ha,
+            "homeassistant.components": ha_comp,
+            "homeassistant.components.image": ha_img,
+            "homeassistant.config_entries": ha_ce,
+            "homeassistant.core": ha_core,
+            "custom_components": pkg_cc,
+            "custom_components.okam_local": pkg_okam,
+            "custom_components.okam_local.entity": entity_mod,
+            "custom_components.okam_local.coordinator": coord_mod,
+        }
+        with patch.dict(sys.modules, stubs):
+            spec = importlib.util.spec_from_file_location(
+                "custom_components.okam_local.image", _INTEGRATION_DIR / "image.py"
+            )
+            assert spec and spec.loader
+            img_mod = importlib.util.module_from_spec(spec)
+            sys.modules["custom_components.okam_local.image"] = img_mod
+            spec.loader.exec_module(img_mod)
+        return ev_mod, ld_mod, img_mod
+
+    async def test_manager_snapshot_lifecycle_and_entity_behavior(self) -> None:
+        _ev_mod, ld_mod, img_mod = self._load_image_module()
+        hass = _FakeHass()
+        entry = _FakeEntry(entry_id="img-1")
+        client = _FakeClient()
+        coord = _FakeCoordinator(client)
+        coord.creds = Credentials(
+            host="198.51.100.10", owner_password="pw", user_id="123456", vuid="VUID123"
+        )
+        t0 = datetime.datetime(2026, 12, 20, 10, 0, 0, tzinfo=datetime.timezone.utc)
+        now = [t0]
+        mgr = ld_mod.LocalDetectionManager(
+            hass,
+            entry,
+            coord,
+            now_fn=lambda: now[0],
+            telnet_factory=lambda _h: _FakeTelnet(),
+            port_check=lambda _h, _p: False,
+        )
+        coord.detection_manager = mgr
+
+        added = []
+        await img_mod.async_setup_entry(hass, types.SimpleNamespace(runtime_data=coord, entry_id="img-1"), added.extend)
+        self.assertEqual(len(added), 1)
+        ent = added[0]
+        self.assertEqual(ent.unique_id, "VUID123_last_motion")
+        self.assertEqual(ent.name, "Last motion")
+        self.assertEqual(ent.content_type, "image/jpeg")
+        self.assertEqual(ent.access_tokens, ["tok-stub-1"])
+        self.assertIsNotNone(ent.entity_picture)
+        self.assertIsNone(ent.state)
+        self.assertIsNone(await ent.async_image())
+        self.assertNotIn("last_image", repr(mgr.state))
+
+        await ent.async_added_to_hass()
+        snap1 = b"\xff\xd8\xff\xe0SNAP1\xff\xd9"
+        snap2 = b"\xff\xd8\xff\xe0SNAP2\xff\xd9"
+
+        with patch.object(ld_mod.LocalDetectionManager, "hold_seconds", new=0.05):
+            # Probe with JPEG must NOT update snapshot or trigger image state write
+            mgr.handle_event(
+                parse_event_parts([("x:type", b"10"), ("x:action", b"40"), ("file", snap1)])
+            )
+            self.assertIsNone(mgr.last_image_bytes)
+            self.assertIsNone(mgr.last_image_updated)
+            self.assertEqual(ent._state_writes, 0)
+
+            # Real motion with JPEG updates snapshot and writes image state once
+            now[0] = t0 + datetime.timedelta(seconds=5)
+            mgr.handle_event(
+                parse_event_parts([("notice", b'{"type":"10","action":"41"}'), ("file", snap1)])
+            )
+            self.assertEqual(mgr.last_image_bytes, snap1)
+            self.assertEqual(mgr.last_image_updated, now[0])
+            self.assertEqual(await ent.async_image(), snap1)
+            self.assertEqual(ent.state, now[0].isoformat())
+            self.assertEqual(ent._state_writes, 1)
+
+            # Hold expiry must NOT trigger redundant image state write
+            await asyncio.sleep(0.08)
+            self.assertFalse(mgr.is_detected)
+            self.assertEqual(ent._state_writes, 1)
+            self.assertEqual(await ent.async_image(), snap1)
+
+            # Probe after real motion must NOT overwrite snapshot or write state
+            now[0] = t0 + datetime.timedelta(seconds=10)
+            mgr.handle_event(
+                parse_event_parts([("x:type", b"10"), ("x:action", b"40"), ("file", snap2)])
+            )
+            self.assertEqual(mgr.last_image_bytes, snap1)
+            self.assertEqual(ent._state_writes, 1)
+
+            # Real motion without JPEG preserves previous snapshot
+            now[0] = t0 + datetime.timedelta(seconds=15)
+            mgr.handle_event(
+                parse_event_parts([("notice", b'{"type":"10","action":"41"}')])
+            )
+            self.assertEqual(mgr.last_image_bytes, snap1)
+            self.assertEqual(ent._state_writes, 1)
+
+            # Stop clears snapshot and notifies image entity
+            await mgr.async_stop()
+            self.assertIsNone(mgr.last_image_bytes)
+            self.assertIsNone(mgr.last_image_updated)
+            self.assertIsNone(await ent.async_image())
+            self.assertIsNone(ent.state)
+            self.assertEqual(ent._state_writes, 2)
+
+            # Real motion again then uninstall also clears snapshot
+            now[0] = t0 + datetime.timedelta(seconds=20)
+            mgr.handle_event(
+                parse_event_parts([("notice", b'{"type":"10","action":"41"}'), ("file", snap2)])
+            )
+            self.assertEqual(mgr.last_image_bytes, snap2)
+            await mgr.async_uninstall()
+            self.assertIsNone(mgr.last_image_bytes)
+            self.assertIsNone(mgr.last_image_updated)
+
+        await ent.async_will_remove_from_hass()
+
+    async def test_image_setup_skipped_in_coexist_mode(self) -> None:
+        _ev_mod, _ld_mod, img_mod = self._load_image_module()
+        hass = _FakeHass()
+        coord = _FakeCoordinator(_FakeClient())
+        coord.is_coexist = True
+        added = []
+        await img_mod.async_setup_entry(
+            hass, types.SimpleNamespace(runtime_data=coord, entry_id="coex-1"), added.extend
+        )
+        self.assertEqual(added, [])
 
 
 if __name__ == "__main__":

@@ -101,8 +101,9 @@ Disclosed in the interest of anyone running these cameras on a trusted network:
 1. **Telnet backdoor.** The firmware contains a vendor backdoor: a specific local command
    enables a telnet root shell (hardcoded vendor credentials, publicly documented by security
    researchers) until the next reboot. It is **not enabled by default** and this integration
-   does not enable it automatically (an optional **Telnet (developer)** switch exists under
-   Diagnostics, disabled by default in HA's entity registry). Practical mitigations: keep cameras on a trusted LAN, block WAN, and be
+   leaves it off unless you opt into experimental local motion detection (which briefly opens
+   and closes it during setup and recovery); an optional **Telnet (developer)** switch exists
+   under Diagnostics, disabled by default in HA's entity registry. Practical mitigations: keep cameras on a trusted LAN, block WAN, and be
    aware any LAN device could enable it with the right traffic. We document it because owners
    deserve to know what their camera firmware contains.
 2. **The camera protocol is obfuscation, not security.** The P2P encryption is a static

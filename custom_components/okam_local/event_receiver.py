@@ -32,7 +32,13 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.network import NoURLAvailableError, get_url
 
 from .const import DOMAIN, EVENT_MAX_BODY_BYTES, EVENT_READ_TIMEOUT_SECONDS
-from .okam.event_parser import MAX_META_PART_BYTES, EventAccumulator, ParsedEvent
+from .okam.event_parser import (
+    JPEG_MAGIC,
+    MAX_JPEG_BYTES,
+    MAX_META_PART_BYTES,
+    EventAccumulator,
+    ParsedEvent,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -205,6 +211,11 @@ class EventDispatcher:
                 acc.mark_part_seen(name_lower)
                 prefix = bytearray()
                 size = 0
+                capture_allowed = name_lower not in (
+                    "token",
+                    "key",
+                ) and not name_lower.startswith("x:")
+                jpeg_buf: bytearray | None = bytearray() if capture_allowed else None
                 while True:
                     chunk = await part.read_chunk(_STREAM_CHUNK_BYTES)
                     if not chunk:
@@ -215,9 +226,28 @@ class EventDispatcher:
                     if len(prefix) < 2:
                         need = 2 - len(prefix)
                         prefix.extend(chunk[:need])
+                    if jpeg_buf is not None:
+                        if (
+                            (len(prefix) == 1 and prefix[0] != JPEG_MAGIC[0])
+                            or (len(prefix) >= 2 and bytes(prefix) != JPEG_MAGIC)
+                            or size + len(chunk) > MAX_JPEG_BYTES
+                        ):
+                            jpeg_buf = None
+                        else:
+                            jpeg_buf.extend(chunk)
                     size += len(chunk)
-                if name_lower == "file" or bytes(prefix) == b"\xff\xd8":
-                    acc.record_file_stats(prefix=bytes(prefix), size=size)
+                if name_lower == "file" or (
+                    capture_allowed and bytes(prefix) == JPEG_MAGIC
+                ):
+                    acc.record_file_stats(
+                        prefix=bytes(prefix),
+                        size=size,
+                        jpeg_bytes=(
+                            bytes(jpeg_buf)
+                            if (bytes(prefix) == JPEG_MAGIC and jpeg_buf is not None)
+                            else None
+                        ),
+                    )
         return acc.build()
 
 

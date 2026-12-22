@@ -45,7 +45,7 @@ control), see the **[Setup guide](docs/setup-guide.md)**.
 
 | Your situation | What you do |
 |---|---|
-| Camera already paired to the O-KAM app | Choose **Keep O-KAM app + all HA controls (1-time login)** (full local controls while keeping the app), **Keep O-KAM app + HA (no login)** (video & ONVIF PTZ via *Plaintext password*), **or** **Go fully local** (in the app, *Delete Device* -> HA takes exclusive ownership). |
+| Camera already paired to the O-KAM app | Choose **Keep app + all controls (1-time login)** (full local controls while keeping the app), **Keep app + video & PTZ (no login)** (video & ONVIF PTZ via *Plaintext password*), **or** **Fully local (removes app)** (in the app, *Delete Device* -> HA takes exclusive ownership). |
 | Camera not on WiFi yet (fresh or factory-reset) | Go 100% app-free: in HA, choose **Camera not on WiFi yet -> Fully local QR**, hold the QR code up to the camera lens until it says "Wireless connected", then finish in HA. |
 | Camera connected via Ethernet cable | Plug it into your LAN - no WiFi or QR needed. Home Assistant discovers it automatically for 1-click local setup. |
 
@@ -56,50 +56,50 @@ control), see the **[Setup guide](docs/setup-guide.md)**.
 | Feature | Status |
 |---|---|
 | Local takeover without the cloud (mints private credentials, auto-generates local ID) | ✅ implemented |
-| Fully-local WiFi setup (cloud-free `RS` QR code in HA wizard) | ✅ implemented |
+| Fully-local WiFi setup (cloud-free QR code in HA wizard) | ✅ implemented |
 | Keep O-KAM app + HA coexistence (no-login Plaintext password for video & ONVIF PTZ, or optional 1-time O-KAM login for full local controls while keeping the app) | ✅ implemented |
-| Ethernet / wired LAN cameras (plug in, auto-discovered; skips WiFi sensor when `haveWifi=0`) | ✅ implemented |
+| Ethernet / wired LAN cameras (plug in, auto-discovered; skips WiFi sensor on wired-only models) | ✅ implemented |
 | Automatic RTSP + ONVIF unlock on adoption (+ Diagnostic **Enable RTSP / ONVIF** recovery button) | ✅ implemented |
 | Automatic LAN discovery cards + cross-subnet `/24` unicast scanner | ✅ implemented |
 | Dynamic camera entities (1-5 lenses auto-detected, main + sub RTSP streams; native HA stream by default, external `go2rtc` opt-in) | ✅ implemented |
-| PTZ controls - directional buttons, stop, horizontal/vertical patrol switches (live status), center/calibrate, save/recall presets 1-5 (auto-hidden on fixed cameras) | ✅ implemented |
+| PTZ controls - directional buttons, stop, horizontal/vertical patrol switches (live status), center camera, save/recall presets 1-5 (auto-hidden on fixed cameras) | ✅ implemented |
 | PTZ services for automations (`okam_local.ptz_move`, `ptz_stop`, `preset_goto`, `preset_set`, `patrol`, `center`) | ✅ implemented |
 | Spotlight - on/off + brightness | ✅ implemented |
 | Speaker & microphone volume sliders (`0-31`) | ✅ implemented |
 | Siren (with adaptive fast polling for the camera's ~10s auto-stop) | ✅ implemented |
-| IR-cut + night mode (B&W / full-color / smart) | ✅ implemented |
-| Image orientation (normal / vertical flip / horizontal mirror / both) + OSD timestamp | ✅ implemented |
-| Dynamic live OSD text overlay (`OSD text` entity + `okam_local.set_osd` service via TCP `9001`, burns HA sensor text onto video & SD recordings without reboot) | ✅ implemented |
-| Hide status LED + humanoid tracking, detection box & motion-alarm arming switches | ✅ implemented |
-| Classic `PPPP` (UDP `32108`) & newer `HLP2P` / V4 (UDP `65530`) P2P transports (auto-detected, NAT/cross-subnet friendly on `HLP2P`) | ✅ implemented |
-| Diagnostic sensors (CPU, memory, active sessions, WiFi signal dBm) + pre-sanitized **Download diagnostics** | ✅ implemented |
-| Clock sync button (`set_datetime.cgi`, for WAN-blocked cameras) | ✅ implemented |
+| Night vision (Auto / Off (always day) / On (always night)) + Night light mode (Infrared (B&W) / White LED (full color) / Smart (LED on motion)) | ✅ implemented |
+| Image rotation (Normal / Flip vertically / Mirror horizontally / Flip & mirror) + Show timestamp on video | ✅ implemented |
+| Dynamic live text overlay (`Text on video` entity + `okam_local.set_osd` service, burns HA sensor text onto video & SD recordings without reboot) | ✅ implemented |
+| Hide status LED + Person tracking, Show person outline & Motion detection switches | ✅ implemented |
+| Multiple camera protocol generations supported automatically (including NAT/cross-subnet friendly newer models) | ✅ implemented |
+| Diagnostic sensors (CPU load, memory used, active connections, WiFi signal dBm) + pre-sanitized **Download diagnostics** | ✅ implemented |
+| Clock sync button (for WAN-blocked cameras) | ✅ implemented |
 | Diagnostic Restart camera button + disabled-by-default Factory reset & Developer telnet controls | ✅ implemented |
-| Motion sensor (`binary_sensor.<camera>_motion`, opt-in, owner mode only) | 🧪 experimental |
+| Motion alerts (`Home Assistant` / `O-KAM app` selector) + Motion sensor (`binary_sensor.<camera>_motion`) + **Last motion** snapshot image (`image.<camera>_last_motion`, opt-in, owner mode only) | 🧪 experimental |
 
 ### Planned & in research
 
 | Feature | Status |
 |---|---|
-| Expanded Keep-App ONVIF controls (presets, home, clock sync, imaging via ONVIF `10080` without cloud) | 🧪 research |
-| Speaker / media player (TTS & talk-back over P2P channel 3 IMA-ADPCM, plus built-in chimes & custom alarm voices via `set_test_audio.cgi` / `cmd=2135`) | 🔜 protocol known |
+| Expanded Keep-App ONVIF controls (presets, home, clock sync, imaging without cloud login) | 🧪 research |
+| Speaker / media player (TTS & talk-back, plus built-in chimes & custom alarm voices) | 🔜 protocol known |
 | Image & AI extras (50/60 Hz anti-flicker, brightness/contrast, dual-lens linkage, humanoid sensitivity / auto-zoom) | 🧪 research |
-| Zoom controls (`camera_control.cgi` params `30`/`31`/`32`; `param=100` PTZ speed had no visible effect on manual pan/tilt) | 🧪 research |
-| FPS / bitrate / rate-mode selects (`camera_control.cgi` params `6`, `12`, `13`, `17`, `19`-`23`) | 🧪 research |
-| SD-card recording browser (`get_record_file.cgi`, separate session required for playback) | 🧪 research |
-| Change Wi-Fi flow (`set_wifi.cgi` + SSID scan; opt-in confirmed flow with 2.4 GHz / password-typo / IP-change safeguards) | 🔜 planned (low priority) |
+| Zoom controls | 🧪 research |
+| FPS / bitrate / rate-mode selects | 🧪 research |
+| SD-card recording browser | 🧪 research |
+| Change Wi-Fi flow (opt-in confirmed flow with 2.4 GHz / password-typo / IP-change safeguards) | 🔜 planned (low priority) |
 | Disable Wi-Fi for Ethernet cameras (diagnostic button, off by default since it erases saved Wi-Fi) | 🔜 planned |
 
 Legend: ✅ implemented · 🔜 planned · 🧪 research in progress / experimental · 🔬 not started
 
 ### Local motion detection (experimental, opt-in)
 
-Adds a `Motion` binary sensor driven by the camera's own person/motion detection. Events go straight from the camera to Home Assistant, with no cloud round-trip.
+Adds a `Motion` binary sensor and an in-memory **Last motion** snapshot image driven by the camera's own person/motion detection. Events go straight from the camera to Home Assistant, with no cloud round-trip.
 
-Enable it in **Settings -> Devices & services -> O-KAM Local -> your camera -> Configure -> Local motion detection**. It's off by default and needs an owner-login setup (not available in Keep O-KAM App no-login mode).
+Turn **Motion detection** on/off as a single switch, and pick where alerts go with **Motion alerts** (`Home Assistant` or `O-KAM app`) under **Configuration** on your camera's device page (applies immediately without reloading). You can also choose the destination during the setup wizard. Local alerts need an owner-login setup (not available in Keep O-KAM App no-login mode).
 
-- **Trigger, not presence:** the sensor turns on when the camera detects motion and stays on for a hold time (default 60 s, configurable 10-600 s). A person standing perfectly still won't keep it on.
-- **Cloud alerts are redirected:** while enabled, the camera's vendor push alerts go to Home Assistant instead. Turning the option off restores your original camera settings.
+- **Trigger, not presence:** the sensor turns on when the camera detects motion and stays on for a hold time (default 60 s, configurable 10-600 s with **Motion hold time** on the device page). It may miss people standing still.
+- **Alert destination:** choosing `Home Assistant` turns on **Motion detection** (keeping the siren off). Your phone will stop getting O-KAM push alerts while **Motion alerts** is set to **Home Assistant**. Switching back to `O-KAM app` restores your original camera settings.
 - **Self-repairing:** if the camera reboots or its settings change, Home Assistant reinstalls the redirect automatically.
 - **Need true presence?** Use RTSP-based detection, e.g. Frigate (see the [RTSP & Frigate guide](docs/rtsp-frigate.md)).
 
@@ -108,7 +108,7 @@ Details and known limitations: [Local motion detection guide](docs/local-motion.
 ## Documentation
 
 - [Setup guide](docs/setup-guide.md) - step-by-step cloud-free setup for new users
-- [Local motion detection](docs/local-motion.md) - experimental camera-driven Motion sensor
+- [Local motion detection](docs/local-motion.md) - experimental camera-driven Motion sensor + Last motion snapshot
 - [WAN blocking guide](docs/wan-blocking.md) - keep the camera 100% offline
 - [RTSP & Frigate guide](docs/rtsp-frigate.md) - RTSP streams (single & multi-lens), ONVIF, and NVR config
 - [go2rtc guide](docs/go2rtc.md) - WebRTC low latency and snapshots
@@ -123,7 +123,7 @@ Development and live verification happened on the maintainer's own hardware:
 - **EVERSECU dual-lens camera** (fixed + PTZ lens, firmware `ZH161.8.53.31`, classic `PPPP` UDP `32108` transport), paired with the O-KAM Pro app.
 - **O-KAM / VeePai camera** (firmware `10.201.120.54`, newer `HLP2P` / V4 UDP `65530` transport), live-verified including cross-subnet / double-NAT routing.
 
-Other O-KAM / EVERSECU / VStarCam-family models (single-lens, wired, battery, different firmware) are **untested**. The integration feature-detects (`haveMotor`, `haveWifi`, lens count, and `PPPP` vs `HLP2P` transport) and degrades gracefully, but behavior may differ. If yours works (or doesn't), reporting the model + firmware via the camera-report issue template helps everyone.
+Other O-KAM / EVERSECU / VStarCam-family models (single-lens, wired, battery, different firmware) are **untested**. The integration automatically detects pan/tilt motors, WiFi, lens count, and protocol generation, and degrades gracefully, but behavior may differ. If yours works (or doesn't), reporting the model + firmware via the camera-report issue template helps everyone.
 
 
 ## Contributing

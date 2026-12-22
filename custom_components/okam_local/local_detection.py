@@ -5,7 +5,9 @@ Coordinates:
   - HTTP endpoint registration (`HomeAssistantView` on plain HTTP HA, or
     plain-HTTP sidecar listener on HTTPS HA).
   - Baseline capture before changes (`motion_push_plan_enable`, `motion_push_plan1`,
-    and `motion_armed` read-only - this feature never alters `motion_armed`).
+    and `motion_armed`), auto-arming `motion_armed=1` (with `alarm_audio=0`) on
+    setup when needed, and restoring `motion_armed=0` on disable if that was
+    the saved baseline.
   - Guarded `/tmp/push.ini` install/remove via `coordinator._lock` / `_session`.
   - Hold timer (`hold_seconds`, default 60 s, retrigger extends, resets OFF on
     HA restart) with `< 1 s` burst deduplication for event counters/logs.
@@ -34,6 +36,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import issue_registry as ir
 
@@ -142,6 +145,8 @@ class LocalDetectionManager:
         self._axis_b_interval = axis_b_interval
 
         self.state = DetectionState()
+        self._last_image_bytes: bytes | None = None
+        self._last_image_updated: datetime.datetime | None = None
         self._listeners: list[Callable[[], None]] = []
         self._endpoint: EndpointHandle | None = None
         self._hold_handle: asyncio.TimerHandle | None = None
@@ -153,7 +158,9 @@ class LocalDetectionManager:
         self._axis_a_unparseable_logged = False
         self._prev_available: bool | None = None
         self._reconnect_task: asyncio.Task[None] | None = None
+        self._stop_unsub: Callable[[], None] | None = None
         self._stopped = False
+        self._lifecycle_lock = asyncio.Lock()
 
     # -- options helpers -----------------------------------------------------
 
@@ -187,6 +194,14 @@ class LocalDetectionManager:
     def is_detected(self) -> bool:
         return self.state.is_detected
 
+    @property
+    def last_image_bytes(self) -> bytes | None:
+        return self._last_image_bytes
+
+    @property
+    def last_image_updated(self) -> datetime.datetime | None:
+        return self._last_image_updated
+
     # -- entity listener registration ----------------------------------------
 
     def add_listener(self, callback: Callable[[], None]) -> Callable[[], None]:
@@ -204,6 +219,12 @@ class LocalDetectionManager:
 
     # -- token & baseline persistence (entry.data; never logged) -------------
 
+    def _update_entry_data(self, new_data: dict[str, Any]) -> None:
+        if hasattr(self.coordinator, "update_entry_without_reload"):
+            self.coordinator.update_entry_without_reload(data=new_data)
+        else:
+            self.hass.config_entries.async_update_entry(self.entry, data=new_data)
+
     def _get_or_create_token(self) -> str:
         existing = self.entry.data.get(CONF_EVENT_TOKEN)
         if isinstance(existing, str) and len(existing) == 32:
@@ -211,13 +232,13 @@ class LocalDetectionManager:
         token = secrets.token_hex(16)  # 128-bit random hex
         new_data = dict(self.entry.data)
         new_data[CONF_EVENT_TOKEN] = token
-        self.hass.config_entries.async_update_entry(self.entry, data=new_data)
+        self._update_entry_data(new_data)
         return token
 
     def _save_baseline(self, baseline: dict[str, int]) -> None:
         new_data = dict(self.entry.data)
         new_data[CONF_DETECTION_BASELINE] = dict(baseline)
-        self.hass.config_entries.async_update_entry(self.entry, data=new_data)
+        self._update_entry_data(new_data)
 
     def _clear_persisted_state(self) -> None:
         if (
@@ -228,7 +249,7 @@ class LocalDetectionManager:
         new_data = dict(self.entry.data)
         new_data.pop(CONF_EVENT_TOKEN, None)
         new_data.pop(CONF_DETECTION_BASELINE, None)
-        self.hass.config_entries.async_update_entry(self.entry, data=new_data)
+        self._update_entry_data(new_data)
 
     def _build_current_url(self, token: str, listen_port: int) -> str:
         source_ip = self._source_ip_fn(self.coordinator.creds.host)
@@ -262,6 +283,9 @@ class LocalDetectionManager:
                 event.has_jpeg,
                 event.file_size,
             )
+        if event.jpeg_bytes:
+            self._last_image_bytes = event.jpeg_bytes
+            self._last_image_updated = now_dt
         self.state.last_detected = now_dt
         self.state.is_detected = True
         self._schedule_hold_clear()
@@ -287,66 +311,81 @@ class LocalDetectionManager:
 
     async def async_start(self) -> None:
         """Register HTTP endpoint, install `/tmp/push.ini`, and start health loop."""
-        self._stopped = False
-        self._needs_install_repair = False
-        self._next_repair_allowed_mono = 0.0
-        # Always reset OFF on HA startup/restart.
-        self.state.is_detected = False
-        self._cancel_hold_timer()
+        async with self._lifecycle_lock:
+            if self._endpoint is not None or self._health_task is not None:
+                return
+            self._stopped = False
+            self._needs_install_repair = False
+            self._next_repair_allowed_mono = 0.0
+            self.state.repair_failures = 0
+            self.state.consecutive_misses = 0
+            # Always reset OFF on HA startup/restart.
+            self.state.is_detected = False
+            self._cancel_hold_timer()
 
-        if self.coordinator.is_coexist:
-            self.state.status = "error_coexist"
-            _LOGGER.warning(
-                "Local motion detection requires Owner mode (disabled in Keep-App mode)"
+            if self.coordinator.is_coexist:
+                self.state.status = "error_coexist"
+                _LOGGER.warning(
+                    "Local motion detection requires Owner mode (disabled in Keep-App mode)"
+                )
+                self._notify()
+                return
+
+            self.state.status = "starting"
+            token = self._get_or_create_token()
+            try:
+                endpoint = await async_register_event_endpoint(
+                    self.hass,
+                    entry_id=self.entry.entry_id,
+                    token=token,
+                    sidecar_port=self.event_port,
+                    expected_host=self.coordinator.creds.host,
+                    strict_peer=self.strict_peer,
+                    on_event=self.handle_event,
+                )
+            except OSError as err:
+                self.state.status = "error_sidecar_bind"
+                _LOGGER.error(
+                    "Failed to bind plain-HTTP event sidecar on port %d: %s",
+                    self.event_port,
+                    err,
+                )
+                self._notify()
+                return
+
+            self._endpoint = endpoint
+            try:
+                push_url = self._build_current_url(token, endpoint.port)
+            except (OSError, ValueError) as err:
+                self.state.status = "error_url_too_long"
+                _LOGGER.error("Local motion detection disabled: %s", err)
+                await self._unregister_endpoint()
+                self._notify()
+                return
+
+            bus = getattr(self.hass, "bus", None)
+            if bus is not None and self._stop_unsub is None:
+                async def _async_on_ha_stop(_event: Any) -> None:
+                    self._stop_unsub = None
+                    await self.async_stop()
+
+                self._stop_unsub = bus.async_listen_once(
+                    EVENT_HOMEASSISTANT_STOP, _async_on_ha_stop
+                )
+
+            await self._async_initial_setup(push_url)
+
+            if self._stopped or self.state.status in (
+                "error_empty_push_server",
+                "error_url_too_long",
+            ):
+                return
+
+            self._prev_available = bool(self.coordinator.last_update_success)
+            self._health_task = self.hass.async_create_background_task(
+                self._async_health_loop(),
+                name=f"okam_local_detection_{self.entry.entry_id}",
             )
-            self._notify()
-            return
-
-        self.state.status = "starting"
-        token = self._get_or_create_token()
-        try:
-            endpoint = await async_register_event_endpoint(
-                self.hass,
-                entry_id=self.entry.entry_id,
-                token=token,
-                sidecar_port=self.event_port,
-                expected_host=self.coordinator.creds.host,
-                strict_peer=self.strict_peer,
-                on_event=self.handle_event,
-            )
-        except OSError as err:
-            self.state.status = "error_sidecar_bind"
-            _LOGGER.error(
-                "Failed to bind plain-HTTP event sidecar on port %d: %s",
-                self.event_port,
-                err,
-            )
-            self._notify()
-            return
-
-        self._endpoint = endpoint
-        try:
-            push_url = self._build_current_url(token, endpoint.port)
-        except (OSError, ValueError) as err:
-            self.state.status = "error_url_too_long"
-            _LOGGER.error("Local motion detection disabled: %s", err)
-            await self._unregister_endpoint()
-            self._notify()
-            return
-
-        await self._async_initial_setup(push_url)
-
-        if self._stopped or self.state.status in (
-            "error_empty_push_server",
-            "error_url_too_long",
-        ):
-            return
-
-        self._prev_available = bool(self.coordinator.last_update_success)
-        self._health_task = self.hass.async_create_background_task(
-            self._async_health_loop(),
-            name=f"okam_local_detection_{self.entry.entry_id}",
-        )
 
     async def _unregister_endpoint(self) -> None:
         if self._endpoint is not None:
@@ -354,11 +393,19 @@ class LocalDetectionManager:
             self._endpoint = None
             await ep.async_unregister()
 
-    async def async_stop(self) -> None:
-        """Stop timers, health task, and endpoint (normal unload/HA shutdown)."""
+    async def _async_stop_locked(self) -> None:
+        """Stop timers, health task, and endpoint. Caller must hold _lifecycle_lock."""
         self._stopped = True
+        unsub = self._stop_unsub
+        self._stop_unsub = None
+        if unsub is not None:
+            unsub()
         if self._reconnect_task is not None:
             self._reconnect_task.cancel()
+            try:
+                await self._reconnect_task
+            except asyncio.CancelledError:
+                pass
             self._reconnect_task = None
         if self._health_task is not None:
             self._health_task.cancel()
@@ -369,28 +416,38 @@ class LocalDetectionManager:
             self._health_task = None
         self._cancel_hold_timer()
         self.state.is_detected = False
+        self._last_image_bytes = None
+        self._last_image_updated = None
         await self._unregister_endpoint()
         self._notify()
 
+    async def async_stop(self) -> None:
+        """Stop timers, health task, and endpoint (normal unload/HA shutdown)."""
+        async with self._lifecycle_lock:
+            await self._async_stop_locked()
+
     async def async_uninstall(self) -> None:
         """Clean uninstall: remove `/tmp/push.ini`, restore saved baseline, delete token."""
-        await self.async_stop()
-        baseline = self.entry.data.get(CONF_DETECTION_BASELINE)
-        if not self.coordinator.is_coexist:
-            try:
-                await self.coordinator.async_call(
-                    lambda client, session: self._uninstall_sync(client, session, baseline)
-                )
-            except (OkamError, OSError) as err:
-                _LOGGER.warning(
-                    "Camera offline during local detection uninstall (%s); "
-                    "/tmp/push.ini clears automatically on next camera reboot",
-                    err,
-                )
-        self._clear_persisted_state()
-        self._delete_repair_issue()
-        self.state.status = "disabled"
-        self._notify()
+        async with self._lifecycle_lock:
+            await self._async_stop_locked()
+            baseline = self.entry.data.get(CONF_DETECTION_BASELINE)
+            if not self.coordinator.is_coexist:
+                try:
+                    await self.coordinator.async_call(
+                        lambda client, session: self._uninstall_sync(
+                            client, session, baseline
+                        )
+                    )
+                except (OkamError, OSError) as err:
+                    _LOGGER.warning(
+                        "Camera offline during local detection uninstall (%s); "
+                        "/tmp/push.ini clears automatically on next camera reboot",
+                        err,
+                    )
+            self._clear_persisted_state()
+            self._delete_repair_issue()
+            self.state.status = "disabled"
+            self._notify()
 
     def _uninstall_sync(
         self, client, session, baseline: dict[str, Any] | None
@@ -410,6 +467,15 @@ class LocalDetectionManager:
             _LOGGER.info(
                 "Restored saved push plan baseline (enable=%d)", saved_enable
             )
+        if (
+            isinstance(baseline, dict)
+            and "motion_armed" in baseline
+            and int(baseline["motion_armed"]) == 0
+        ):
+            client.motion_arming(session, False)
+            if hasattr(self.coordinator.data, "motion_armed"):
+                self.coordinator.data.motion_armed = "0"
+            _LOGGER.info("Restored saved motion_armed baseline (0)")
 
     # -- setup & baseline capture --------------------------------------------
 
@@ -485,7 +551,9 @@ class LocalDetectionManager:
             )
 
     async def _async_capture_baseline(self) -> dict[str, int] | None:
-        raw_armed = self.coordinator.data.status.get("alarm_motion_armed", "0")
+        raw_armed = getattr(self.coordinator.data, "motion_armed", None)
+        if raw_armed is None:
+            raw_armed = self.coordinator.data.status.get("alarm_motion_armed", "0")
         try:
             motion_armed = int(raw_armed)
         except (TypeError, ValueError):
@@ -537,6 +605,10 @@ class LocalDetectionManager:
             client.set_push_plan(
                 session, PUSH_PLAN_ENABLE_HUMANOID, PUSH_PLAN1_ALL_DAY
             )
+            if getattr(self.coordinator.data, "motion_armed", None) != "1":
+                client.motion_arming(session, True)
+                if hasattr(self.coordinator.data, "motion_armed"):
+                    self.coordinator.data.motion_armed = "1"
         return res
 
     # -- coordinator reconnect hook ------------------------------------------

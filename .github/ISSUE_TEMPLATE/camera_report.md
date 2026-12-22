@@ -18,11 +18,11 @@ labels: compatibility
 - [ ] Local adoption (without app)
 - [ ] Spotlight / brightness
 - [ ] Siren
-- [ ] PTZ (move, stop, center, patrols, presets)
-- [ ] IR-cut / Night mode
-- [ ] Humanoid tracking / Motion alarm switch
+- [ ] PTZ (move, stop, center camera, patrols, presets)
+- [ ] Night vision / Night light mode
+- [ ] Person tracking / Motion detection switch
 - [ ] RTSP / Camera stream
-- [ ] Diagnostic sensors (CPU, memory, users)
+- [ ] Diagnostic sensors (CPU, memory, active connections)
 
 ## Notes / quirks
 

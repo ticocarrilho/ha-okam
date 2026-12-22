@@ -113,16 +113,13 @@ class OkamSession:
                     return self
             raise OkamError(f"no discovery response from {self.creds.host}")
         except OkamError:
-            self.sock.close()
-            self.sock = None
+            self.__exit__()
             raise
         except OSError as err:
-            self.sock.close()
-            self.sock = None
+            self.__exit__()
             raise OkamError(f"cannot reach {self.creds.host}: {err}") from err
         except Exception:
-            self.sock.close()
-            self.sock = None
+            self.__exit__()
             raise
 
     def _authenticate_eye4(self) -> None:
@@ -149,8 +146,17 @@ class OkamSession:
             self._hlp2p = None
             return
         if self.sock:
+            if self.peer is not None:
+                try:
+                    self.sock.sendto(
+                        self.cipher.encrypt(b"\xf1\xf0\x00\x00"),
+                        self.peer,
+                    )
+                except OSError:
+                    pass
             self.sock.close()
             self.sock = None
+            self.peer = None
 
     def _send_control(self, request: bytes, seq: int) -> None:
         if self.sock is None or self.peer is None:

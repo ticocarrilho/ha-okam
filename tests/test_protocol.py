@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -117,10 +118,12 @@ class TestOkamClientCommands(unittest.TestCase):
         self.assertEqual(path, "trans_cmd_string.cgi")
         self.assertEqual(dict(params)["cmd"], "2101")
         self.assertEqual(dict(params)["command"], "1")
+        self.assertEqual(self.session.request.call_args.kwargs["expect"], "2101")
 
         self.client.telnet(self.session, False)
         _, params = self.session.request.call_args.args
         self.assertEqual(dict(params)["command"], "2")
+        self.assertEqual(self.session.request.call_args.kwargs["expect"], "2101")
 
     def test_set_datetime_command(self) -> None:
         self.client.set_datetime(
@@ -179,6 +182,66 @@ class TestOkamClientCommands(unittest.TestCase):
         _, params = self.session.request.call_args.args
         p = dict(params)
         self.assertEqual((p["cmd"], p["command"], p["bHumanoidFrame"]), ("2126", "0", "1"))
+
+    def test_ir_cut_mode_and_legacy_wrapper(self) -> None:
+        for mode in (0, 1, 2):
+            self.session.request.reset_mock()
+            self.client.ir_cut_mode(self.session, mode)
+            path, params = self.session.request.call_args.args
+            self.assertEqual(path, "camera_control.cgi")
+            p = dict(params)
+            self.assertEqual((p["param"], p["value"]), ("14", str(mode)))
+
+        for bad in (-1, 3, 99):
+            with self.assertRaises(ValueError):
+                self.client.ir_cut_mode(self.session, bad)
+
+        self.session.request.reset_mock()
+        self.client.ir_cut(self.session, True)
+        path, params = self.session.request.call_args.args
+        self.assertEqual(path, "camera_control.cgi")
+        p = dict(params)
+        self.assertEqual((p["param"], p["value"]), ("14", "1"))
+
+        self.session.request.reset_mock()
+        self.client.ir_cut(self.session, False)
+        path, params = self.session.request.call_args.args
+        self.assertEqual(path, "camera_control.cgi")
+        p = dict(params)
+        self.assertEqual((p["param"], p["value"]), ("14", "0"))
+
+    def test_motion_armed_status_reads_only_flag_and_discards_secrets(self) -> None:
+        self.session.request.return_value = (
+            'result= 0;\n'
+            'var wpa_psk="super_secret_wifi";\n'
+            'var WebPwd="secret_rtsp";\n'
+            'var alarm_motion_armed=1;\n'
+        )
+        self.assertEqual(self.client.motion_armed_status(self.session), "1")
+        path, params = self.session.request.call_args.args
+        self.assertEqual(path, "get_params.cgi")
+        self.assertEqual(
+            self.session.request.call_args.kwargs["expect"], "alarm_motion_armed"
+        )
+        self.assertNotIn("wpa_psk", dict(params))
+
+        self.session.request.return_value = "var alarm_motion_armed=0;\n"
+        self.assertEqual(self.client.motion_armed_status(self.session), "0")
+
+        self.session.request.return_value = "var alarm_motion_armed=9;\n"
+        self.assertIsNone(self.client.motion_armed_status(self.session))
+
+        self.session.request.return_value = 'var wpa_psk="secret";\n'
+        self.assertIsNone(self.client.motion_armed_status(self.session))
+
+    def test_device_status_alarm_armed_fallback(self) -> None:
+        from okam.commands import DeviceStatus
+
+        self.assertTrue(DeviceStatus({"alarm_motion_armed": "1", "alarm_status": "0"}).alarm_armed)
+        self.assertFalse(DeviceStatus({"alarm_motion_armed": "0", "alarm_status": "1"}).alarm_armed)
+        self.assertTrue(DeviceStatus({"alarm_status": "1"}).alarm_armed)
+        self.assertFalse(DeviceStatus({"alarm_status": "0"}).alarm_armed)
+        self.assertFalse(DeviceStatus({}).alarm_armed)
 
 
 class TestAdopt(unittest.TestCase):
@@ -408,6 +471,162 @@ class TestValidationAndResilience(unittest.TestCase):
             parse_subnet_cidr("10.0.0.0/16")
         with self.assertRaises(ValueError):
             parse_subnet_cidr("not-a-subnet")
+
+
+class TestOkamSessionReliability(unittest.TestCase):
+    def _make_data_frame(self, cipher: P2PCipher, seq: int, body: bytes) -> bytes:
+        inner = (
+            b"\xd1\x00"
+            + seq.to_bytes(2, "big")
+            + b"\x01\x0a\x00\x00"
+            + len(body).to_bytes(4, "little")
+            + body
+        )
+        frame = b"\xf1\xd0" + len(inner).to_bytes(2, "big") + inner
+        return cipher.encrypt(frame)
+
+    def test_exit_sends_msg_close_before_closing_socket(self) -> None:
+        from okam.session import OkamSession
+
+        creds = Credentials(host="192.0.2.10", owner_password="pw", user_id="1")
+        session = OkamSession(creds)
+        events: list[tuple] = []
+        fake_sock = MagicMock()
+        fake_sock.sendto.side_effect = lambda data, addr: events.append(("sendto", data, addr))
+        fake_sock.close.side_effect = lambda: events.append(("close",))
+        session.sock = fake_sock
+        session.peer = ("192.0.2.10", 40000)
+
+        session.__exit__(None, None, None)
+
+        self.assertEqual(len(events), 2)
+        self.assertEqual(events[0][0], "sendto")
+        self.assertEqual(events[0][1], session.cipher.encrypt(b"\xf1\xf0\x00\x00"))
+        self.assertEqual(events[0][2], ("192.0.2.10", 40000))
+        self.assertEqual(events[1], ("close",))
+        self.assertIsNone(session.sock)
+        self.assertIsNone(session.peer)
+
+    def test_exit_handles_none_peer_and_sendto_oserror(self) -> None:
+        from okam.session import OkamSession
+
+        creds = Credentials(host="192.0.2.10", owner_password="pw", user_id="1")
+
+        # peer is None: does not send, still closes
+        session = OkamSession(creds)
+        fake_sock = MagicMock()
+        session.sock = fake_sock
+        session.peer = None
+        session.__exit__(None, None, None)
+        fake_sock.sendto.assert_not_called()
+        fake_sock.close.assert_called_once()
+        self.assertIsNone(session.sock)
+        self.assertIsNone(session.peer)
+
+        # sendto raises OSError: swallowed, still closes and clears peer
+        session2 = OkamSession(creds)
+        fake_sock2 = MagicMock()
+        fake_sock2.sendto.side_effect = OSError("network unreachable")
+        session2.sock = fake_sock2
+        session2.peer = ("192.0.2.10", 40000)
+        session2.__exit__(None, None, None)
+        fake_sock2.sendto.assert_called_once()
+        fake_sock2.close.assert_called_once()
+        self.assertIsNone(session2.sock)
+        self.assertIsNone(session2.peer)
+
+    def test_request_once_ignores_stale_eye4_auth_frame_when_expecting_2101(self) -> None:
+        from okam.session import OkamError, OkamSession, SessionConfig
+
+        creds = Credentials(host="192.0.2.10", owner_password="pw", user_id="1")
+        session = OkamSession(creds, SessionConfig(request_timeout=0.3, grace_window=0.05))
+        peer = ("192.0.2.10", 40000)
+        stale_frame = self._make_data_frame(session.cipher, 0, b"result= 0;\r\neye4_auth=1;\r\n")
+        target_frame = self._make_data_frame(session.cipher, 1, b"var cmd=2101;\r\nresult= 0;\r\n")
+
+        # First recvfrom drains stale queue (TimeoutError); then stale frame; then target; then idle.
+        queue: list[tuple[bytes, tuple[str, int]] | Exception] = [
+            TimeoutError(),
+            (stale_frame, peer),
+            (target_frame, peer),
+        ]
+
+        def _recv(_bufsize: int):
+            if queue:
+                item = queue.pop(0)
+                if isinstance(item, Exception):
+                    raise item
+                return item
+            time.sleep(0.01)
+            raise TimeoutError()
+
+        fake_sock = MagicMock()
+        fake_sock.recvfrom.side_effect = _recv
+        session.sock = fake_sock
+        session.peer = peer
+
+        body = session._request_once(
+            b"GET /trans_cmd_string.cgi?cmd=2101&command=1&",
+            expect="2101",
+            grace=0.02,
+        )
+        self.assertIn("var cmd=2101;", body)
+        self.assertIn("result= 0;", body)
+
+        # Without the 2101 frame, the stale eye4_auth frame alone is rejected.
+        stale_only_queue: list[tuple[bytes, tuple[str, int]] | Exception] = [
+            TimeoutError(),
+            (stale_frame, peer),
+        ]
+
+        def _recv_stale_only(_bufsize: int):
+            if stale_only_queue:
+                item = stale_only_queue.pop(0)
+                if isinstance(item, Exception):
+                    raise item
+                return item
+            time.sleep(0.01)
+            raise TimeoutError()
+
+        fake_sock.recvfrom.side_effect = _recv_stale_only
+        with self.assertRaisesRegex(OkamError, "2101"):
+            session._request_once(
+                b"GET /trans_cmd_string.cgi?cmd=2101&command=1&",
+                expect="2101",
+                grace=0.02,
+            )
+
+    def test_enter_sends_msg_close_when_eye4_auth_fails(self) -> None:
+        from okam.session import OkamError, OkamSession
+
+        creds = Credentials(
+            host="192.0.2.10",
+            owner_password="pw",
+            user_id="1",
+            login_token="tok",
+        )
+        session = OkamSession(creds)
+        peer = ("192.0.2.10", 40000)
+        reply = session.cipher.encrypt(b"\xf1\x41\x00\x00")
+        fake_sock = MagicMock()
+        fake_sock.recvfrom.return_value = (reply, peer)
+
+        with (
+            patch("okam.session.socket.socket", return_value=fake_sock),
+            patch.object(
+                session,
+                "_authenticate_eye4",
+                side_effect=OkamError("auth failed"),
+            ),
+        ):
+            with self.assertRaisesRegex(OkamError, "auth failed"):
+                session.__enter__()
+
+        expected_close = session.cipher.encrypt(b"\xf1\xf0\x00\x00")
+        self.assertEqual(fake_sock.sendto.call_args_list[-1].args, (expected_close, peer))
+        fake_sock.close.assert_called_once()
+        self.assertIsNone(session.sock)
+        self.assertIsNone(session.peer)
 
 
 if __name__ == "__main__":

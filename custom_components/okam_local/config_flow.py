@@ -24,7 +24,7 @@ from urllib.parse import urlparse
 import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.core import callback
-from homeassistant.data_entry_flow import FlowResult
+from homeassistant.data_entry_flow import FlowResult, section
 from homeassistant.helpers import selector
 from homeassistant.helpers.network import NoURLAvailableError, get_url
 
@@ -247,6 +247,10 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         self._new_creds: Credentials | None = None
         self._camera_name: str = "O-KAM Camera"
         self._rtsp_password: str = "888888"
+        self._is_keep_app_cloud: bool = False
+        self._local_detection: bool = False
+        self._entry_data: dict[str, Any] | None = None
+        self._entry_title: str = ""
         self._qr_image_uri: str = ""
         self._qr_fullscreen_url: str = ""
 
@@ -435,10 +439,10 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             {
                 vol.Required("mode"): vol.In(
                     {
-                        "keep_app_cloud": "Keep O-KAM app + all HA controls (1-time login)",
-                        "keep_app": "Keep O-KAM app + HA (no login - video & pan/tilt only)",
-                        "fully_local": "Go fully local (all controls, removes app)",
-                        "have_creds": "Enter local credentials manually (advanced)",
+                        "keep_app_cloud": "Keep app + all controls (1-time login)",
+                        "keep_app": "Keep app + video & PTZ (no login)",
+                        "fully_local": "Fully local (removes app)",
+                        "have_creds": "Manual credentials (advanced)",
                     }
                 )
             }
@@ -581,6 +585,7 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 else:
                     cam, creds, detected_rtsp = matched
                     self._new_creds = creds
+                    self._is_keep_app_cloud = True
                     self._camera_name = (
                         user_input.get(CONF_NAME, "").strip()
                         or cam.nickname
@@ -872,7 +877,11 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 h for h in found if h in configured
             ]
             for host in ordered:
-                state = await self.hass.async_add_executor_job(_probe_factory_state, host)
+                state, detected_tuid = await self.hass.async_add_executor_job(
+                    _probe_factory_state, host
+                )
+                if detected_tuid:
+                    self._hlp2p_uids[host] = detected_tuid
                 _LOGGER.info("qr_show probe %s -> %s", host, state)
                 if state == "unbound":
                     self._selected_host = host
@@ -925,7 +934,36 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 options=clean_options,
                 reason="reconfigured",
             )
+        if self._new_creds.user_id:
+            self._entry_data = data
+            self._entry_title = self._camera_name
+            return await self.async_step_local_motion()
         return self.async_create_entry(title=self._camera_name, data=data)
+
+    async def async_step_local_motion(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """Choose where camera motion alerts should go on initial setup."""
+        if user_input is not None:
+            self._local_detection = user_input.get("motion_alerts") == "home_assistant"
+            assert self._entry_data is not None
+            return self.async_create_entry(
+                title=self._entry_title,
+                data=self._entry_data,
+                options={CONF_LOCAL_DETECTION: self._local_detection},
+            )
+        default_dest = "o_kam_app" if self._is_keep_app_cloud else "home_assistant"
+        schema = vol.Schema(
+            {
+                vol.Required("motion_alerts", default=default_dest): vol.In(
+                    {
+                        "home_assistant": "Home Assistant",
+                        "o_kam_app": "O-KAM app",
+                    }
+                )
+            }
+        )
+        return self.async_show_form(step_id="local_motion", data_schema=schema)
 
 
 class OkamOptionsFlow(config_entries.OptionsFlow):
@@ -960,13 +998,17 @@ class OkamOptionsFlow(config_entries.OptionsFlow):
         current_strict_peer = bool(
             self._entry.options.get(CONF_EVENT_STRICT_PEER, DEFAULT_EVENT_STRICT_PEER)
         )
+        uses_https = bool(
+            getattr(getattr(self.hass, "http", None), "ssl_certificate", None)
+        )
 
         if user_input is not None:
-            g2_url = user_input.get(CONF_GO2RTC_URL, "").strip().rstrip("/")
+            adv = user_input.get("advanced") or {}
+            g2_url = adv.get(CONF_GO2RTC_URL, "").strip().rstrip("/")
             if not _validate_text_length(g2_url, MAX_URL_CHARS, allow_empty=True):
                 errors["base"] = "invalid_input"
             elif g2_url and not g2_url.startswith(("http://", "https://")):
-                errors[CONF_GO2RTC_URL] = "invalid_url"
+                errors["base"] = "invalid_url"
             else:
                 new_pwd = user_input.get(CONF_RTSP_PASSWORD, "").strip() or current
                 if not _validate_text_length(new_pwd, MAX_PASSWORD_CHARS):
@@ -982,7 +1024,7 @@ class OkamOptionsFlow(config_entries.OptionsFlow):
                         owner_password=self._entry.data[CONF_OWNER_PASSWORD],
                         user_id=self._entry.data[CONF_USER_ID],
                         login_token=(
-                            user_input.get(CONF_LOGIN_TOKEN)
+                            adv.get(CONF_LOGIN_TOKEN)
                             or current_token
                         ),
                         device_password=self._entry.data.get(
@@ -1010,52 +1052,50 @@ class OkamOptionsFlow(config_entries.OptionsFlow):
                     CONF_GO2RTC_URL: g2_url,
                 }
                 if not is_coexist:
-                    new_token = user_input.get(CONF_LOGIN_TOKEN, "").strip()
+                    new_token = adv.get(CONF_LOGIN_TOKEN, "").strip()
                     if new_token and not _validate_text_length(
                         new_token, MAX_TOKEN_CHARS
                     ):
                         errors["base"] = "invalid_input"
                     else:
                         cleaned[CONF_LOGIN_TOKEN] = new_token
-                    cleaned[CONF_LOCAL_DETECTION] = bool(
-                        user_input.get(CONF_LOCAL_DETECTION, False)
-                    )
-                    cleaned[CONF_DETECTION_HOLD_SECONDS] = int(
-                        user_input.get(
-                            CONF_DETECTION_HOLD_SECONDS, DEFAULT_DETECTION_HOLD_SECONDS
-                        )
-                    )
-                    cleaned[CONF_EVENT_PORT] = int(
-                        user_input.get(CONF_EVENT_PORT, DEFAULT_EVENT_PORT)
+                    cleaned[CONF_LOCAL_DETECTION] = current_local_det
+                    cleaned[CONF_DETECTION_HOLD_SECONDS] = current_hold
+                    cleaned[CONF_EVENT_PORT] = (
+                        int(adv.get(CONF_EVENT_PORT, current_port))
+                        if uses_https
+                        else current_port
                     )
                     cleaned[CONF_EVENT_STRICT_PEER] = bool(
-                        user_input.get(CONF_EVENT_STRICT_PEER, False)
+                        adv.get(CONF_EVENT_STRICT_PEER, current_strict_peer)
                     )
                 if not errors:
                     return self.async_create_entry(title="", data=cleaned)
 
-        fields: dict[Any, Any] = {
-            vol.Optional(CONF_RTSP_PASSWORD, default=current): _limited_text(
-                MAX_PASSWORD_CHARS, optional=True
-            ),
+        adv_fields: dict[Any, Any] = {
             vol.Optional(CONF_GO2RTC_URL, default=current_g2): _limited_text(
                 MAX_URL_CHARS, optional=True
             ),
         }
         if not is_coexist:
-            fields[vol.Optional(CONF_LOGIN_TOKEN, default=current_token)] = _limited_text(
+            adv_fields[vol.Optional(CONF_LOGIN_TOKEN, default=current_token)] = _limited_text(
                 MAX_TOKEN_CHARS, optional=True
             )
-            fields[vol.Optional(CONF_LOCAL_DETECTION, default=current_local_det)] = bool
-            fields[vol.Optional(CONF_DETECTION_HOLD_SECONDS, default=current_hold)] = (
-                vol.All(vol.Coerce(int), vol.Range(min=10, max=600))
-            )
-            fields[vol.Optional(CONF_EVENT_PORT, default=current_port)] = vol.All(
-                vol.Coerce(int), vol.Range(min=1024, max=65535)
-            )
-            fields[vol.Optional(CONF_EVENT_STRICT_PEER, default=current_strict_peer)] = (
+            if uses_https:
+                adv_fields[vol.Optional(CONF_EVENT_PORT, default=current_port)] = vol.All(
+                    vol.Coerce(int), vol.Range(min=1024, max=65535)
+                )
+            adv_fields[vol.Optional(CONF_EVENT_STRICT_PEER, default=current_strict_peer)] = (
                 bool
             )
+        fields: dict[Any, Any] = {
+            vol.Optional(CONF_RTSP_PASSWORD, default=current): _limited_text(
+                MAX_PASSWORD_CHARS, optional=True
+            ),
+            vol.Required("advanced"): section(
+                vol.Schema(adv_fields), {"collapsed": True}
+            ),
+        }
         return self.async_show_form(
             step_id="init", data_schema=vol.Schema(fields), errors=errors
         )

@@ -9,7 +9,6 @@ from homeassistant.components.binary_sensor import (
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 
-from .const import CONF_LOCAL_DETECTION, DEFAULT_LOCAL_DETECTION
 from .coordinator import OkamCoordinator
 from .entity import OkamEntity
 
@@ -17,10 +16,9 @@ from .entity import OkamEntity
 async def async_setup_entry(
     hass: HomeAssistant, entry: ConfigEntry, async_add_entities
 ) -> None:
-    """Register the motion binary sensor only for non-coexist opt-in entries."""
+    """Register the motion binary sensor for Owner-mode entries."""
     coordinator: OkamCoordinator = entry.runtime_data
-    enabled = bool(entry.options.get(CONF_LOCAL_DETECTION, DEFAULT_LOCAL_DETECTION))
-    if coordinator.is_coexist or not enabled:
+    if coordinator.is_coexist:
         return
     async_add_entities([OkamMotionBinarySensor(coordinator, entry.entry_id)])
 

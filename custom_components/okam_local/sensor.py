@@ -21,7 +21,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
     sensors: list[SensorEntity] = [
         OkamSensor(coordinator, entry.entry_id, "cpu", "CPU load", "sys_cpu", "%", "mdi:cpu-64-bit"),
         OkamSensor(coordinator, entry.entry_id, "mem", "Memory used", "sys_mem_used", "%", "mdi:memory"),
-        OkamSensor(coordinator, entry.entry_id, "users", "Users", "current_users", None, "mdi:account-multiple"),
+        OkamSensor(coordinator, entry.entry_id, "users", "Active connections", "current_users", None, "mdi:account-multiple"),
     ]
     if not coordinator.is_coexist and coordinator.data.status.get("haveWifi", "1") != "0":
         sensors.append(OkamWifiSignalSensor(coordinator, entry.entry_id, "wifi_rssi"))

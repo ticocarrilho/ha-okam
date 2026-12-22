@@ -33,14 +33,14 @@
       },
       "owned_choice": {
         "title": "Camera is paired to the O-KAM app",
-        "description": "Choose how to connect this camera:\n\n- **Keep O-KAM app + all HA controls**: 1-time O-KAM login extracts local credentials once (never saved), then runs 100% locally with every control while keeping the app.\n- **Keep O-KAM app + HA (no login)**: live video and pan/tilt only (no spotlight, siren, night mode, presets, or tracking).\n- **Go fully local**: removes cloud/app access and unlocks all controls.",
+        "description": "Choose how to connect this camera:\n\n- **Keep app + all controls (1-time login)**: signs in once to import local credentials (password never saved), then runs locally while keeping the app.\n- **Keep app + video & PTZ (no login)**: live video and pan/tilt only (no spotlight, siren, night vision, presets, or tracking).\n- **Fully local (removes app)**: removes cloud/app access and unlocks all controls.\n- **Manual credentials (advanced)**: enter existing local credentials.",
         "data": {
           "mode": "Setup mode"
         }
       },
       "keep_app_cloud": {
         "title": "1-time O-KAM login (full local controls)",
-        "description": "Sign in to O-KAM **once** to import local credentials for **{host}**.\n\n- Your O-KAM password is **never saved**.\n- Home Assistant automatically detects or enables live video (RTSP/ONVIF).\n- After setup, everything runs 100% locally while the O-KAM app keeps working.",
+        "description": "Sign in to O-KAM **once** to import local credentials for **{host}**.\n\n- Your O-KAM password is **never saved**.\n- Home Assistant automatically enables live video and pan/tilt.\n- After setup, everything runs 100% locally while the O-KAM app keeps working.",
         "data": {
           "cloud_account": "O-KAM email or username",
           "cloud_password": "O-KAM password (used once, never saved)",
@@ -73,7 +73,7 @@
           "owner_password": "Owner password",
           "user_id": "Local account ID",
           "login_token": "Login token (optional)",
-          "vuid": "Camera serial / VUID (optional)",
+          "vuid": "Camera ID (optional)",
           "rtsp_password": "RTSP stream password (default 888888)"
         }
       },
@@ -102,6 +102,16 @@
         "data": {
           "next_step": "Next step"
         }
+      },
+      "local_motion": {
+        "title": "Where should motion alerts go?",
+        "description": "- **Home Assistant**: sends camera motion alerts locally to Home Assistant. Choosing Home Assistant replaces O-KAM phone push alerts.\n- **O-KAM app**: keeps camera push alerts going to the O-KAM app.\n- You can change this anytime on the camera's device page.",
+        "data": {
+          "motion_alerts": "Motion alerts"
+        },
+        "data_description": {
+          "motion_alerts": "Choosing Home Assistant replaces O-KAM phone push alerts."
+        }
       }
     },
     "error": {
@@ -113,7 +123,7 @@
       "still_owned": "The camera is still paired to the O-KAM app. Tap Delete Device in the app, wait ~15 seconds, and try again.",
       "invalid_ssid": "Enter a valid WiFi network name.",
       "invalid_url": "Enter a full URL starting with http:// or https:// (or leave blank).",
-      "qr_not_found_yet": "Camera not found on the network yet. Wait ~15s after 'Wireless connected' and retry, or check that you used 2.4 GHz WiFi. On Docker/VLANs, pick 'Enter camera IP manually' above.",
+      "qr_not_found_yet": "Camera not found on the network yet. Wait ~15s after 'Wireless connected' and retry, or check that you used 2.4 GHz WiFi. On Docker/VLANs, pick 'Enter camera IP manually' in Next step.",
       "cloud_user_not_found": "No O-KAM account found with that email or username.",
       "cloud_auth_failed": "Wrong O-KAM password (or temporary login lock after repeated failures - wait a few minutes before retrying).",
       "cloud_connect_failed": "Could not reach the O-KAM cloud service. Check Home Assistant's internet connection and try again.",
@@ -132,24 +142,29 @@
     "step": {
       "init": {
         "title": "Configure O-KAM camera",
-        "description": "Leave **External go2rtc URL** blank to use Home Assistant's built-in video stream. Saving reloads the camera automatically.\n\n**Local motion detection (Full Local mode only, opt-in):**\n- Uses temporary telnet cycles at setup and repair (closed right after).\n- May send one cloud probe push after a camera reboot before repair.\n- Camera enforces a 30s alert lockout (extendable up to 300s).\n- Motion trigger only: no guarantee for a stationary person.\n- If Home Assistant uses HTTPS, a plain-HTTP sidecar listens on the event port below.",
+        "description": "Update the camera's video password, or open **Advanced** for stream and connection settings. In owner-login setups, change **Motion alerts** and **Motion hold time** directly on the camera's device page.",
         "data": {
-          "rtsp_password": "RTSP / local password",
-          "go2rtc_url": "External go2rtc URL",
-          "login_token": "Login token",
-          "local_detection": "Enable local motion detection (experimental)",
-          "detection_hold_seconds": "Motion hold time (seconds)",
-          "event_port": "Event receiver port (HTTPS fallback)",
-          "event_strict_peer": "Require matching camera IP"
+          "rtsp_password": "Video password"
         },
         "data_description": {
-          "rtsp_password": "Password for live video (usually 888888, or the local password you set in the O-KAM app).",
-          "go2rtc_url": "Optional (e.g. http://127.0.0.1:1984). Leave blank to use HA's built-in stream.",
-          "login_token": "Advanced - filled automatically during setup. Leave unchanged unless restoring.",
-          "local_detection": "Off by default. Installs temporary /tmp/push.ini and checks health automatically.",
-          "detection_hold_seconds": "How long Motion stays ON after an event (10-600s, default 60s). New alerts extend it.",
-          "event_port": "Used only when Home Assistant runs HTTPS (default 3002; camera cannot speak TLS).",
-          "event_strict_peer": "Optional hardening. Leave off if Docker NAT rewrites the camera source IP."
+          "rtsp_password": "Password for live video (usually 888888, or the local password set in the O-KAM app)."
+        },
+        "sections": {
+          "advanced": {
+            "name": "Advanced",
+            "data": {
+              "go2rtc_url": "External go2rtc URL",
+              "login_token": "Login token",
+              "event_port": "Event receiver port (HTTPS fallback)",
+              "event_strict_peer": "Require matching camera IP"
+            },
+            "data_description": {
+              "go2rtc_url": "Optional (for example http://127.0.0.1:1984). Leave blank to use Home Assistant's built-in stream.",
+              "login_token": "Filled automatically during setup. Leave unchanged unless restoring.",
+              "event_port": "Used only when Home Assistant runs HTTPS (default 3002; camera cannot use TLS).",
+              "event_strict_peer": "Optional hardening. Leave off if Docker NAT rewrites the camera source IP."
+            }
+          }
         }
       }
     },
@@ -160,6 +175,35 @@
       "local_detection_owner_only": "Local motion detection requires Full Local mode (not available in Keep O-KAM App mode)."
     }
   },
+  "entity": {
+    "select": {
+      "day_night_mode": {
+        "name": "Night vision",
+        "state": {
+          "auto": "Auto",
+          "always_day": "Off (always day)",
+          "always_night": "On (always night)"
+        }
+      },
+      "night_mode": {
+        "name": "Night light mode",
+        "state": {
+          "infrared": "Infrared (B&W)",
+          "white_led": "White LED (full color)",
+          "smart": "Smart (LED on motion)"
+        }
+      },
+      "flip_mode": {
+        "name": "Image rotation",
+        "state": {
+          "normal": "Normal",
+          "vertical_flip": "Flip vertically",
+          "horizontal_mirror": "Mirror horizontally",
+          "flip_mirror": "Flip & mirror"
+        }
+      }
+    }
+  },
   "issues": {
     "go2rtc_recommended": {
       "title": "O-KAM camera: could not reach configured go2rtc URL",
@@ -167,7 +211,7 @@
     },
     "local_detection_repair_failed": {
       "title": "O-KAM camera: local motion detection repair failed",
-      "description": "Home Assistant failed 3 consecutive times to restore /tmp/push.ini on the camera. Check that the camera is online, reachable on your LAN, and has a valid push server config."
+      "description": "Home Assistant failed 3 consecutive times to restore local motion alerts on the camera. Check that the camera is online and reachable on your local network."
     }
   }
 }

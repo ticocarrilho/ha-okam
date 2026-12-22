@@ -13,6 +13,7 @@ import logging
 import threading
 import time
 from dataclasses import dataclass, field
+from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
@@ -81,6 +82,41 @@ class OkamCoordinator(DataUpdateCoordinator[OkamData]):
         self.go2rtc_enabled = False
         self.platforms: list = []
         self.detection_manager = None
+        self._suppress_reload_count: int = 0
+
+    def update_entry_without_reload(
+        self,
+        *,
+        data: dict[str, Any] | None = None,
+        options: dict[str, Any] | None = None,
+    ) -> None:
+        """Persist entry data/options without triggering the entry reload listener."""
+        kwargs: dict[str, Any] = {}
+        if data is not None:
+            kwargs["data"] = data
+        if options is not None:
+            kwargs["options"] = options
+        if not kwargs:
+            return
+        self._suppress_reload_count += 1
+        changed = self.hass.config_entries.async_update_entry(
+            self.config_entry, **kwargs
+        )
+        if changed is False:
+            self._suppress_reload_count = max(0, self._suppress_reload_count - 1)
+
+    async def async_update_options_without_reload(self, updates: dict[str, Any]) -> None:
+        """Persist option updates without triggering the entry reload listener."""
+        new_options = dict(self.config_entry.options)
+        new_options.update(updates)
+        self.update_entry_without_reload(options=new_options)
+
+    def consume_suppress_reload(self) -> bool:
+        """Atomically decrement and consume one pending reload suppression."""
+        if self._suppress_reload_count > 0:
+            self._suppress_reload_count -= 1
+            return True
+        return False
 
     @property
     def is_coexist(self) -> bool:
@@ -131,6 +167,7 @@ class OkamCoordinator(DataUpdateCoordinator[OkamData]):
             data.tracking_enable = self.data.tracking_enable
             data.hide_led_disable = self.data.hide_led_disable
             data.humanoid_frame = self.data.humanoid_frame
+            data.motion_armed = self.data.motion_armed
             data.wifi_rssi = self.data.wifi_rssi
             data.osd = self.data.osd
             if self.is_coexist and self._heavy:
@@ -171,6 +208,11 @@ class OkamCoordinator(DataUpdateCoordinator[OkamData]):
                 lambda client, s: client.pd_config_status(s)).get("bHumanoidFrame", "0")
         except OkamError:
             pass
+        try:
+            armed = self._call(lambda client, s: client.motion_armed_status(s))
+            data.motion_armed = armed if armed is not None else self.data.motion_armed
+        except OkamError:
+            data.motion_armed = self.data.motion_armed
         if data.status.get("haveWifi") != "0":
             try:
                 rssi = self._call(lambda client, s: client.wifi_rssi(s))
@@ -199,7 +241,6 @@ class OkamCoordinator(DataUpdateCoordinator[OkamData]):
             self._fill_poll(data)
         data.ircut = data.camera_params.get("ircut", "0")
         data.night_mode = data.camera_params.get("night_vision_mode", "0")
-        data.motion_armed = data.status.get("alarm_motion_armed", "0")
         # adaptive polling: while the siren is sounding, poll fast so the
         # switch flips promptly when the camera auto-stops it (~10s, vendor
         # firmware). Otherwise normal 30s cadence.

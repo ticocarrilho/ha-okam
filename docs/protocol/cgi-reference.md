@@ -105,7 +105,7 @@ code are distributed. Everything below was verified live against real devices un
 |---|---|---|
 | 5 | flip / mirror | `0` normal, `1` vertical flip, `2` horizontal mirror, `3` both (readback `flip`, verified 2026-12-16) |
 | 10 | OSD timestamp | `0` off, `1` on (readback `OSDEnable`, verified 2026-12-16) |
-| 14 | IR-cut | 0 off, 1 on (readback `ircut`) |
+| 14 | IR-cut / day-night mode | `0` day (IR off), `1` auto, `2` night (IR on) (readback `ircut`, verified 2026-12-21 on `ZH161.8.53.31`) |
 | 24 / 25 | mic / speaker volume | 0-31 (readback `involume`/`outvolume`) |
 | 33 | night mode | 0 B&W, 1 full-color, 2 smart (readback `night_vision_mode`) |
 
@@ -129,6 +129,7 @@ Stream params through this CGI are inert on `ZH161.8.53.31` (live-verified 2026-
 ## camera_control.cgi synthetic push probe & `/tmp/push.ini` multipart shapes (verified on `ZH161.8.53.31` 2026-12-18/19)
 
 - **Override file:** `/tmp/push.ini` (volatile tmpfs, cleared on reboot) containing `http://<host>:<port>\n` (plain ASCII, single LF, post-chop `11..127` chars / raw `12..128`) redirects the camera's push worker to the LAN receiver; without it, uploads go to the vendor cloud. Guarded telnet install (sha256-verified, port 23 closed afterward), probe delivery, and natural `action=41` reception were re-verified on `ZH161.8.53.31` on 2026-12-19.
+- **Natural `action=41` and `motion_armed` observation (2026-12-21, `ZH161.8.53.31`):** natural `action=41` remained silent while `motion_armed=0`, then fired 7 s after setting `motion_armed=1` (with `alarm_audio=0` and `enable=5` latched). See [research/alarms-and-recording.md](research/alarms-and-recording.md) for the open controlled re-test.
 - **Synthetic probe:** `camera_control.cgi?param=102&value=1&idflag=8103&type=10&sensor=0&` enqueues a synthetic push upload (`action=40`, measured `+1.47s` on a plain-HTTP receiver answering `100 Continue`). Bypasses the IVS `enable==5` producer gate, so it tests transport only (not natural motion).
 - **Synthetic humanoid trigger:** `set_debug_alarm.cgi?type=2&` (verified 2026-12-19 with `enable=5` latched) produced `action=41` + JPEG (`6,749 B` file part, ~1s).
 - **Dual multipart POST shapes** (same binary; switched by `IsNvrClient()`):
@@ -140,6 +141,11 @@ Stream params through this CGI are inert on `ZH161.8.53.31` (live-verified 2026-
 
 `set_alarm.cgi?motion_armed=<0|1>&motion_sensitivity=<level>` - readback via get_params
 (`alarm_motion_armed`, `alarm_motion_sensitivity`). Foscam-style extras documented by vendor.
+
+**`get_status.cgi` omits `alarm_motion_armed` (live-verified on `ZH161.8.53.31`, 2026-12-21).**
+
+- `get_status.cgi` emits only `alarm_status` and `support_motionArea` (never `alarm_motion_armed`).
+- Reading back `alarm_motion_armed` therefore requires `get_params.cgi` (extract only `alarm_motion_armed` and discard all other keys because `get_params.cgi` also returns `wpa_psk` and `WebPwd`).
 
 **No pollable alarm/motion state readback on `ZH161.8.53.31` (live-verified 2026-12-18).**
 

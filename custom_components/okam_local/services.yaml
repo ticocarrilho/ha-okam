@@ -109,7 +109,7 @@ patrol:
         boolean:
 
 center:
-  name: Center / calibrate
+  name: Center camera
   description: Run the camera's centering/calibration routine.
   target:
     entity:
@@ -140,7 +140,7 @@ set_osd:
         boolean:
     text_position:
       name: Text position
-      description: Screen corner index (0-3) for the custom text overlay.
+      description: Screen corner index (0-3) for the custom text overlay. Corner numbering varies by model and resolution.
       selector:
         number:
           min: 0
@@ -148,7 +148,7 @@ set_osd:
           step: 1
     date_position:
       name: Date position
-      description: Screen corner index (0-3) for the date/time overlay.
+      description: Screen corner index (0-3) for the date/time overlay. Corner numbering varies by model and resolution.
       selector:
         number:
           min: 0

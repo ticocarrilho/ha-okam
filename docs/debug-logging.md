@@ -34,7 +34,7 @@ logger:
 3. Go to **Settings -> System -> Logs** and search for `okam`.
 
 You will see one line per poll with every state value the camera reported
-(light, brightness, IR-cut, night mode, tracking, motion alarm, siren, CPU),
+(light, brightness, night vision, night light mode, person tracking, motion detection, siren, CPU),
 plus any command-side effects logged at the same level.
 
 > **Before sharing logs in an issue**: mask or remove your camera VUID, passwords, and tokens.
