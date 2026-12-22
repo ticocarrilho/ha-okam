@@ -201,6 +201,23 @@
           "horizontal_mirror": "Mirror horizontally",
           "flip_mirror": "Flip & mirror"
         }
+      },
+      "anti_flicker": {
+        "name": "Anti-flicker",
+        "state": {
+          "auto": "Auto",
+          "50_hz": "50 Hz",
+          "60_hz": "60 Hz"
+        }
+      },
+      "humanoid_sensitivity": {
+        "name": "Person sensitivity",
+        "state": {
+          "level_0": "Level 0",
+          "level_1": "Level 1",
+          "level_2": "Level 2",
+          "level_3": "Level 3"
+        }
       }
     }
   },

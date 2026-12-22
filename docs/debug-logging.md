@@ -3,7 +3,8 @@
 ## Download pre-sanitized diagnostics (best for bug reports)
 
 Home Assistant can export a snapshot of your camera's state, firmware fields, and integration
-settings with **all passwords, tokens, VUIDs, and IPs automatically redacted**:
+settings with **all passwords, tokens, VUIDs, and IPs automatically redacted** (the WiFi network
+name `wifi_ssid` is kept to help diagnose WiFi issues; remove it before sharing if you prefer):
 
 1. Go to **Settings -> Devices & services -> O-KAM Local**.
 2. Open your camera device (or click `...` on the integration entry) and choose **Download diagnostics**.

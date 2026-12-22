@@ -47,7 +47,6 @@ TO_REDACT: set[str] = {
     "dns1",
     "dns2",
     "ssid",
-    "wifi_ssid",
     "wpa_psk",
     "wifi_wpa_psk",
     "pwd",
@@ -95,6 +94,7 @@ async def async_get_config_entry_diagnostics(
             "tracking_enable": data.tracking_enable,
             "motion_armed": data.motion_armed,
             "siren_status": data.siren_status,
+            "wifi_ssid": data.wifi_ssid,
         },
         "local_detection": (
             {

@@ -86,7 +86,7 @@ code are distributed. Everything below was verified live against real devices un
 | 22/23 | guard cruise on/off | 25 | calibrate/center |
 | 26/27 | vertical patrol on/off | 28/29 | horizontal patrol on/off |
 | 30/31 | preset 1 set/goto | 32/33 ... 38/39 | presets 2-5 set/goto (firmware supports 16 slots: `30..61`) |
-| 62-66 | delete presets 1-5 (`62..77` for 16 slots) | 84 | rate zoom (`&param=<1..max>`, unverified) |
+| 62-66 | delete presets 1-5 (`62..77` for 16 slots) | 84 | no-op on `ZH161.8.53.31` (static jump-table decode, unverified live; see [research](research/control-and-params.md)) |
 
 - `onestep` is strictly required by `CgiDecoderControl` (`0x4157f8`); omitting it silently skips
   `SendMotoCmd` while returning `ok`. `onestep=0`: continuous until stop; `onestep=1`: single step.
@@ -103,7 +103,11 @@ code are distributed. Everything below was verified live against real devices un
 
 | P | meaning | values |
 |---|---|---|
+| 1 | brightness | `0`-`255`, default `128` (readback `vbright`, verified 2026-12-22 on `ZH161.8.53.31`) |
+| 2 | contrast | `0`-`255`, default `128` (readback `vcontrast`, verified 2026-12-22 on `ZH161.8.53.31`) |
+| 3 | anti-flicker / environment mode | `0` Auto, `1` 50 Hz, `2` 60 Hz (readback `mode`, verified 2026-12-22 on `ZH161.8.53.31`, visual flicker check) |
 | 5 | flip / mirror | `0` normal, `1` vertical flip, `2` horizontal mirror, `3` both (readback `flip`, verified 2026-12-16) |
+| 8 | saturation | `0`-`255`, default `128` (readback `vsaturation`, verified 2026-12-22 on `ZH161.8.53.31`) |
 | 10 | OSD timestamp | `0` off, `1` on (readback `OSDEnable`, verified 2026-12-16) |
 | 14 | IR-cut / day-night mode | `0` day (IR off), `1` auto, `2` night (IR on) (readback `ircut`, verified 2026-12-21 on `ZH161.8.53.31`) |
 | 24 / 25 | mic / speaker volume | 0-31 (readback `involume`/`outvolume`) |
@@ -160,15 +164,20 @@ Stream params through this CGI are inert on `ZH161.8.53.31` (live-verified 2026-
   `current_users/max_support_users` (max 4), `preset_value` bitmask, `watch_preset`).
 - `get_camera_params.cgi` - imaging/encoder params + `ircut`, `involume/outvolume`,
   `night_vision_mode`, `OSDEnable`, `speed` (PTZ speed), `cameratype=3`.
-- `get_params.cgi` - FULL config dump (network, wifi incl. wpa_psk, alarm config, `WebPwd`,
-  users, `rtsp_auth_enable`, `port=10935` (web UI port - closed on this unit)).
+- `get_params.cgi` - FULL config dump (network, wifi incl. `wifi_ssid` and `wifi_wpa_psk` / `wpa_psk` - never expose passwords, alarm config, `WebPwd`,
+  users, `rtsp_auth_enable`, `port=10935` (web UI port - closed on this unit)). `wifi_ssid` presence verified 2026-12-22 on `ZH161.8.53.31`.
 - `get_misc.cgi` - PTZ internals: patrol rates, soft limits, `H/V_Motor_step`.
 - `set_datetime.cgi?now=<unix>&tz=<posix_offset>&ntp_enable=0&` (verified 2026-12-16) - sets
   camera clock and timezone; `ntp_enable=0` is required so the camera's NTP client does not
   immediately overwrite `now` via its built-in fallback NTP pool. Firmware note (`DateNtpThread` @ `0x4f6268`): when `ntp_enable=1`, the camera tries `time.nuri.net` -> `time.windows.com` -> `ntp.eye4.cn` -> `ntp2.eye4.cn` -> and only tries `ntp_svr` last; `ntp_enable=0` persists across reboots (`CgiSave`) and short-circuits `NtpGetTime` (`0x4f6040`).
 - `get_whiteled_value.cgi` / `set_whiteled_value.cgi?whiteled=<0-100>` - spotlight brightness.
 - `get_rtsp.cgi`, `get_onvif.cgi` / `set_onvif.cgi?onvifenable=<0|1>`, `get_pnp_server.cgi`,
-  `get_record.cgi`, `get_alarmlog.cgi`, `get_log.cgi`, `get_wifi_scan_result.cgi` (AP list+RSSI),
+  `get_record.cgi`, `get_alarmlog.cgi`, `get_log.cgi`, `get_wifi_scan_result.cgi` (AP list+RSSI;
+  verified 2026-12-22 on `ZH161.8.53.31`: returns `ap_number=0` with empty arrays and no `ap_rssi`
+  until `wifi_scan.cgi` is called once; after `wifi_scan.cgi`, whose own response already contains
+  the populated body, returns `ap_number=1`, `ap_ssid[0]`, `ap_mac[0]`, `ap_dbm0[0]`, `ap_dbm1[0]`,
+  and `ap_rssi[0]`, e.g. `-53`), `wifi_scan.cgi` (triggers scan and populates cache, verified
+  2026-12-22 on `ZH161.8.53.31`),
   `get_apwifi.cgi` (AP-fallback hotspot config, 192.168.168.1/24), `check_user.cgi`,
   `web_get_alarm_voice.cgi` (custom alarm voice slot), `set_test_audio.cgi?audioType=<N>`
   (verified 2026-12-16: `0`="reset succeeded" prompt only, `1`/`2`="use app to configure wifi",

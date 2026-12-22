@@ -27,9 +27,9 @@ firmware (`10.201.120.54`, MIPS32):
 - **`libOnvif.so` is functionally identical**: only 2 bytes differ out of 452,436 (padding / unwind
   metadata). All ONVIF handlers carry over verbatim.
 - **Minor behavior differences**:
-  - `camera_control.cgi?param=3` (anti-flicker): still unvalidated/masked to a byte on both builds,
-    but `10.201.120.54` persists it to flash via `0x482c64` + `0x434710`. Accepted enum values still
-    need a live readback test.
+  - `camera_control.cgi?param=3` (anti-flicker): masked to a byte without handler validation on
+    both builds, but `10.201.120.54` persists it to flash via `0x482c64` + `0x434710`. Enum
+    semantics (`0`=Auto, `1`=50 Hz, `2`=60 Hz) live-verified on `ZH161.8.53.31` 2026-12-22.
   - `trans_cmd_string.cgi` `cmd=2101` (telnet) and `cmd=4000` (reboot) have extra special-case
     checks on `10.201.120.54`, though `cmd=2101&command=1/2` was already live-verified working on
     `10.201.120.54` on 2026-12-16.

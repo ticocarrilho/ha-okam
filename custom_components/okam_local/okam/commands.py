@@ -1,6 +1,8 @@
 """Typed command wrappers over the session.
 
-Every method here maps to a live-verified CGI call; see docs/protocol/cgi-reference.md.
+Most methods map to live-verified CGI calls (docs/protocol/cgi-reference.md);
+person sensitivity direction remains awaiting live verification
+(docs/protocol/research/control-and-params.md).
 PTZ methods are fire-and-verify via acks; motor commands require the device
 password in the `pwd` field (Credentials.device_password), not the owner password.
 """
@@ -86,21 +88,44 @@ class OkamClient:
         return self.request(session, "get_camera_params.cgi", [],
                             expect="cameratype")
 
-    def motion_armed_status(self, session: OkamSession) -> str | None:
-        """Read only alarm_motion_armed from get_params.cgi, discarding all other keys."""
+    def motion_and_wifi_params(
+        self, session: OkamSession
+    ) -> tuple[str | None, str | None]:
+        """Read only alarm_motion_armed and wifi_ssid from get_params.cgi.
+
+        All other keys (including wifi_wpa_psk, wpa_psk, and WebPwd) are
+        discarded immediately.
+        """
         params = self.request(
             session, "get_params.cgi", [], expect="alarm_motion_armed"
         )
-        val = params.get("alarm_motion_armed")
-        return val if val in ("0", "1") else None
+        armed_raw = params.get("alarm_motion_armed")
+        armed = armed_raw if armed_raw in ("0", "1") else None
+        ssid_raw = params.get("wifi_ssid")
+        ssid = ssid_raw if ssid_raw else None
+        return armed, ssid
+
+    def motion_armed_status(self, session: OkamSession) -> str | None:
+        """Read only alarm_motion_armed from get_params.cgi, discarding all other keys."""
+        armed, _ = self.motion_and_wifi_params(session)
+        return armed
 
     def wifi_rssi(self, session: OkamSession) -> int | None:
-        """Return current WiFi RSSI in dBm from get_wifi_scan_result.cgi."""
+        """Return current WiFi RSSI in dBm from get_wifi_scan_result.cgi.
+
+        Returns None when the scan cache is empty (ap_number=0 / no ap_rssi).
+        """
         body = session.request(
-            "get_wifi_scan_result.cgi", self._base(), expect="ap_rssi"
+            "get_wifi_scan_result.cgi", self._base(), expect="result="
         )
+        if re.search(r"\bap_number\s*=\s*0\b", body):
+            return None
         match = re.search(r"ap_rssi\[0\]\s*=\s*(-?\d+)", body)
         return int(match.group(1)) if match else None
+
+    def wifi_scan(self, session: OkamSession) -> None:
+        """Trigger a WiFi AP scan (populates get_wifi_scan_result.cgi cache)."""
+        self.request(session, "wifi_scan.cgi", [], expect="result=")
 
     # -- light / siren (cmd=2109) ---------------------------------------------
 
@@ -153,6 +178,35 @@ class OkamClient:
     def osd(self, session: OkamSession, enable: bool) -> None:
         """Toggle on-screen timestamp overlay (param=10)."""
         self.request(session, "camera_control.cgi", [("param", "10"), ("value", "1" if enable else "0")])
+
+    def anti_flicker_mode(self, session: OkamSession, mode: int) -> None:
+        """Set environment/anti-flicker mode (param=3; 0=Auto, 1=50 Hz, 2=60 Hz)."""
+        if not 0 <= mode <= 2:
+            raise ValueError("anti-flicker mode must be 0..2")
+        self.request(
+            session, "camera_control.cgi", [("param", "3"), ("value", str(mode))]
+        )
+
+    def _image_param(self, session: OkamSession, param: int, value: int, label: str) -> None:
+        if not 0 <= value <= 255:
+            raise ValueError(f"{label} must be 0..255")
+        self.request(
+            session,
+            "camera_control.cgi",
+            [("param", str(param)), ("value", str(value))],
+        )
+
+    def brightness(self, session: OkamSession, value: int) -> None:
+        """Set image brightness (param=1, 0..255, firmware default 128)."""
+        self._image_param(session, 1, value, "brightness")
+
+    def contrast(self, session: OkamSession, value: int) -> None:
+        """Set image contrast (param=2, 0..255, firmware default 128)."""
+        self._image_param(session, 2, value, "contrast")
+
+    def saturation(self, session: OkamSession, value: int) -> None:
+        """Set image saturation (param=8, 0..255, firmware default 128)."""
+        self._image_param(session, 8, value, "saturation")
 
     def speaker_volume(self, session: OkamSession, level: int) -> None:
         self.request(session, "camera_control.cgi", [("param", "25"), ("value", str(level))])
@@ -314,12 +368,56 @@ class OkamClient:
             expect="hide_led_disable",
         )
 
-    def humanoid_frame(self, session: OkamSession, enable: bool) -> None:
-        """Toggle the on-stream humanoid detection bounding box (cmd=2126)."""
+    def humanoid_frame(
+        self, session: OkamSession, enable: bool, sensitive: int | None = None
+    ) -> None:
+        """Toggle the on-stream humanoid detection bounding box (cmd=2126).
+
+        When `sensitive` is None, reads `pd_config_status` in the same session
+        and includes `sensitive` in the write when present so toggling the
+        outline cannot reset the camera's stored sensitivity.
+        """
+        params: list[tuple[str, str]] = [
+            ("cmd", "2126"),
+            ("command", "0"),
+            ("bHumanoidFrame", "1" if enable else "0"),
+        ]
+        if sensitive is None:
+            current = self.pd_config_status(session)
+            current_sens = current.get("sensitive")
+            if current_sens is not None and current_sens != "":
+                params.append(("sensitive", str(current_sens)))
+        else:
+            if not 0 <= sensitive <= 3:
+                raise ValueError("humanoid sensitivity must be 0..3")
+            params.append(("sensitive", str(sensitive)))
+        self.request(session, "trans_cmd_string.cgi", params)
+
+    def humanoid_sensitivity(
+        self, session: OkamSession, level: int, frame: bool | None = None
+    ) -> None:
+        """Set person detection sensitivity (cmd=2126, 0..3).
+
+        Includes bHumanoidFrame in the same write so updating sensitivity cannot
+        silently clear the detection outline setting. When `frame` is None, the
+        current state is read from the camera in the same session first.
+        """
+        if not 0 <= level <= 3:
+            raise ValueError("humanoid sensitivity must be 0..3")
+        if frame is None:
+            current = self.pd_config_status(session)
+            frame_val = "1" if current.get("bHumanoidFrame") == "1" else "0"
+        else:
+            frame_val = "1" if frame else "0"
         self.request(
             session,
             "trans_cmd_string.cgi",
-            [("cmd", "2126"), ("command", "0"), ("bHumanoidFrame", "1" if enable else "0")],
+            [
+                ("cmd", "2126"),
+                ("command", "0"),
+                ("sensitive", str(level)),
+                ("bHumanoidFrame", frame_val),
+            ],
         )
 
     def pd_config_status(self, session: OkamSession) -> dict[str, str]:

@@ -144,6 +144,34 @@ class TestOkamClientCommands(unittest.TestCase):
             'result= 0; var ap_number=1; ap_ssid[0]="home"; ap_rssi[0]=-62;'
         )
         self.assertEqual(self.client.wifi_rssi(self.session), -62)
+        self.assertEqual(self.session.request.call_args.args[0], "get_wifi_scan_result.cgi")
+        self.assertEqual(self.session.request.call_args.kwargs["expect"], "result=")
+
+        # Populated body matching ZH161 after wifi_scan.cgi
+        self.session.request.return_value = (
+            'result= 0; var ap_number=1; ap_ssid[0]="home"; '
+            'ap_mac[0]="AA:BB:CC:DD:EE:FF"; ap_dbm0[0]="80"; '
+            'ap_dbm1[0]="100"; ap_rssi[0]=-53;'
+        )
+        self.assertEqual(self.client.wifi_rssi(self.session), -53)
+
+        # Empty cache (ap_number=0 / no ap_rssi) returns None without raising
+        self.session.request.return_value = "result= 0; var ap_number=0;"
+        self.assertIsNone(self.client.wifi_rssi(self.session))
+
+        # Missing ap_rssi without ap_number also returns None
+        self.session.request.return_value = "result= 0;"
+        self.assertIsNone(self.client.wifi_rssi(self.session))
+
+    def test_wifi_scan_command(self) -> None:
+        self.client.wifi_scan(self.session)
+        path, params = self.session.request.call_args.args
+        self.assertEqual(path, "wifi_scan.cgi")
+        self.assertEqual(self.session.request.call_args.kwargs["expect"], "result=")
+        pdict = dict(params)
+        self.assertEqual(pdict["loginuse"], "admin")
+        self.assertEqual(pdict["loginpas"], "owner_secret")
+        self.assertEqual(pdict["userId"], "123456")
 
     def test_coexist_mode_omits_user_id(self) -> None:
         coexist_creds = Credentials(
@@ -182,6 +210,128 @@ class TestOkamClientCommands(unittest.TestCase):
         _, params = self.session.request.call_args.args
         p = dict(params)
         self.assertEqual((p["cmd"], p["command"], p["bHumanoidFrame"]), ("2126", "0", "1"))
+
+    def test_anti_flicker_and_image_commands(self) -> None:
+        for mode in (0, 1, 2):
+            self.session.request.reset_mock()
+            self.client.anti_flicker_mode(self.session, mode)
+            path, params = self.session.request.call_args.args
+            self.assertEqual(path, "camera_control.cgi")
+            p = dict(params)
+            self.assertEqual((p["param"], p["value"]), ("3", str(mode)))
+        for bad in (-1, 3):
+            with self.assertRaises(ValueError):
+                self.client.anti_flicker_mode(self.session, bad)
+
+        for method, expected_param in (
+            ("brightness", "1"),
+            ("contrast", "2"),
+            ("saturation", "8"),
+        ):
+            fn = getattr(self.client, method)
+            self.session.request.reset_mock()
+            fn(self.session, 128)
+            path, params = self.session.request.call_args.args
+            self.assertEqual(path, "camera_control.cgi")
+            p = dict(params)
+            self.assertEqual((p["param"], p["value"]), (expected_param, "128"))
+            for bad in (-1, 256):
+                with self.assertRaises(ValueError):
+                    fn(self.session, bad)
+
+    def test_humanoid_sensitivity_preserves_frame_and_validates(self) -> None:
+        # When frame is None, reads current pd_config_status first in the same session.
+        self.session.request.side_effect = [
+            "var sensitive=1; var bHumanoidFrame=1;",
+            "result=0;",
+        ]
+        self.client.humanoid_sensitivity(self.session, 3)
+        self.assertEqual(self.session.request.call_count, 2)
+        read_path, read_params = self.session.request.call_args_list[0].args
+        self.assertEqual(read_path, "trans_cmd_string.cgi")
+        self.assertEqual((dict(read_params)["cmd"], dict(read_params)["command"]), ("2126", "1"))
+        write_path, write_params = self.session.request.call_args_list[1].args
+        self.assertEqual(write_path, "trans_cmd_string.cgi")
+        wp = dict(write_params)
+        self.assertEqual(
+            (wp["cmd"], wp["command"], wp["sensitive"], wp["bHumanoidFrame"]),
+            ("2126", "0", "3", "1"),
+        )
+
+        # When frame is explicitly provided, sends a single write with that value.
+        self.session.request.reset_mock()
+        self.session.request.side_effect = None
+        self.session.request.return_value = "result=0;"
+        self.client.humanoid_sensitivity(self.session, 0, frame=False)
+        self.assertEqual(self.session.request.call_count, 1)
+        _, write_params = self.session.request.call_args.args
+        wp = dict(write_params)
+        self.assertEqual(
+            (wp["cmd"], wp["command"], wp["sensitive"], wp["bHumanoidFrame"]),
+            ("2126", "0", "0", "0"),
+        )
+
+        for bad in (-1, 4):
+            with self.assertRaises(ValueError):
+                self.client.humanoid_sensitivity(self.session, bad)
+
+    def test_humanoid_frame_preserves_sensitive_and_validates(self) -> None:
+        # When sensitive is None and readback includes it, write sends both keys.
+        self.session.request.side_effect = [
+            "var sensitive=2; var bHumanoidFrame=0;",
+            "result=0;",
+        ]
+        self.client.humanoid_frame(self.session, True)
+        self.assertEqual(self.session.request.call_count, 2)
+        read_path, read_params = self.session.request.call_args_list[0].args
+        self.assertEqual(read_path, "trans_cmd_string.cgi")
+        self.assertEqual((dict(read_params)["cmd"], dict(read_params)["command"]), ("2126", "1"))
+        write_path, write_params = self.session.request.call_args_list[1].args
+        self.assertEqual(write_path, "trans_cmd_string.cgi")
+        wp = dict(write_params)
+        self.assertEqual(
+            (wp["cmd"], wp["command"], wp["bHumanoidFrame"], wp["sensitive"]),
+            ("2126", "0", "1", "2"),
+        )
+
+        # Zero sensitivity ("0") is preserved as well.
+        self.session.request.reset_mock()
+        self.session.request.side_effect = [
+            "var sensitive=0; var bHumanoidFrame=1;",
+            "result=0;",
+        ]
+        self.client.humanoid_frame(self.session, False)
+        wp = dict(self.session.request.call_args_list[1].args[1])
+        self.assertEqual(
+            (wp["cmd"], wp["command"], wp["bHumanoidFrame"], wp["sensitive"]),
+            ("2126", "0", "0", "0"),
+        )
+
+        # When readback omits sensitive (or returns empty), fall back to bHumanoidFrame only.
+        for body in ("var bHumanoidFrame=1;", 'var bHumanoidFrame=1; var sensitive="";'):
+            self.session.request.reset_mock()
+            self.session.request.side_effect = [body, "result=0;"]
+            self.client.humanoid_frame(self.session, True)
+            self.assertEqual(self.session.request.call_count, 2)
+            wp = dict(self.session.request.call_args_list[1].args[1])
+            self.assertEqual((wp["cmd"], wp["command"], wp["bHumanoidFrame"]), ("2126", "0", "1"))
+            self.assertNotIn("sensitive", wp)
+
+        # When sensitive is explicitly provided, send a single write with both keys.
+        self.session.request.reset_mock()
+        self.session.request.side_effect = None
+        self.session.request.return_value = "result=0;"
+        self.client.humanoid_frame(self.session, True, sensitive=3)
+        self.assertEqual(self.session.request.call_count, 1)
+        wp = dict(self.session.request.call_args.args[1])
+        self.assertEqual(
+            (wp["cmd"], wp["command"], wp["bHumanoidFrame"], wp["sensitive"]),
+            ("2126", "0", "1", "3"),
+        )
+
+        for bad in (-1, 4):
+            with self.assertRaises(ValueError):
+                self.client.humanoid_frame(self.session, True, sensitive=bad)
 
     def test_ir_cut_mode_and_legacy_wrapper(self) -> None:
         for mode in (0, 1, 2):
@@ -233,6 +383,30 @@ class TestOkamClientCommands(unittest.TestCase):
 
         self.session.request.return_value = 'var wpa_psk="secret";\n'
         self.assertIsNone(self.client.motion_armed_status(self.session))
+
+    def test_motion_and_wifi_params_reads_only_safe_fields(self) -> None:
+        self.session.request.return_value = (
+            'result= 0;\n'
+            'var wifi_ssid="HomeWiFi";\n'
+            'var wifi_wpa_psk="super_secret_wifi";\n'
+            'var wpa_psk="legacy_secret";\n'
+            'var WebPwd="secret_rtsp";\n'
+            'var alarm_motion_armed=1;\n'
+        )
+        armed, ssid = self.client.motion_and_wifi_params(self.session)
+        self.assertEqual((armed, ssid), ("1", "HomeWiFi"))
+        self.assertEqual(self.session.request.call_args.args[0], "get_params.cgi")
+        self.assertEqual(
+            self.session.request.call_args.kwargs["expect"], "alarm_motion_armed"
+        )
+
+        # Empty SSID (ethernet-only) degrades to None
+        self.session.request.return_value = 'var alarm_motion_armed=0;\nvar wifi_ssid="";\n'
+        self.assertEqual(self.client.motion_and_wifi_params(self.session), ("0", None))
+
+        # Missing SSID degrades to None
+        self.session.request.return_value = "var alarm_motion_armed=1;\n"
+        self.assertEqual(self.client.motion_and_wifi_params(self.session), ("1", None))
 
     def test_device_status_alarm_armed_fallback(self) -> None:
         from okam.commands import DeviceStatus

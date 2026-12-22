@@ -42,9 +42,11 @@ class OkamData:
     tracking_enable: str = "0"
     hide_led_disable: str = "0"
     humanoid_frame: str = "0"
+    humanoid_sensitive: str | None = None
     motion_armed: str = "0"
     siren_status: str = "0"
     wifi_rssi: int | None = None
+    wifi_ssid: str | None = None
     osd: OsdConfig | None = None
 
 
@@ -167,8 +169,10 @@ class OkamCoordinator(DataUpdateCoordinator[OkamData]):
             data.tracking_enable = self.data.tracking_enable
             data.hide_led_disable = self.data.hide_led_disable
             data.humanoid_frame = self.data.humanoid_frame
+            data.humanoid_sensitive = self.data.humanoid_sensitive
             data.motion_armed = self.data.motion_armed
             data.wifi_rssi = self.data.wifi_rssi
+            data.wifi_ssid = self.data.wifi_ssid
             data.osd = self.data.osd
             if self.is_coexist and self._heavy:
                 try:
@@ -180,7 +184,7 @@ class OkamCoordinator(DataUpdateCoordinator[OkamData]):
             data.camera_params = self._call(
                 lambda client, s: client.get_camera_params(s))
         except OkamError:
-            pass
+            data.camera_params = dict(self.data.camera_params)
         try:
             ls = self._call(lambda client, s: client.light_state(s))
             data.light_on = ls.on
@@ -204,18 +208,31 @@ class OkamCoordinator(DataUpdateCoordinator[OkamData]):
         except OkamError:
             pass
         try:
-            data.humanoid_frame = self._call(
-                lambda client, s: client.pd_config_status(s)).get("bHumanoidFrame", "0")
+            pd_cfg = self._call(lambda client, s: client.pd_config_status(s))
+            data.humanoid_frame = pd_cfg.get("bHumanoidFrame", "0")
+            if pd_cfg.get("sensitive"):
+                data.humanoid_sensitive = pd_cfg["sensitive"]
+            else:
+                data.humanoid_sensitive = self.data.humanoid_sensitive
         except OkamError:
-            pass
+            data.humanoid_sensitive = self.data.humanoid_sensitive
         try:
-            armed = self._call(lambda client, s: client.motion_armed_status(s))
+            armed, ssid = self._call(lambda client, s: client.motion_and_wifi_params(s))
             data.motion_armed = armed if armed is not None else self.data.motion_armed
+            data.wifi_ssid = ssid if ssid is not None else self.data.wifi_ssid
         except OkamError:
             data.motion_armed = self.data.motion_armed
+            data.wifi_ssid = self.data.wifi_ssid
         if data.status.get("haveWifi") != "0":
             try:
-                rssi = self._call(lambda client, s: client.wifi_rssi(s))
+                def _read_wifi_rssi(client: OkamClient, s: OkamSession) -> int | None:
+                    rssi = client.wifi_rssi(s)
+                    if rssi is None:
+                        client.wifi_scan(s)
+                        rssi = client.wifi_rssi(s)
+                    return rssi
+
+                rssi = self._call(_read_wifi_rssi)
                 data.wifi_rssi = rssi if rssi is not None else self.data.wifi_rssi
             except OkamError:
                 data.wifi_rssi = self.data.wifi_rssi

@@ -75,6 +75,8 @@ control), see the **[Setup guide](docs/setup-guide.md)**.
 | Diagnostic sensors (CPU load, memory used, active connections, WiFi signal dBm) + pre-sanitized **Download diagnostics** | ✅ implemented |
 | Clock sync button (for WAN-blocked cameras) | ✅ implemented |
 | Diagnostic Restart camera button + disabled-by-default Factory reset & Developer telnet controls | ✅ implemented |
+| Image tuning (Anti-flicker, Brightness, Contrast, Saturation; owner mode) | ✅ implemented |
+| Person sensitivity (`Level 0` - `Level 3`; owner mode) | 🧪 experimental |
 | Motion alerts (`Home Assistant` / `O-KAM app` selector) + Motion sensor (`binary_sensor.<camera>_motion`) + **Last motion** snapshot image (`image.<camera>_last_motion`, opt-in, owner mode only) | 🧪 experimental |
 
 ### Planned & in research
@@ -83,8 +85,9 @@ control), see the **[Setup guide](docs/setup-guide.md)**.
 |---|---|
 | Expanded Keep-App ONVIF controls (presets, home, clock sync, imaging without cloud login) | 🧪 research |
 | Speaker / media player (TTS & talk-back, plus built-in chimes & custom alarm voices) | 🔜 protocol known |
-| Image & AI extras (50/60 Hz anti-flicker, brightness/contrast, dual-lens linkage, humanoid sensitivity / auto-zoom) | 🧪 research |
-| Zoom controls | 🧪 research |
+| Dual-lens linkage & person auto-zoom | 🧪 research |
+| Hue slider (on hardware where supported) | 🧪 research |
+| Optical zoom controls (on cameras with optical zoom hardware) | 🧪 research |
 | FPS / bitrate / rate-mode selects | 🧪 research |
 | SD-card recording browser | 🧪 research |
 | Change Wi-Fi flow (opt-in confirmed flow with 2.4 GHz / password-typo / IP-change safeguards) | 🔜 planned (low priority) |

@@ -14,16 +14,16 @@ You can run your camera **100% locally** (no O-KAM app) or **keep the O-KAM app 
 | PTZ move, stop, presets & patrol | Yes | Yes | ONVIF move/stop only |
 | Spotlight, siren, night vision, night light mode | Yes | Yes | No |
 | Speaker & microphone volume sliders | Yes | Yes | No |
-| Image rotation, show timestamp on video, hide status LED | Yes | Yes | No |
+| Image rotation, anti-flicker, brightness/contrast/saturation, show timestamp on video, hide status LED | Yes | Yes | No |
 | Live text overlay and corner positions (`Text on video` entity, `set_osd` service) | Yes | Yes | Yes |
-| Person tracking, show person outline, motion detection | Yes | Yes | No |
+| Person tracking, show person outline, person sensitivity, motion detection | Yes | Yes | No |
 | Local motion detection (`Motion` binary sensor + `Last motion` image, opt-in) | Yes (opt-in) | Yes (opt-in; stops phone push while enabled) | No |
 | Clock sync, restart, WiFi signal | Yes | Yes | CPU / memory / active connections only |
 | O-KAM Pro mobile app still works | No (cloud removed) | Yes | Yes |
 | O-KAM login needed | Never | Once at setup (never saved) | Never |
 | Works 100% offline (WAN blocked) | Yes | Yes (after setup; app needs internet) | Needs internet for the phone app |
 
-Text overlay works in no-login mode too.
+Text overlay works in no-login mode too. Person sensitivity (`Level 0` - `Level 3`, owner mode) adjusts how readily built-in person detection triggers; try the levels live to see which works best in your scene.
 
 ---
 

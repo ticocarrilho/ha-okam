@@ -20,6 +20,7 @@ labels: compatibility
 - [ ] Siren
 - [ ] PTZ (move, stop, center camera, patrols, presets)
 - [ ] Night vision / Night light mode
+- [ ] Image tuning / Person sensitivity (experimental)
 - [ ] Person tracking / Motion detection switch
 - [ ] RTSP / Camera stream
 - [ ] Diagnostic sensors (CPU, memory, active connections)

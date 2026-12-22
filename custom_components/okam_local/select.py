@@ -1,4 +1,4 @@
-"""Selects: day / night vision, night lighting, image orientation, motion alerts."""
+"""Selects: day / night vision, night lighting, image orientation, anti-flicker, person sensitivity, motion alerts."""
 
 from __future__ import annotations
 
@@ -20,6 +20,21 @@ FLIP_MODES = {
     "2": "horizontal_mirror",
     "3": "flip_mirror",
 }
+# Firmware has no clamp or 50/60 switch in H264SetEnvMode; 0/1/2 enum mapping
+# live-verified on ZH161.8.53.31 (2026-12-22).
+ANTI_FLICKER_MODES = {
+    "0": "auto",
+    "1": "50_hz",
+    "2": "60_hz",
+}
+# Firmware direction semantics for cmd=2126 `sensitive` (0..3) are awaiting
+# live verification; keep labels neutral without guessing low-vs-high order.
+HUMANOID_SENSITIVITY_LEVELS = {
+    "0": "level_0",
+    "1": "level_1",
+    "2": "level_2",
+    "3": "level_3",
+}
 MOTION_ALERTS_APP = "O-KAM app"
 MOTION_ALERTS_HA = "Home Assistant"
 
@@ -32,6 +47,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
         OkamFlipMode(coordinator, entry.entry_id, "flip_mode"),
     ]
     if not coordinator.is_coexist:
+        selects.append(OkamAntiFlickerMode(coordinator, entry.entry_id, "anti_flicker"))
+        selects.append(
+            OkamHumanoidSensitivity(coordinator, entry.entry_id, "humanoid_sensitivity")
+        )
         selects.append(OkamMotionAlertsSelect(coordinator, entry.entry_id))
     async_add_entities(selects)
 
@@ -103,6 +122,58 @@ class OkamFlipMode(OkamEntity, SelectEntity):
             lambda client, session: client.flip_mode(session, int(mode)),
         )
         self.coordinator.data.camera_params["flip"] = mode
+        self.async_write_ha_state()
+        await self.coordinator.async_request_heavy_refresh()
+
+
+class OkamAntiFlickerMode(OkamEntity, SelectEntity):
+    _attr_name = "Anti-flicker"
+    _attr_translation_key = "anti_flicker"
+    _attr_icon = "mdi:sine-wave"
+    _attr_entity_category = EntityCategory.CONFIG
+    _attr_options = list(ANTI_FLICKER_MODES.values())
+
+    @property
+    def current_option(self) -> str | None:
+        return ANTI_FLICKER_MODES.get(self.coordinator.data.camera_params.get("mode", ""))
+
+    async def async_select_option(self, option: str) -> None:
+        mode = next((k for k, v in ANTI_FLICKER_MODES.items() if v == option), None)
+        if mode is None:
+            raise HomeAssistantError(f"Unsupported anti-flicker mode: {option}")
+        await self.coordinator.async_command(
+            lambda client, session: client.anti_flicker_mode(session, int(mode)),
+        )
+        self.coordinator.data.camera_params["mode"] = mode
+        self.async_write_ha_state()
+        await self.coordinator.async_request_heavy_refresh()
+
+
+class OkamHumanoidSensitivity(OkamEntity, SelectEntity):
+    """Person detection sensitivity level (cmd=2126, 0..3)."""
+
+    _attr_name = "Person sensitivity"
+    _attr_translation_key = "humanoid_sensitivity"
+    _attr_icon = "mdi:gauge"
+    _attr_entity_category = EntityCategory.CONFIG
+    _attr_options = list(HUMANOID_SENSITIVITY_LEVELS.values())
+
+    @property
+    def current_option(self) -> str | None:
+        return HUMANOID_SENSITIVITY_LEVELS.get(
+            self.coordinator.data.humanoid_sensitive or ""
+        )
+
+    async def async_select_option(self, option: str) -> None:
+        level = next(
+            (k for k, v in HUMANOID_SENSITIVITY_LEVELS.items() if v == option), None
+        )
+        if level is None:
+            raise HomeAssistantError(f"Unsupported person sensitivity level: {option}")
+        await self.coordinator.async_command(
+            lambda client, session: client.humanoid_sensitivity(session, int(level)),
+        )
+        self.coordinator.data.humanoid_sensitive = level
         self.async_write_ha_state()
         await self.coordinator.async_request_heavy_refresh()
 

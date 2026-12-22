@@ -56,6 +56,7 @@ COEXIST_PLATFORMS = [
     Platform.SENSOR,
 ]
 _COEXIST_BUTTON_SUFFIXES = ("_ptz_up", "_ptz_down", "_ptz_left", "_ptz_right", "_ptz_stop")
+_RETIRED_ENTITY_SUFFIXES = ("_hue", "_zoom_in", "_zoom_out", "_zoom_stop")
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -301,6 +302,19 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
     return True
 
 
+def _remove_retired_entity_registry_entries(hass: HomeAssistant, entry_id: str) -> None:
+    """Remove entity registry entries for retired hue and zoom controls."""
+    try:
+        reg = er.async_get(hass)
+        entries = list(er.async_entries_for_config_entry(reg, entry_id))
+    except Exception as err:
+        _LOGGER.debug("Skipping retired entity cleanup for %s: %s", entry_id, err)
+        return
+    for ent in entries:
+        if ent.unique_id and ent.unique_id.endswith(_RETIRED_ENTITY_SUFFIXES):
+            reg.async_remove(ent.entity_id)
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     user_id = entry.data[CONF_USER_ID]
     is_coexist = not bool(user_id)
@@ -336,6 +350,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if not coordinator.is_coexist:
         platforms.extend([Platform.BINARY_SENSOR, Platform.IMAGE])
     coordinator.platforms = list(platforms)
+
+    _remove_retired_entity_registry_entries(hass, entry.entry_id)
 
     reg = er.async_get(hass)
     if coordinator.is_coexist:
