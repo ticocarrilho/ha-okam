@@ -60,9 +60,10 @@ control), see the **[Setup guide](docs/setup-guide.md)**.
 | Keep O-KAM app + HA coexistence (no-login Plaintext password for video & ONVIF PTZ, or optional 1-time O-KAM login for full local controls while keeping the app) | ✅ implemented |
 | Ethernet / wired LAN cameras (plug in, auto-discovered; skips WiFi sensor on wired-only models) | ✅ implemented |
 | Automatic RTSP + ONVIF unlock on adoption (+ Diagnostic **Enable RTSP / ONVIF** recovery button) | ✅ implemented |
-| Automatic LAN discovery cards + cross-subnet `/24` unicast scanner | ✅ implemented |
-| Dynamic camera entities (1-5 lenses auto-detected, main + sub RTSP streams; native HA stream by default, external `go2rtc` opt-in) | ✅ implemented |
+| Automatic LAN discovery cards + cross-subnet `/24` unicast scanner + editable **Camera IP address** in Configure (verified before saving; all modes) | ✅ implemented |
+| Dynamic camera entities (1-5 lenses auto-detected, main + sub RTSP streams; native HA stream by default, external `go2rtc` opt-in) + opt-in **O-KAM cameras** sidebar panel with grouped panes and refreshing still preview | ✅ implemented |
 | PTZ controls - directional buttons, stop, horizontal/vertical patrol switches (live status), center camera, save/recall presets 1-5 (auto-hidden on fixed cameras) | ✅ implemented |
+| Default preset selector (`Off` / `Preset 1`-`Preset 5`; returns the camera to this preset after moving, fixed built-in delay; Full Local or Keep app + all controls mode, PTZ cameras only) | ✅ implemented |
 | PTZ services for automations (`okam_local.ptz_move`, `ptz_stop`, `preset_goto`, `preset_set`, `patrol`, `center`) | ✅ implemented |
 | Spotlight - on/off + brightness | ✅ implemented |
 | Speaker & microphone volume sliders (`0-31`) | ✅ implemented |
@@ -75,10 +76,12 @@ control), see the **[Setup guide](docs/setup-guide.md)**.
 | Diagnostic sensors (firmware version, CPU load, memory used, active connections, WiFi network & signal dBm, main/sub stream bitrate & fps; WiFi & stream sensors in owner mode) + pre-sanitized **Download diagnostics** | ✅ implemented |
 | Clock sync button (for WAN-blocked cameras) | ✅ implemented |
 | Diagnostic Restart camera button + disabled-by-default Factory reset & Developer telnet controls | ✅ implemented |
-| Image tuning (Anti-flicker, Brightness, Contrast, Saturation; owner mode) | ✅ implemented |
+| Image tuning (Anti-flicker, Brightness, Contrast, Saturation; Full Local or Keep app + all controls mode; rarely used controls are hidden by default and can be enabled from the device page) | ✅ implemented |
 | Clock time format (24 hours / 12 hours; owner mode) | ✅ implemented |
 | Clock date format (Year-month-day / Month-day-year / Day-month-year; owner mode, remembers last HA choice; no camera readback so app changes do not sync) | ✅ implemented |
 | IR light brightness slider (0-100%; owner mode) | ✅ implemented |
+| Reset image settings button (resets brightness, contrast, and saturation to default; hidden by default under **Configuration**; Full Local or Keep app + all controls mode) | 🧪 experimental |
+| Change WiFi network (guided Configure flow with 2.4 GHz notice, different-subnet declaration, reachability confirmation, auto-rediscovery, and manual IP/subnet recovery; Full Local or Keep app + all controls mode, WiFi cameras only) | 🧪 experimental |
 | Person sensitivity (`Level 0` - `Level 3`; owner mode) | 🧪 experimental |
 | Motion alerts (`Home Assistant` / `O-KAM app` selector) + Motion sensor (`binary_sensor.<camera>_motion`) + **Last motion** snapshot image (`image.<camera>_last_motion`, opt-in, owner mode only) | 🧪 experimental |
 
@@ -93,7 +96,6 @@ control), see the **[Setup guide](docs/setup-guide.md)**.
 | Optical zoom controls (on cameras with optical zoom hardware) | 🧪 research |
 | FPS / bitrate / rate-mode selects | 🧪 research |
 | SD-card recording browser | 🧪 research |
-| Change Wi-Fi flow (opt-in confirmed flow with 2.4 GHz / password-typo / IP-change safeguards) | 🔜 planned (low priority) |
 | Disable Wi-Fi for Ethernet cameras (diagnostic button, off by default since it erases saved Wi-Fi) | 🔜 planned |
 
 Legend: ✅ implemented · 🔜 planned · 🧪 research in progress / experimental · 🔬 not started

@@ -110,6 +110,8 @@ def _make_ha_stubs() -> dict[str, types.ModuleType]:
     const_mod = types.ModuleType("custom_components.okam_local.const")
     const_mod.CONF_LOCAL_DETECTION = "local_detection"
     const_mod.DEFAULT_LOCAL_DETECTION = False
+    const_mod.CONF_SIDEBAR_PANEL = "sidebar_panel"
+    const_mod.DEFAULT_SIDEBAR_PANEL = False
     const_mod.CONF_DETECTION_HOLD_SECONDS = "detection_hold_seconds"
     const_mod.DEFAULT_DETECTION_HOLD_SECONDS = 60
     const_mod.CONF_RTSP_PASSWORD = "rtsp_password"
@@ -206,6 +208,7 @@ def _make_coord(
     camera_params: dict[str, str] | None = None,
     humanoid_sensitive: str | None = None,
     clock_12h_mode: str | None = None,
+    guard_preset: str | None = None,
     ir_led_brightness: str | None = None,
     status: dict[str, str] | None = None,
     wifi_rssi: int | None = None,
@@ -221,6 +224,7 @@ def _make_coord(
         camera_params=dict(camera_params or {}),
         humanoid_sensitive=humanoid_sensitive,
         clock_12h_mode=clock_12h_mode,
+        guard_preset=guard_preset,
         ir_led_brightness=ir_led_brightness,
         wifi_rssi=wifi_rssi,
         wifi_ssid=wifi_ssid,
@@ -228,6 +232,7 @@ def _make_coord(
         night_mode="0",
     )
     coord.async_command = AsyncMock()
+    coord.async_request_refresh = AsyncMock()
     coord.async_request_heavy_refresh = AsyncMock()
     return coord
 
@@ -266,6 +271,7 @@ class TestImageAndAiControls(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ent._attr_translation_key, "anti_flicker")
         self.assertEqual(ent._attr_icon, "mdi:sine-wave")
         self.assertEqual(ent._attr_entity_category, "config")
+        self.assertFalse(ent._attr_entity_registry_enabled_default)
         self.assertEqual(ent._attr_options, ["auto", "50_hz", "60_hz"])
         self.assertEqual(ent.current_option, "50_hz")
 
@@ -335,6 +341,7 @@ class TestImageAndAiControls(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(tf._attr_name, "Clock time format")
         self.assertEqual(tf._attr_translation_key, "clock_time_format")
         self.assertEqual(tf._attr_entity_category, "config")
+        self.assertFalse(tf._attr_entity_registry_enabled_default)
         self.assertEqual(tf._attr_options, ["24_hours", "12_hours"])
         self.assertEqual(tf.current_option, "24_hours")
 
@@ -369,6 +376,7 @@ class TestImageAndAiControls(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(df._attr_name, "Clock date format")
         self.assertEqual(df._attr_translation_key, "clock_date_format")
         self.assertEqual(df._attr_entity_category, "config")
+        self.assertFalse(df._attr_entity_registry_enabled_default)
         self.assertTrue(df._attr_assumed_state)
         self.assertEqual(
             df._attr_options, ["year_month_day", "month_day_year", "day_month_year"]
@@ -416,6 +424,68 @@ class TestImageAndAiControls(unittest.IsolatedAsyncioTestCase):
 
         with self.assertRaises(_FakeHomeAssistantError):
             await df.async_select_option("iso")
+
+    async def test_select_default_preset_behavior_and_gating(self) -> None:
+        added_owner = []
+        coord = _make_coord(is_coexist=False, have_motor="1", guard_preset="0")
+        entry = SimpleNamespace(entry_id="e1", runtime_data=coord)
+        await self.select_mod.async_setup_entry(None, entry, added_owner.extend)
+        by_suffix = {e.suffix: e for e in added_owner}
+        self.assertIn("default_preset", by_suffix)
+
+        added_fixed = []
+        coord_fixed = _make_coord(is_coexist=False, have_motor="0", guard_preset="0")
+        entry_fixed = SimpleNamespace(entry_id="e_fixed", runtime_data=coord_fixed)
+        await self.select_mod.async_setup_entry(None, entry_fixed, added_fixed.extend)
+        self.assertNotIn("default_preset", {e.suffix for e in added_fixed})
+
+        added_coexist = []
+        coord_cx = _make_coord(is_coexist=True, have_motor="1", guard_preset="0")
+        entry_cx = SimpleNamespace(entry_id="e_cx", runtime_data=coord_cx)
+        await self.select_mod.async_setup_entry(None, entry_cx, added_coexist.extend)
+        self.assertNotIn("default_preset", {e.suffix for e in added_coexist})
+
+        dp = by_suffix["default_preset"]
+        self.assertEqual(dp._attr_name, "Default preset")
+        self.assertEqual(dp._attr_translation_key, "default_preset")
+        self.assertEqual(dp._attr_entity_category, "config")
+        self.assertTrue(getattr(dp, "_attr_entity_registry_enabled_default", True))
+        self.assertEqual(
+            dp._attr_options,
+            ["off", "preset_1", "preset_2", "preset_3", "preset_4", "preset_5"],
+        )
+        self.assertEqual(dp.current_option, "off")
+
+        coord.data.guard_preset = "3"
+        self.assertEqual(dp.current_option, "preset_3")
+        for missing in (None, "", "6", "-1"):
+            coord.data.guard_preset = missing
+            self.assertIsNone(dp.current_option)
+
+        await dp.async_select_option("preset_2")
+        self.assertEqual(coord.data.guard_preset, "2")
+        self.assertEqual(dp.written_state, 1)
+        client = MagicMock()
+        sess = MagicMock()
+        coord.async_command.call_args.args[0](client, sess)
+        client.set_guard_preset.assert_called_once_with(sess, 2)
+        coord.async_request_heavy_refresh.assert_awaited_once()
+        coord.async_request_refresh.assert_not_awaited()
+
+        # When get_status provides watch_preset, select uses fast refresh instead of heavy.
+        coord.async_request_heavy_refresh.reset_mock()
+        coord.data.status["watch_preset"] = "2"
+        await dp.async_select_option("off")
+        self.assertEqual(coord.data.guard_preset, "0")
+        self.assertEqual(coord.data.status["watch_preset"], "0")
+        client = MagicMock()
+        coord.async_command.call_args.args[0](client, sess)
+        client.set_guard_preset.assert_called_once_with(sess, 0)
+        coord.async_request_refresh.assert_awaited_once()
+        coord.async_request_heavy_refresh.assert_not_awaited()
+
+        with self.assertRaises(_FakeHomeAssistantError):
+            await dp.async_select_option("invalid")
 
     async def test_sensor_setup_firmware_stream_and_coexist_gating(self) -> None:
         added_owner = []
@@ -642,6 +712,7 @@ class TestImageAndAiControls(unittest.IsolatedAsyncioTestCase):
         client.hide_led_status.return_value = {"hide_led_disable": "0"}
         client.pd_config_status.return_value = {"bHumanoidFrame": "1", "sensitive": "2"}
         client.clock_time_format_status.return_value = {"osd_12h_mode": "1"}
+        client.get_guard_preset.return_value = 3
         client.ir_led_brightness_status.return_value = "65"
         client.motion_and_wifi_params.return_value = ("1", "HomeWiFi")
         client.wifi_rssi.side_effect = [None, -53]
@@ -659,6 +730,7 @@ class TestImageAndAiControls(unittest.IsolatedAsyncioTestCase):
             coord.data = coord._poll()
             self.assertEqual(coord.data.humanoid_sensitive, "2")
             self.assertEqual(coord.data.clock_12h_mode, "1")
+            self.assertEqual(coord.data.guard_preset, "3")
             self.assertEqual(coord.data.ir_led_brightness, "65")
             self.assertEqual(coord.data.wifi_ssid, "HomeWiFi")
             self.assertEqual(coord.data.wifi_rssi, -53)
@@ -673,6 +745,7 @@ class TestImageAndAiControls(unittest.IsolatedAsyncioTestCase):
             client.get_camera_params.reset_mock()
             client.pd_config_status.reset_mock()
             client.clock_time_format_status.reset_mock()
+            client.get_guard_preset.reset_mock()
             client.ir_led_brightness_status.reset_mock()
             client.motion_and_wifi_params.reset_mock()
             client.wifi_rssi.reset_mock()
@@ -681,12 +754,14 @@ class TestImageAndAiControls(unittest.IsolatedAsyncioTestCase):
             client.get_camera_params.assert_not_called()
             client.pd_config_status.assert_not_called()
             client.clock_time_format_status.assert_not_called()
+            client.get_guard_preset.assert_not_called()
             client.ir_led_brightness_status.assert_not_called()
             client.motion_and_wifi_params.assert_not_called()
             client.wifi_rssi.assert_not_called()
             client.wifi_scan.assert_not_called()
             self.assertEqual(coord.data.humanoid_sensitive, "2")
             self.assertEqual(coord.data.clock_12h_mode, "1")
+            self.assertEqual(coord.data.guard_preset, "3")
             self.assertEqual(coord.data.ir_led_brightness, "65")
             self.assertEqual(coord.data.wifi_ssid, "HomeWiFi")
             self.assertEqual(coord.data.wifi_rssi, -53)
@@ -699,6 +774,7 @@ class TestImageAndAiControls(unittest.IsolatedAsyncioTestCase):
             client.get_camera_params.side_effect = self.session_mod.OkamError("timeout")
             client.pd_config_status.return_value = {"bHumanoidFrame": "1", "sensitive": ""}
             client.clock_time_format_status.return_value = {"osd_12h_mode": "2"}
+            client.get_guard_preset.return_value = None
             client.ir_led_brightness_status.return_value = "101"
             client.motion_and_wifi_params.return_value = ("1", None)
             client.wifi_rssi.side_effect = None
@@ -707,6 +783,7 @@ class TestImageAndAiControls(unittest.IsolatedAsyncioTestCase):
             client.wifi_scan.assert_not_called()
             self.assertEqual(coord.data.humanoid_sensitive, "2")
             self.assertEqual(coord.data.clock_12h_mode, "1")
+            self.assertEqual(coord.data.guard_preset, "3")
             self.assertEqual(coord.data.ir_led_brightness, "65")
             self.assertEqual(coord.data.wifi_ssid, "HomeWiFi")
             self.assertEqual(coord.data.wifi_rssi, -58)
@@ -718,6 +795,7 @@ class TestImageAndAiControls(unittest.IsolatedAsyncioTestCase):
             coord._force_heavy = True
             client.pd_config_status.side_effect = self.session_mod.OkamError("timeout")
             client.clock_time_format_status.side_effect = self.session_mod.OkamError("timeout")
+            client.get_guard_preset.side_effect = self.session_mod.OkamError("timeout")
             client.ir_led_brightness_status.side_effect = self.session_mod.OkamError("timeout")
             client.motion_and_wifi_params.side_effect = self.session_mod.OkamError("timeout")
             client.wifi_rssi.side_effect = None
@@ -726,18 +804,44 @@ class TestImageAndAiControls(unittest.IsolatedAsyncioTestCase):
             coord.data = coord._poll()
             self.assertEqual(coord.data.humanoid_sensitive, "2")
             self.assertEqual(coord.data.clock_12h_mode, "1")
+            self.assertEqual(coord.data.guard_preset, "3")
             self.assertEqual(coord.data.ir_led_brightness, "65")
             self.assertEqual(coord.data.wifi_ssid, "HomeWiFi")
             self.assertEqual(coord.data.wifi_rssi, -58)
 
-            # Poll 5 (wired camera, haveWifi="0"): skips wifi_rssi and wifi_scan.
+            # Poll 5 (wired + fixed camera, haveWifi="0", haveMotor="0"):
+            # skips wifi_rssi, wifi_scan, and get_guard_preset fallback.
             coord._force_heavy = True
-            client.get_status.return_value = SimpleNamespace(raw={"haveWifi": "0"})
+            client.get_status.return_value = SimpleNamespace(
+                raw={"haveWifi": "0", "haveMotor": "0"}
+            )
             client.wifi_rssi.reset_mock()
             client.wifi_scan.reset_mock()
+            client.get_guard_preset.reset_mock()
             coord.data = coord._poll()
             client.wifi_rssi.assert_not_called()
             client.wifi_scan.assert_not_called()
+            client.get_guard_preset.assert_not_called()
+
+            # Poll 6 (watch_preset in get_status on heavy poll): reads watch_preset
+            # directly without calling get_guard_preset, including firmware slots 6..16.
+            coord._force_heavy = True
+            client.get_status.return_value = SimpleNamespace(
+                raw={"haveWifi": "0", "haveMotor": "1", "watch_preset": "7"}
+            )
+            client.get_guard_preset.reset_mock()
+            coord.data = coord._poll()
+            client.get_guard_preset.assert_not_called()
+            self.assertEqual(coord.data.guard_preset, "7")
+
+            # Poll 7 (light poll with watch_preset in get_status): updates directly.
+            client.get_status.return_value = SimpleNamespace(
+                raw={"haveWifi": "0", "haveMotor": "1", "watch_preset": "4"}
+            )
+            client.get_guard_preset.reset_mock()
+            coord.data = coord._poll()
+            client.get_guard_preset.assert_not_called()
+            self.assertEqual(coord.data.guard_preset, "4")
 
     def test_coexist_heavy_poll_skips_privileged_cgis(self) -> None:
         creds = self.session_mod.Credentials(
@@ -763,11 +867,13 @@ class TestImageAndAiControls(unittest.IsolatedAsyncioTestCase):
         client.get_camera_params.assert_not_called()
         client.pd_config_status.assert_not_called()
         client.clock_time_format_status.assert_not_called()
+        client.get_guard_preset.assert_not_called()
         client.ir_led_brightness_status.assert_not_called()
         client.motion_and_wifi_params.assert_not_called()
         client.wifi_rssi.assert_not_called()
         client.wifi_scan.assert_not_called()
         self.assertIsNone(coord.data.clock_12h_mode)
+        self.assertIsNone(coord.data.guard_preset)
         self.assertIsNone(coord.data.ir_led_brightness)
         self.assertIsNone(coord.data.wifi_ssid)
         self.assertIsNone(coord.data.wifi_rssi)
@@ -1018,6 +1124,11 @@ class TestCoexistRegistryCleanup(unittest.IsolatedAsyncioTestCase):
                 entity_id="select.cam_clock_time_format",
                 unique_id="VUID1_clock_time_format",
             ),
+            SimpleNamespace(
+                domain="select",
+                entity_id="select.cam_default_preset",
+                unique_id="VUID1_default_preset",
+            ),
             SimpleNamespace(domain="camera", entity_id="camera.cam_main", unique_id="VUID1_main"),
             SimpleNamespace(domain="text", entity_id="text.cam_osd", unique_id="VUID1_osd"),
             SimpleNamespace(domain="button", entity_id="button.cam_ptz_up", unique_id="VUID1_ptz_up"),
@@ -1070,6 +1181,7 @@ class TestCoexistRegistryCleanup(unittest.IsolatedAsyncioTestCase):
                 "sensor.cam_sub_fps",
                 "number.cam_ir_light_brightness",
                 "select.cam_clock_time_format",
+                "select.cam_default_preset",
                 "button.cam_restart",
             ],
         )

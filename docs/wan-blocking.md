@@ -109,6 +109,8 @@ Disclosed in the interest of anyone running these cameras on a trusted network:
 2. **The camera protocol is obfuscation, not security.** The P2P encryption is a static
    substitution cipher with a publicly documented key - anyone on your LAN can decrypt the
    camera's control traffic (including credentials). Treat the camera like an untrusted device
-   on your LAN: a separate VLAN/IoT segment is ideal.
+   on your LAN: a separate VLAN/IoT segment is ideal. If you place classic `PPPP` cameras on a
+   separate subnet or VLAN, allow routed traffic without stateful NAT blocking ephemeral reply
+   ports (see the [Setup guide](setup-guide.md#cameras-on-a-different-subnet-vlan-or-vpn-eg-tailscale)).
 3. **Factory-default credentials are well known** (`888888` device password family, documented
    device password fields). The integration rotates credentials during adoption for this reason.

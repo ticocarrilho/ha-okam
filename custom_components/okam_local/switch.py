@@ -205,6 +205,7 @@ class OkamHideLedSwitch(OkamEntity, SwitchEntity):
     _attr_name = "Hide status LED"
     _attr_icon = "mdi:led-off"
     _attr_entity_category = EntityCategory.CONFIG
+    _attr_entity_registry_enabled_default = False
 
     @property
     def is_on(self) -> bool:

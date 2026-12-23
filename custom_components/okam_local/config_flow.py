@@ -14,10 +14,16 @@ Flows:
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import io
+import ipaddress
 import logging
+import re
 import secrets
+import threading
+import time
+from dataclasses import replace
 from typing import Any
 from urllib.parse import urlparse
 
@@ -41,6 +47,7 @@ from .const import (
     CONF_NAME,
     CONF_OWNER_PASSWORD,
     CONF_RTSP_PASSWORD,
+    CONF_SIDEBAR_PANEL,
     CONF_TRANSPORT_UID,
     CONF_USER_ID,
     CONF_VUID,
@@ -51,6 +58,7 @@ from .const import (
     DEFAULT_EVENT_STRICT_PEER,
     DEFAULT_GO2RTC_URL,
     DEFAULT_LOCAL_DETECTION,
+    DEFAULT_SIDEBAR_PANEL,
     DOMAIN,
 )
 from .okam import adopt as okam_adopt
@@ -61,11 +69,18 @@ from .okam.cloud_import import (
     OkamCloudUserNotFound,
     fetch_cloud_cameras,
 )
-from .okam.commands import OkamClient
+from .okam.commands import (
+    WIFI_AUTHTYPE_OPEN,
+    WIFI_AUTHTYPE_WPA2_AES,
+    OkamClient,
+    WifiNetwork,
+    wifi_security_label,
+)
 from .okam.discovery import (
     discover,
     discover_hlp2p,
     discover_subnet,
+    local_primary_subnet,
     parse_subnet_cidr,
 )
 from .okam.hlp2p import probe_hlp2p
@@ -182,9 +197,9 @@ def _render_qr_svgs(payload: str) -> tuple[str, bytes]:
 
 
 def _is_auth_rejection(err: Exception) -> bool:
-    """Return True if an OkamError indicates the camera rejected credentials."""
+    """Return True if an OkamError indicates the camera rejected the request."""
     msg = str(err)
-    return any(code in msg for code in ("result=-1", "result=-2", "result=-3"))
+    return bool(re.search(r"\bresult\s*=\s*-\d+", msg))
 
 
 def _probe_factory_state(host: str, transport_uid: str = "") -> tuple[str, str]:
@@ -966,13 +981,410 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         return self.async_show_form(step_id="local_motion", data_schema=schema)
 
 
+WIFI_REDISCOVERY_TIMEOUT_SECONDS = 90.0
+WIFI_REDISCOVERY_INITIAL_WAIT_SECONDS = 5.0
+WIFI_REDISCOVERY_RETRY_WAIT_SECONDS = 3.0
+WIFI_RECOVERY_TIMEOUT_SECONDS = 60.0
+WIFI_RECOVERY_SUBNET_DISCOVERY_TIMEOUT_SECONDS = 3.0
+
+
+def _entry_creds(
+    entry: config_entries.ConfigEntry, *, host_override: str | None = None
+) -> Credentials:
+    """Build Credentials for an existing config entry (owner or coexist)."""
+    is_coexist = not bool(entry.data.get(CONF_USER_ID))
+    owner_password = (
+        entry.options.get(CONF_RTSP_PASSWORD)
+        or entry.data.get(CONF_RTSP_PASSWORD)
+        or entry.data[CONF_OWNER_PASSWORD]
+        if is_coexist
+        else entry.data[CONF_OWNER_PASSWORD]
+    )
+    return Credentials(
+        host=host_override or entry.data[CONF_HOST],
+        owner_password=owner_password,
+        user_id=entry.data[CONF_USER_ID],
+        login_token=(
+            entry.options.get(CONF_LOGIN_TOKEN)
+            or entry.data.get(CONF_LOGIN_TOKEN, "")
+        ),
+        device_password=entry.data.get(
+            CONF_DEVICE_PASSWORD, DEFAULT_DEVICE_PASSWORD
+        ),
+        vuid=entry.data.get(CONF_VUID, ""),
+        transport_uid=entry.data.get(CONF_TRANSPORT_UID, ""),
+    )
+
+
+def _can_change_wifi(entry: config_entries.ConfigEntry) -> bool:
+    """True only for owner-mode cameras that report WiFi support."""
+    if not bool(entry.data.get(CONF_USER_ID)):
+        return False
+    coordinator = getattr(entry, "runtime_data", None)
+    if coordinator is None:
+        return False
+    status = getattr(getattr(coordinator, "data", None), "status", None)
+    if not isinstance(status, dict):
+        return False
+    return status.get("haveWifi") != "0"
+
+
+def _scan_wifi_networks(creds: Credentials) -> list[WifiNetwork] | None:
+    """Trigger one WiFi scan and return parsed APs, or None on error."""
+    try:
+        with OkamSession(
+            creds, SessionConfig(discovery_timeout=3.0, request_timeout=5.0, retries=2)
+        ) as session:
+            return OkamClient(creds).scan_wifi_networks(session)
+    except (OkamError, OSError) as err:
+        _LOGGER.debug("WiFi scan failed for %s: %s", creds.host, err)
+        return None
+
+
+def _send_set_wifi_once(
+    creds: Credentials, ssid: str, psk: str, authtype: int
+) -> str:
+    """Send set_wifi.cgi exactly once.
+
+    Returns 'sent' on ack or mid-send disconnect, or 'rejected' if session
+    setup fails, params are invalid, or the camera explicitly rejects the
+    request. Never retries set_wifi itself.
+    """
+    session = OkamSession(
+        creds, SessionConfig(discovery_timeout=3.0, request_timeout=4.0, retries=1)
+    )
+    try:
+        session.__enter__()
+    except (OkamError, OSError) as err:
+        _LOGGER.warning("Could not open session for set_wifi on %s: %s", creds.host, err)
+        return "rejected"
+
+    try:
+        try:
+            OkamClient(creds).set_wifi(session, ssid, psk, authtype)
+        except OkamError as err:
+            if _is_auth_rejection(err):
+                _LOGGER.warning("Camera rejected set_wifi request: %s", err)
+                return "rejected"
+            # Camera often drops the P2P session immediately as it switches networks.
+            _LOGGER.debug("Session closed during set_wifi (expected on switch): %s", err)
+        except OSError as err:
+            _LOGGER.debug("Socket closed during set_wifi (expected on switch): %s", err)
+        except ValueError as err:
+            _LOGGER.warning("Invalid set_wifi parameters: %s", err)
+            return "rejected"
+        return "sent"
+    finally:
+        try:
+            session.__exit__(None, None, None)
+        except (OkamError, OSError):
+            pass
+
+
+def _status_matches_vuid(status: dict[str, str], expected_vuid: str) -> bool:
+    """Check get_status result=0 and matching vuid when one is stored."""
+    if status.get("result") not in ("0", " 0"):
+        return False
+    if not expected_vuid:
+        return True
+    live_vuid = status.get("realdeviceid") or status.get("deviceid") or ""
+    return live_vuid == expected_vuid
+
+
+def _verify_camera_host(creds: Credentials, host: str) -> bool:
+    """Verify host answers get_status with the stored credentials and vuid."""
+    probe = replace(creds, host=host)
+    try:
+        with OkamSession(
+            probe, SessionConfig(discovery_timeout=2.0, request_timeout=2.5, retries=1)
+        ) as session:
+            status = OkamClient(probe).get_status(session).raw
+    except (OkamError, OSError):
+        return False
+    return _status_matches_vuid(status, creds.vuid)
+
+
+def _is_plausible_camera_ipv4(host: str) -> bool:
+    """Return True if host is a valid unicast non-loopback IPv4 address."""
+    try:
+        addr = ipaddress.IPv4Address(host)
+    except ValueError:
+        return False
+    return not (
+        addr.is_unspecified
+        or addr.packed[0] == 0
+        or addr.is_loopback
+        or addr.is_link_local
+        or addr.is_multicast
+        or addr.is_reserved
+    )
+
+
+def _prioritize_candidates(
+    hosts: list[str], hlp2p_uids: dict[str, str], target_tuid: str
+) -> list[str]:
+    """Order candidate hosts with matching HLP2P transport UID first."""
+    if not target_tuid:
+        return hosts
+    matching = [h for h in hosts if hlp2p_uids.get(h) == target_tuid]
+    others = [h for h in hosts if hlp2p_uids.get(h) != target_tuid]
+    return matching + others
+
+
+_THREE_OCTET_RE = re.compile(r"^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.?$")
+
+
+def _normalize_declared_subnet(raw: str) -> str:
+    """Normalize a user-supplied subnet string to canonical IPv4 CIDR.
+
+    Accepts CIDRs up to /24, wildcard 'x.x.x.*', bare plausible IPv4 hosts
+    (normalized to /24), and three-octet prefixes ('x.x.x' or 'x.x.x.').
+    """
+    text = raw.strip()
+    if not text or not _validate_text_length(text, MAX_HOST_CHARS):
+        raise ValueError("invalid subnet")
+    if "/" not in text and not text.endswith(".*"):
+        match = _THREE_OCTET_RE.match(text)
+        if match:
+            text = f"{match.group(1)}.{match.group(2)}.{match.group(3)}.0/24"
+        else:
+            try:
+                addr = ipaddress.IPv4Address(text)
+            except ValueError as err:
+                raise ValueError("invalid subnet") from err
+            if not _is_plausible_camera_ipv4(str(addr)):
+                raise ValueError("invalid subnet")
+            text = f"{addr}/24"
+    net = parse_subnet_cidr(text)
+    if not _is_plausible_camera_ipv4(str(net.network_address)):
+        raise ValueError("invalid subnet")
+    return str(net)
+
+
+def _parse_wifi_recovery_target(raw: str) -> tuple[str, bool] | None:
+    """Parse a recovery target into (normalized_target, is_subnet), or None.
+
+    Accepts either a single plausible IPv4 address (checked directly first) or
+    an IPv4 subnet accepted by _normalize_declared_subnet (up to /24, including
+    'x.x.x.*', 'x.x.x', 'x.x.x.', and bare hosts when called via subnet paths).
+    """
+    text = raw.strip()
+    if not _validate_text_length(text, MAX_HOST_CHARS):
+        return None
+    try:
+        addr = ipaddress.IPv4Address(text)
+    except ValueError:
+        pass
+    else:
+        normalized = str(addr)
+        if not _is_plausible_camera_ipv4(normalized):
+            return None
+        return normalized, False
+    try:
+        net = _normalize_declared_subnet(text)
+    except ValueError:
+        return None
+    return net, True
+
+
+def _recover_camera_host(
+    creds: Credentials,
+    target: str,
+    *,
+    is_subnet: bool,
+    timeout: float = WIFI_RECOVERY_TIMEOUT_SECONDS,
+    cancel_event: threading.Event | None = None,
+    monotonic_fn=time.monotonic,
+) -> str | None:
+    """Verify a single IPv4 or scan a subnet to recover a camera after WiFi change.
+
+    Never returns an unverified or implausible IPv4 address.
+    """
+
+    def _cancelled() -> bool:
+        return cancel_event is not None and cancel_event.is_set()
+
+    if not is_subnet:
+        if _cancelled() or not _is_plausible_camera_ipv4(target):
+            return None
+        return target if _verify_camera_host(creds, target) else None
+
+    deadline = monotonic_fn() + timeout
+    if _cancelled() or monotonic_fn() >= deadline:
+        return None
+    sub_hosts, sub_hlp2p = _safe_discover_subnet(
+        target, timeout=WIFI_RECOVERY_SUBNET_DISCOVERY_TIMEOUT_SECONDS
+    )
+    if _cancelled() or monotonic_fn() >= deadline:
+        return None
+    ordered = _prioritize_candidates(sub_hosts, sub_hlp2p, creds.transport_uid)
+    for host in ordered:
+        if _cancelled() or monotonic_fn() >= deadline:
+            break
+        if not _is_plausible_camera_ipv4(host):
+            continue
+        if _verify_camera_host(creds, host):
+            return host
+    return None
+
+
+def _rediscover_after_wifi_change(
+    creds: Credentials,
+    *,
+    old_host: str,
+    timeout: float = WIFI_REDISCOVERY_TIMEOUT_SECONDS,
+    primary_subnet: str | None = None,
+    declared_subnet: str | None = None,
+    cancel_event: threading.Event | None = None,
+    sleep_fn=None,
+    monotonic_fn=time.monotonic,
+) -> str | None:
+    """Rediscover a camera after set_wifi and verify credentials + vuid.
+
+    Phases per pass (bounded by `timeout` seconds):
+      (a) Try old IP get_status.
+      (b) LAN broadcast discovery (PPPP + HLP2P).
+      (c) Unicast /24 scan of HA's primary subnet (if known).
+      (c2) Unicast /24 scan of user-declared target subnet (if given and distinct).
+    Never returns an unverified IP.
+    """
+    if sleep_fn is None:
+        sleep_fn = cancel_event.wait if cancel_event is not None else time.sleep
+
+    def _cancelled() -> bool:
+        return cancel_event is not None and cancel_event.is_set()
+
+    deadline = monotonic_fn() + timeout
+    if primary_subnet is None:
+        primary_subnet = local_primary_subnet()
+    if declared_subnet:
+        try:
+            declared_subnet = _normalize_declared_subnet(declared_subnet)
+        except ValueError:
+            declared_subnet = None
+
+    initial_wait = min(WIFI_REDISCOVERY_INITIAL_WAIT_SECONDS, max(0.0, deadline - monotonic_fn()))
+    if initial_wait > 0 and not _cancelled():
+        sleep_fn(initial_wait)
+
+    while monotonic_fn() < deadline and not _cancelled():
+        tried: set[str] = {old_host}
+
+        # (a) Old IP
+        if _verify_camera_host(creds, old_host):
+            return old_host
+
+        if monotonic_fn() >= deadline or _cancelled():
+            break
+
+        # (b) LAN broadcast discovery
+        pppp_hosts = _safe_discover(2.0)
+        if monotonic_fn() >= deadline or _cancelled():
+            break
+        hlp2p_uids = _safe_discover_hlp2p(1.5)
+        if monotonic_fn() >= deadline or _cancelled():
+            break
+        bcast_hosts = _prioritize_candidates(
+            sorted(set(pppp_hosts) | set(hlp2p_uids)),
+            hlp2p_uids,
+            creds.transport_uid,
+        )
+        for host in bcast_hosts:
+            if monotonic_fn() >= deadline or _cancelled():
+                break
+            if host in tried:
+                continue
+            tried.add(host)
+            if not _is_plausible_camera_ipv4(host):
+                continue
+            if _verify_camera_host(creds, host):
+                return host
+
+        if monotonic_fn() >= deadline or _cancelled():
+            break
+
+        # (c) Unicast /24 scan of HA primary subnet
+        if primary_subnet:
+            sub_hosts, sub_hlp2p = _safe_discover_subnet(primary_subnet, timeout=1.5)
+            ordered_sub = _prioritize_candidates(
+                sub_hosts, sub_hlp2p, creds.transport_uid
+            )
+            for host in ordered_sub:
+                if monotonic_fn() >= deadline or _cancelled():
+                    break
+                if host in tried:
+                    continue
+                tried.add(host)
+                if not _is_plausible_camera_ipv4(host):
+                    continue
+                if _verify_camera_host(creds, host):
+                    return host
+
+        if monotonic_fn() >= deadline or _cancelled():
+            break
+
+        # (c2) Unicast /24 scan of user-declared target subnet
+        if declared_subnet and declared_subnet != primary_subnet:
+            dec_hosts, dec_hlp2p = _safe_discover_subnet(declared_subnet, timeout=1.5)
+            ordered_dec = _prioritize_candidates(
+                dec_hosts, dec_hlp2p, creds.transport_uid
+            )
+            for host in ordered_dec:
+                if monotonic_fn() >= deadline or _cancelled():
+                    break
+                if host in tried:
+                    continue
+                tried.add(host)
+                if not _is_plausible_camera_ipv4(host):
+                    continue
+                if _verify_camera_host(creds, host):
+                    return host
+
+        remaining = deadline - monotonic_fn()
+        if remaining <= 0 or _cancelled():
+            break
+        sleep_fn(min(WIFI_REDISCOVERY_RETRY_WAIT_SECONDS, remaining))
+
+    return None
+
+
 class OkamOptionsFlow(config_entries.OptionsFlow):
-    """Edit RTSP password, optional go2rtc URL, and (full-local) login token."""
+    """Edit camera settings or run the guided Change WiFi flow."""
 
     def __init__(self, config_entry: config_entries.ConfigEntry) -> None:
         self._entry = config_entry
+        self._wifi_scan_aps: dict[str, WifiNetwork] = {}
+        self._wifi_scan_unavailable: bool = False
+        self._wifi_ssid: str = ""
+        self._wifi_authtype: int = WIFI_AUTHTYPE_WPA2_AES
+        self._wifi_needs_password: bool = True
+        self._wifi_password: str = ""
+        self._wifi_different_subnet: bool = False
+        self._wifi_target_subnet: str = ""
+        self._wifi_task = None
+        self._wifi_send_started: bool = False
+        self._wifi_cancel_event: threading.Event | None = None
+        self._wifi_result: str = ""
+        self._wifi_new_host: str = ""
 
     async def async_step_init(self, user_input: dict[str, Any] | None = None) -> FlowResult:
+        if user_input is not None:
+            return await self._handle_settings_step(user_input)
+        if _can_change_wifi(self._entry):
+            return self.async_show_menu(
+                step_id="init",
+                menu_options=["settings", "wifi_select"],
+            )
+        return await self._handle_settings_step(None)
+
+    async def async_step_settings(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        return await self._handle_settings_step(user_input)
+
+    async def _handle_settings_step(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
         errors: dict[str, str] = {}
         is_coexist = not bool(self._entry.data.get(CONF_USER_ID))
         current = (
@@ -998,6 +1410,11 @@ class OkamOptionsFlow(config_entries.OptionsFlow):
         current_strict_peer = bool(
             self._entry.options.get(CONF_EVENT_STRICT_PEER, DEFAULT_EVENT_STRICT_PEER)
         )
+        current_sidebar_panel = bool(
+            self._entry.options.get(CONF_SIDEBAR_PANEL, DEFAULT_SIDEBAR_PANEL)
+        )
+        current_host = str(self._entry.data.get(CONF_HOST, ""))
+        default_host = current_host
         uses_https = bool(
             getattr(getattr(self.hass, "http", None), "ssl_certificate", None)
         )
@@ -1005,60 +1422,90 @@ class OkamOptionsFlow(config_entries.OptionsFlow):
         if user_input is not None:
             adv = user_input.get("advanced") or {}
             g2_url = adv.get(CONF_GO2RTC_URL, "").strip().rstrip("/")
+            new_pwd = user_input.get(CONF_RTSP_PASSWORD, "").strip() or current
+            new_token = adv.get(CONF_LOGIN_TOKEN, "").strip()
+            target_host = current_host
+            host_changed = False
+
+            if CONF_HOST in user_input:
+                raw_host = user_input.get(CONF_HOST)
+                candidate_host = raw_host.strip() if isinstance(raw_host, str) else ""
+                default_host = raw_host if isinstance(raw_host, str) else current_host
+                if candidate_host != current_host:
+                    if (
+                        not candidate_host
+                        or not _validate_text_length(candidate_host, MAX_HOST_CHARS)
+                        or not _is_plausible_camera_ipv4(candidate_host)
+                    ):
+                        errors[CONF_HOST] = "invalid_camera_ip"
+                    else:
+                        target_host = candidate_host
+                        host_changed = True
+
             if not _validate_text_length(g2_url, MAX_URL_CHARS, allow_empty=True):
                 errors["base"] = "invalid_input"
             elif g2_url and not g2_url.startswith(("http://", "https://")):
                 errors["base"] = "invalid_url"
-            else:
-                new_pwd = user_input.get(CONF_RTSP_PASSWORD, "").strip() or current
-                if not _validate_text_length(new_pwd, MAX_PASSWORD_CHARS):
-                    errors["base"] = "invalid_input"
+            elif not _validate_text_length(new_pwd, MAX_PASSWORD_CHARS):
+                errors["base"] = "invalid_input"
+            elif not is_coexist and new_token and not _validate_text_length(
+                new_token, MAX_TOKEN_CHARS
+            ):
+                errors["base"] = "invalid_input"
+            elif is_coexist and user_input.get(CONF_LOCAL_DETECTION):
                 # Reject local detection opt-in on coexist (ExUser 254) entries.
-                if not errors and is_coexist and user_input.get(CONF_LOCAL_DETECTION):
-                    errors["base"] = "local_detection_owner_only"
-                # In full-local mode, push an updated RTSP password to the camera
-                # so streams don't immediately break on reload.
-                if not errors and not is_coexist and new_pwd != current:
-                    creds = Credentials(
-                        host=self._entry.data[CONF_HOST],
-                        owner_password=self._entry.data[CONF_OWNER_PASSWORD],
-                        user_id=self._entry.data[CONF_USER_ID],
-                        login_token=(
-                            adv.get(CONF_LOGIN_TOKEN)
-                            or current_token
-                        ),
-                        device_password=self._entry.data.get(
-                            CONF_DEVICE_PASSWORD, DEFAULT_DEVICE_PASSWORD
-                        ),
-                        vuid=self._entry.data.get(CONF_VUID, ""),
-                        transport_uid=self._entry.data.get(CONF_TRANSPORT_UID, ""),
-                    )
+                errors["base"] = "local_detection_owner_only"
 
-                    def _push_rtsp_pwd() -> None:
-                        with OkamSession(creds) as session:
-                            OkamClient(creds).enable_rtsp_onvif(
-                                session, rtsp_password=new_pwd
-                            )
+            # Verify new camera IP first (before any password push or save).
+            if not errors and host_changed:
+                verify_creds = _entry_creds(self._entry, host_override=target_host)
+                if is_coexist and new_pwd != current:
+                    verify_creds = replace(verify_creds, owner_password=new_pwd)
+                elif not is_coexist and new_token and new_token != current_token:
+                    verify_creds = replace(verify_creds, login_token=new_token)
+                verified = await self.hass.async_add_executor_job(
+                    _verify_camera_host, verify_creds, target_host
+                )
+                if not verified:
+                    errors[CONF_HOST] = "camera_ip_unreachable"
 
-                    try:
-                        await self.hass.async_add_executor_job(_push_rtsp_pwd)
-                    except OkamError as err:
-                        _LOGGER.warning("Failed to push new RTSP password: %s", err)
-                        errors["base"] = "cannot_connect"
+            # In full-local mode, push an updated RTSP password to the camera
+            # (using the new host if both changed) so streams don't break on reload.
+            if not errors and not is_coexist and new_pwd != current:
+                creds = Credentials(
+                    host=target_host,
+                    owner_password=self._entry.data[CONF_OWNER_PASSWORD],
+                    user_id=self._entry.data[CONF_USER_ID],
+                    login_token=(adv.get(CONF_LOGIN_TOKEN) or current_token),
+                    device_password=self._entry.data.get(
+                        CONF_DEVICE_PASSWORD, DEFAULT_DEVICE_PASSWORD
+                    ),
+                    vuid=self._entry.data.get(CONF_VUID, ""),
+                    transport_uid=self._entry.data.get(CONF_TRANSPORT_UID, ""),
+                )
+
+                def _push_rtsp_pwd() -> None:
+                    with OkamSession(creds) as session:
+                        OkamClient(creds).enable_rtsp_onvif(
+                            session, rtsp_password=new_pwd
+                        )
+
+                try:
+                    await self.hass.async_add_executor_job(_push_rtsp_pwd)
+                except (OkamError, OSError) as err:
+                    _LOGGER.warning("Failed to push new RTSP password: %s", err)
+                    errors["base"] = "cannot_connect"
 
             if not errors:
                 cleaned: dict[str, Any] = {
                     CONF_RTSP_PASSWORD: new_pwd,
                     CONF_GO2RTC_URL: g2_url,
+                    CONF_SIDEBAR_PANEL: bool(
+                        user_input.get(CONF_SIDEBAR_PANEL, current_sidebar_panel)
+                    ),
                 }
                 if not is_coexist:
-                    new_token = adv.get(CONF_LOGIN_TOKEN, "").strip()
-                    if new_token and not _validate_text_length(
-                        new_token, MAX_TOKEN_CHARS
-                    ):
-                        errors["base"] = "invalid_input"
-                    else:
-                        cleaned[CONF_LOGIN_TOKEN] = new_token
+                    cleaned[CONF_LOGIN_TOKEN] = new_token
                     cleaned[CONF_LOCAL_DETECTION] = current_local_det
                     cleaned[CONF_DETECTION_HOLD_SECONDS] = current_hold
                     cleaned[CONF_EVENT_PORT] = (
@@ -1069,8 +1516,22 @@ class OkamOptionsFlow(config_entries.OptionsFlow):
                     cleaned[CONF_EVENT_STRICT_PEER] = bool(
                         adv.get(CONF_EVENT_STRICT_PEER, current_strict_peer)
                     )
-                if not errors:
-                    return self.async_create_entry(title="", data=cleaned)
+                if host_changed:
+                    merged = dict(self._entry.data)
+                    merged[CONF_HOST] = target_host
+                    coordinator = getattr(self._entry, "runtime_data", None)
+                    options_changed = cleaned != dict(self._entry.options)
+                    if (
+                        options_changed
+                        and coordinator is not None
+                        and hasattr(coordinator, "update_entry_without_reload")
+                    ):
+                        coordinator.update_entry_without_reload(data=merged)
+                    else:
+                        self.hass.config_entries.async_update_entry(
+                            self._entry, data=merged
+                        )
+                return self.async_create_entry(title="", data=cleaned)
 
         adv_fields: dict[Any, Any] = {
             vol.Optional(CONF_GO2RTC_URL, default=current_g2): _limited_text(
@@ -1089,13 +1550,467 @@ class OkamOptionsFlow(config_entries.OptionsFlow):
                 bool
             )
         fields: dict[Any, Any] = {
+            vol.Required(CONF_HOST, default=default_host): _limited_text(
+                MAX_HOST_CHARS
+            ),
             vol.Optional(CONF_RTSP_PASSWORD, default=current): _limited_text(
                 MAX_PASSWORD_CHARS, optional=True
             ),
+            vol.Optional(CONF_SIDEBAR_PANEL, default=current_sidebar_panel): bool,
             vol.Required("advanced"): section(
                 vol.Schema(adv_fields), {"collapsed": True}
             ),
         }
         return self.async_show_form(
             step_id="init", data_schema=vol.Schema(fields), errors=errors
+        )
+
+    # -- guided Change WiFi flow (owner mode + WiFi cameras only) --------------
+
+    async def async_step_wifi_select(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        if self._wifi_send_started:
+            self._wifi_password = ""
+            return self.async_abort(reason="wifi_send_failed")
+        if not _can_change_wifi(self._entry):
+            return await self._handle_settings_step(None)
+        if user_input is not None:
+            picked = user_input.get("wifi_ssid", "")
+            if picked == "__manual__":
+                return await self.async_step_wifi_manual()
+            ap = self._wifi_scan_aps.get(picked)
+            if ap is None or ap.authtype is None:
+                return await self.async_step_wifi_manual()
+            self._wifi_ssid = ap.ssid
+            self._wifi_authtype = ap.authtype
+            self._wifi_needs_password = ap.needs_password
+            self._wifi_password = ""
+            return await self.async_step_wifi_subnet()
+
+        creds = _entry_creds(self._entry)
+        scanned = await self.hass.async_add_executor_job(_scan_wifi_networks, creds)
+        supported = [ap for ap in (scanned or []) if ap.authtype is not None]
+        if not supported:
+            self._wifi_scan_unavailable = True
+            return await self.async_step_wifi_manual()
+
+        self._wifi_scan_aps = {ap.ssid: ap for ap in supported}
+        options: dict[str, str] = {}
+        for ap in supported:
+            rssi_part = f"{ap.rssi} dBm" if ap.rssi is not None else "signal n/a"
+            options[ap.ssid] = f'"{ap.ssid}" ({rssi_part}, {wifi_security_label(ap.authtype)})'
+        options["__manual__"] = "Enter network manually (hidden)"
+        schema = vol.Schema({vol.Required("wifi_ssid"): vol.In(options)})
+        return self.async_show_form(step_id="wifi_select", data_schema=schema)
+
+    async def async_step_wifi_manual(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        if self._wifi_send_started or not _can_change_wifi(self._entry):
+            self._wifi_password = ""
+            return self.async_abort(reason="wifi_send_failed")
+        errors: dict[str, str] = {}
+        if self._wifi_scan_unavailable and user_input is None:
+            errors["base"] = "wifi_scan_unavailable"
+            self._wifi_scan_unavailable = False
+        default_ssid = self._wifi_ssid
+        default_security = str(
+            self._wifi_authtype
+            if self._wifi_authtype in (WIFI_AUTHTYPE_OPEN, WIFI_AUTHTYPE_WPA2_AES)
+            else WIFI_AUTHTYPE_WPA2_AES
+        )
+        if user_input is not None:
+            # Preserve leading/trailing spaces: they are legal SSID bytes.
+            raw_ssid = user_input.get("wifi_ssid", "")
+            raw_sec = str(user_input.get("wifi_security", default_security))
+            if isinstance(raw_ssid, str):
+                default_ssid = raw_ssid
+            if raw_sec in (str(WIFI_AUTHTYPE_OPEN), str(WIFI_AUTHTYPE_WPA2_AES)):
+                default_security = raw_sec
+            if (
+                not isinstance(raw_ssid, str)
+                or not raw_ssid
+                or not raw_ssid.strip()
+                or "\ufffd" in raw_ssid
+                or len(raw_ssid.encode("utf-8")) > 32
+                or not _validate_text_length(raw_ssid, 32)
+            ):
+                errors["wifi_ssid"] = "invalid_ssid"
+            else:
+                try:
+                    authtype = int(raw_sec)
+                except ValueError:
+                    authtype = WIFI_AUTHTYPE_WPA2_AES
+                if authtype not in (WIFI_AUTHTYPE_OPEN, WIFI_AUTHTYPE_WPA2_AES):
+                    authtype = WIFI_AUTHTYPE_WPA2_AES
+                self._wifi_ssid = raw_ssid
+                self._wifi_authtype = authtype
+                self._wifi_needs_password = authtype != WIFI_AUTHTYPE_OPEN
+                self._wifi_password = ""
+                return await self.async_step_wifi_subnet()
+        schema = vol.Schema(
+            {
+                vol.Required("wifi_ssid", default=default_ssid): _limited_text(32),
+                vol.Required("wifi_security", default=default_security): vol.In(
+                    {
+                        str(WIFI_AUTHTYPE_WPA2_AES): "WPA2-PSK",
+                        str(WIFI_AUTHTYPE_OPEN): "Open (no password)",
+                    }
+                ),
+            }
+        )
+        return self.async_show_form(
+            step_id="wifi_manual", data_schema=schema, errors=errors
+        )
+
+    async def async_step_wifi_subnet(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        if (
+            self._wifi_send_started
+            or not self._wifi_ssid
+            or not _can_change_wifi(self._entry)
+        ):
+            self._wifi_password = ""
+            return self.async_abort(reason="wifi_send_failed")
+        errors: dict[str, str] = {}
+        show_subnet_field = self._wifi_different_subnet or bool(self._wifi_target_subnet)
+        default_diff = show_subnet_field
+        default_subnet = self._wifi_target_subnet
+        if user_input is not None:
+            diff_subnet = bool(user_input.get("different_subnet", False))
+            raw_subnet = user_input.get("wifi_target_subnet", "")
+            default_diff = diff_subnet
+            if not diff_subnet:
+                self._wifi_different_subnet = False
+                self._wifi_target_subnet = ""
+                if self._wifi_needs_password:
+                    return await self.async_step_wifi_password()
+                return await self.async_step_wifi_confirm()
+            was_shown = show_subnet_field
+            self._wifi_different_subnet = True
+            show_subnet_field = True
+            if isinstance(raw_subnet, str):
+                default_subnet = raw_subnet
+            text = raw_subnet.strip() if isinstance(raw_subnet, str) else ""
+            if not text and not was_shown:
+                # Phase-1 toggle ON: reveal the subnet field on re-render.
+                pass
+            else:
+                try:
+                    canonical = _normalize_declared_subnet(text)
+                except ValueError as err:
+                    self._wifi_target_subnet = ""
+                    errors["wifi_target_subnet"] = (
+                        "subnet_too_large"
+                        if "too large" in str(err)
+                        else "invalid_subnet"
+                    )
+                else:
+                    self._wifi_target_subnet = canonical
+                    if self._wifi_needs_password:
+                        return await self.async_step_wifi_password()
+                    return await self.async_step_wifi_confirm()
+        schema_fields: dict[Any, Any] = {
+            vol.Required("different_subnet", default=default_diff): bool,
+        }
+        if show_subnet_field:
+            schema_fields[
+                vol.Optional("wifi_target_subnet", default=default_subnet)
+            ] = _limited_text(MAX_HOST_CHARS, optional=True)
+        return self.async_show_form(
+            step_id="wifi_subnet",
+            data_schema=vol.Schema(schema_fields),
+            description_placeholders={"ssid": self._wifi_ssid},
+            errors=errors,
+        )
+
+    async def async_step_wifi_password(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        if (
+            self._wifi_send_started
+            or not self._wifi_ssid
+            or not _can_change_wifi(self._entry)
+        ):
+            self._wifi_password = ""
+            return self.async_abort(reason="wifi_send_failed")
+        errors: dict[str, str] = {}
+        if self._wifi_needs_password:
+            field_key: Any = vol.Required("wifi_password")
+        else:
+            field_key = vol.Optional("wifi_password", default="")
+        schema = vol.Schema(
+            {
+                field_key: selector.TextSelector(
+                    selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD)
+                )
+            }
+        )
+        if user_input is not None:
+            pwd = user_input.get("wifi_password", "")
+            if not self._wifi_needs_password:
+                self._wifi_password = ""
+                return await self.async_step_wifi_confirm()
+            if (
+                not isinstance(pwd, str)
+                or len(pwd) < 8
+                or len(pwd) > 63
+                or not all(0x20 <= ord(ch) <= 0x7E for ch in pwd)
+            ):
+                errors["wifi_password"] = "invalid_wifi_password"
+                self._wifi_password = ""
+            else:
+                self._wifi_password = pwd
+                return await self.async_step_wifi_confirm()
+        return self.async_show_form(
+            step_id="wifi_password",
+            data_schema=schema,
+            description_placeholders={
+                "ssid": self._wifi_ssid,
+                "security": wifi_security_label(self._wifi_authtype),
+            },
+            errors=errors,
+        )
+
+    async def async_step_wifi_confirm(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        if not _can_change_wifi(self._entry):
+            self._wifi_password = ""
+            return self.async_abort(reason="wifi_send_failed")
+        if self._wifi_send_started:
+            if self._wifi_result == "done":
+                return await self.async_step_wifi_done()
+            if self._wifi_result == "timeout":
+                return await self.async_step_wifi_timeout()
+            return self.async_abort(reason="wifi_send_failed")
+        if not self._wifi_ssid or (self._wifi_needs_password and not self._wifi_password):
+            self._wifi_password = ""
+            return self.async_abort(reason="wifi_send_failed")
+        errors: dict[str, str] = {}
+        schema = vol.Schema({vol.Required("confirm_reachable", default=False): bool})
+        if user_input is not None:
+            if not user_input.get("confirm_reachable"):
+                errors["confirm_reachable"] = "confirm_reachable_required"
+            else:
+                return await self.async_step_wifi_apply()
+        subnet_line = (
+            f"\n- **Target subnet:** {self._wifi_target_subnet}"
+            if self._wifi_target_subnet
+            else ""
+        )
+        return self.async_show_form(
+            step_id="wifi_confirm",
+            data_schema=schema,
+            description_placeholders={
+                "ssid": self._wifi_ssid,
+                "security": wifi_security_label(self._wifi_authtype),
+                "host": self._entry.data[CONF_HOST],
+                "subnet_line": subnet_line,
+            },
+            errors=errors,
+        )
+
+    def _apply_verified_wifi_host(self, new_host: str, old_host: str) -> None:
+        """Record the verified post-change host and update CONF_HOST if changed."""
+        self._wifi_new_host = new_host
+        if new_host != old_host:
+            merged = dict(self._entry.data)
+            merged[CONF_HOST] = new_host
+            self.hass.config_entries.async_update_entry(self._entry, data=merged)
+        self._wifi_result = "done"
+
+    async def _async_wifi_apply_task(self) -> None:
+        psk = self._wifi_password
+        # Clear password from flow state immediately before any checks or I/O.
+        self._wifi_password = ""
+        if self._wifi_send_started:
+            return
+        if not _can_change_wifi(self._entry):
+            self._wifi_result = "rejected"
+            return
+        self._wifi_send_started = True
+
+        creds = _entry_creds(self._entry)
+        old_host = creds.host
+        ssid = self._wifi_ssid
+        authtype = self._wifi_authtype
+        declared_subnet = self._wifi_target_subnet or None
+        cancel_event = threading.Event()
+        self._wifi_cancel_event = cancel_event
+        try:
+            send_status = await self.hass.async_add_executor_job(
+                _send_set_wifi_once, creds, ssid, psk, authtype
+            )
+            if send_status == "rejected":
+                self._wifi_result = "rejected"
+                return
+
+            new_host = await self.hass.async_add_executor_job(
+                lambda: _rediscover_after_wifi_change(
+                    creds,
+                    old_host=old_host,
+                    timeout=WIFI_REDISCOVERY_TIMEOUT_SECONDS,
+                    declared_subnet=declared_subnet,
+                    cancel_event=cancel_event,
+                )
+            )
+        except asyncio.CancelledError:
+            cancel_event.set()
+            self._wifi_result = "cancelled"
+            raise
+        finally:
+            if self._wifi_cancel_event is cancel_event:
+                self._wifi_cancel_event = None
+        if not new_host or not _is_plausible_camera_ipv4(new_host):
+            self._wifi_result = "timeout"
+            return
+        self._apply_verified_wifi_host(new_host, old_host)
+
+    async def async_step_wifi_apply(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        if self._wifi_task is None:
+            if not _can_change_wifi(self._entry):
+                self._wifi_password = ""
+                return self.async_abort(reason="wifi_send_failed")
+            if self._wifi_send_started:
+                result = self._wifi_result
+                if result == "done":
+                    return self.async_show_progress_done(next_step_id="wifi_done")
+                if result == "rejected":
+                    return self.async_show_progress_done(next_step_id="wifi_send_failed")
+                return self.async_show_progress_done(next_step_id="wifi_timeout")
+            if not self._wifi_ssid or (
+                self._wifi_needs_password and not self._wifi_password
+            ):
+                self._wifi_password = ""
+                return self.async_abort(reason="wifi_send_failed")
+            self._wifi_task = self.hass.async_create_task(
+                self._async_wifi_apply_task()
+            )
+        if not self._wifi_task.done():
+            return self.async_show_progress(
+                step_id="wifi_apply",
+                progress_action="wifi_applying",
+                progress_task=self._wifi_task,
+            )
+        task = self._wifi_task
+        self._wifi_task = None
+        if not task.cancelled():
+            exc = task.exception()
+            if exc is not None:
+                _LOGGER.error("Unexpected error during WiFi change: %s", exc)
+        result = self._wifi_result
+        if result == "done":
+            return self.async_show_progress_done(next_step_id="wifi_done")
+        if result == "rejected":
+            return self.async_show_progress_done(next_step_id="wifi_send_failed")
+        return self.async_show_progress_done(next_step_id="wifi_timeout")
+
+    async def async_step_wifi_done(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        if (
+            not self._wifi_send_started
+            or self._wifi_result != "done"
+            or not self._wifi_new_host
+        ):
+            self._wifi_password = ""
+            return self.async_abort(reason="wifi_send_failed")
+        return self.async_abort(
+            reason="wifi_changed",
+            description_placeholders={"host": self._wifi_new_host},
+        )
+
+    async def async_step_wifi_send_failed(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        if user_input is not None:
+            return self.async_abort(reason="wifi_send_failed")
+        return self.async_show_form(step_id="wifi_send_failed")
+
+    async def async_step_wifi_timeout(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        if (
+            not self._wifi_send_started
+            or self._wifi_result != "timeout"
+            or not _can_change_wifi(self._entry)
+        ):
+            self._wifi_password = ""
+            return self.async_abort(reason="wifi_send_failed")
+        if user_input is not None:
+            return await self.async_step_wifi_recovery()
+        return self.async_show_form(
+            step_id="wifi_timeout",
+            description_placeholders={
+                "ssid": self._wifi_ssid,
+                "host": self._entry.data[CONF_HOST],
+            },
+        )
+
+    async def async_step_wifi_recovery(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        if (
+            not self._wifi_send_started
+            or self._wifi_result != "timeout"
+            or not _can_change_wifi(self._entry)
+        ):
+            self._wifi_password = ""
+            return self.async_abort(reason="wifi_send_failed")
+        errors: dict[str, str] = {}
+        default_target = self._wifi_target_subnet
+        if user_input is not None:
+            raw_target = user_input.get("wifi_recovery_target", "")
+            if not isinstance(raw_target, str):
+                errors["wifi_recovery_target"] = "invalid_recovery_target"
+            else:
+                default_target = raw_target
+                parsed = _parse_wifi_recovery_target(raw_target)
+                if parsed is None:
+                    errors["wifi_recovery_target"] = "invalid_recovery_target"
+                else:
+                    target, is_subnet = parsed
+                    creds = _entry_creds(self._entry)
+                    cancel_event = threading.Event()
+                    self._wifi_cancel_event = cancel_event
+                    try:
+                        found_host = await self.hass.async_add_executor_job(
+                            lambda: _recover_camera_host(
+                                creds,
+                                target,
+                                is_subnet=is_subnet,
+                                timeout=WIFI_RECOVERY_TIMEOUT_SECONDS,
+                                cancel_event=cancel_event,
+                            )
+                        )
+                    except asyncio.CancelledError:
+                        cancel_event.set()
+                        raise
+                    finally:
+                        if self._wifi_cancel_event is cancel_event:
+                            self._wifi_cancel_event = None
+                    if found_host and _is_plausible_camera_ipv4(found_host):
+                        self._apply_verified_wifi_host(found_host, creds.host)
+                        return await self.async_step_wifi_done()
+                    errors["wifi_recovery_target"] = "wifi_recovery_not_found"
+        schema = vol.Schema(
+            {
+                vol.Required("wifi_recovery_target", default=default_target): _limited_text(
+                    MAX_HOST_CHARS
+                )
+            }
+        )
+        return self.async_show_form(
+            step_id="wifi_recovery",
+            data_schema=schema,
+            description_placeholders={
+                "ssid": self._wifi_ssid,
+                "host": self._entry.data[CONF_HOST],
+            },
+            errors=errors,
         )

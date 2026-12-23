@@ -98,7 +98,7 @@ class TestRepoHygiene(unittest.TestCase):
             tracked_files.extend(p for p in base.rglob("*") if p.is_file())
         problems: list[str] = []
         for path in tracked_files:
-            if path.suffix not in {".md", ".py", ".json", ".yml", ".yaml"}:
+            if path.suffix not in {".md", ".py", ".json", ".yml", ".yaml", ".js"}:
                 continue
             text = path.read_text(errors="ignore")
             if path == ROOT / "AGENTS.md":

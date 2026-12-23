@@ -1,4 +1,4 @@
-"""Selects: day / night vision, night lighting, image orientation, anti-flicker, clock formats, person sensitivity, motion alerts."""
+"""Selects: day / night vision, night lighting, image orientation, anti-flicker, clock formats, person sensitivity, default preset, motion alerts."""
 
 from __future__ import annotations
 
@@ -46,6 +46,14 @@ HUMANOID_SENSITIVITY_LEVELS = {
     "2": "level_2",
     "3": "level_3",
 }
+GUARD_PRESETS = {
+    "0": "off",
+    "1": "preset_1",
+    "2": "preset_2",
+    "3": "preset_3",
+    "4": "preset_4",
+    "5": "preset_5",
+}
 MOTION_ALERTS_APP = "O-KAM app"
 MOTION_ALERTS_HA = "Home Assistant"
 
@@ -68,6 +76,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
         selects.append(
             OkamHumanoidSensitivity(coordinator, entry.entry_id, "humanoid_sensitivity")
         )
+        if coordinator.data.status.get("haveMotor", "1") != "0":
+            selects.append(
+                OkamDefaultPreset(coordinator, entry.entry_id, "default_preset")
+            )
         selects.append(OkamMotionAlertsSelect(coordinator, entry.entry_id))
     async_add_entities(selects)
 
@@ -148,6 +160,7 @@ class OkamAntiFlickerMode(OkamEntity, SelectEntity):
     _attr_translation_key = "anti_flicker"
     _attr_icon = "mdi:sine-wave"
     _attr_entity_category = EntityCategory.CONFIG
+    _attr_entity_registry_enabled_default = False
     _attr_options = list(ANTI_FLICKER_MODES.values())
 
     @property
@@ -173,6 +186,7 @@ class OkamClockTimeFormat(OkamEntity, SelectEntity):
     _attr_translation_key = "clock_time_format"
     _attr_icon = "mdi:clock-outline"
     _attr_entity_category = EntityCategory.CONFIG
+    _attr_entity_registry_enabled_default = False
     _attr_options = list(CLOCK_TIME_FORMATS.values())
 
     @property
@@ -203,6 +217,7 @@ class OkamClockDateFormat(OkamEntity, RestoreEntity, SelectEntity):
     _attr_translation_key = "clock_date_format"
     _attr_icon = "mdi:calendar-today"
     _attr_entity_category = EntityCategory.CONFIG
+    _attr_entity_registry_enabled_default = False
     _attr_assumed_state = True
     _attr_options = list(CLOCK_DATE_FORMATS.values())
 
@@ -256,6 +271,36 @@ class OkamHumanoidSensitivity(OkamEntity, SelectEntity):
             lambda client, session: client.humanoid_sensitivity(session, int(level)),
         )
         self.coordinator.data.humanoid_sensitive = level
+        self.async_write_ha_state()
+        await self.coordinator.async_request_heavy_refresh()
+
+
+class OkamDefaultPreset(OkamEntity, SelectEntity):
+    """Default/guard preset (set_sensor_preset.cgi, sensorid=255, 0=off or 1..5)."""
+
+    _attr_name = "Default preset"
+    _attr_translation_key = "default_preset"
+    _attr_icon = "mdi:home-map-marker"
+    _attr_entity_category = EntityCategory.CONFIG
+    _attr_options = list(GUARD_PRESETS.values())
+
+    @property
+    def current_option(self) -> str | None:
+        return GUARD_PRESETS.get(self.coordinator.data.guard_preset or "")
+
+    async def async_select_option(self, option: str) -> None:
+        preset = next((k for k, v in GUARD_PRESETS.items() if v == option), None)
+        if preset is None:
+            raise HomeAssistantError(f"Unsupported default preset: {option}")
+        await self.coordinator.async_command(
+            lambda client, session: client.set_guard_preset(session, int(preset)),
+        )
+        self.coordinator.data.guard_preset = preset
+        if "watch_preset" in self.coordinator.data.status:
+            self.coordinator.data.status["watch_preset"] = preset
+            self.async_write_ha_state()
+            await self.coordinator.async_request_refresh()
+            return
         self.async_write_ha_state()
         await self.coordinator.async_request_heavy_refresh()
 

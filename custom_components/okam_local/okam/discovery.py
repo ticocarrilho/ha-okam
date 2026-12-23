@@ -142,3 +142,41 @@ def discover_subnet(
 
     all_hosts = sorted(pppp_found | set(hlp2p_found))
     return all_hosts, hlp2p_found
+
+
+def _usable_ipv4_subnet(raw_ip: str) -> str | None:
+    try:
+        addr = ipaddress.IPv4Address(raw_ip)
+    except ValueError:
+        return None
+    if (
+        addr.is_loopback
+        or addr.is_unspecified
+        or addr.packed[0] == 0
+        or addr.is_link_local
+        or addr.is_multicast
+        or addr.is_reserved
+    ):
+        return None
+    return str(ipaddress.ip_network(f"{addr}/24", strict=False))
+
+
+def local_primary_subnet() -> str | None:
+    """Return this host's primary outbound IPv4 `/24` CIDR, or None."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            # UDP connect selects the outbound interface without sending packets.
+            sock.connect(("192.0.2.1", 80))
+            subnet = _usable_ipv4_subnet(sock.getsockname()[0])
+            if subnet:
+                return subnet
+    except OSError:
+        pass
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            subnet = _usable_ipv4_subnet(str(info[4][0]))
+            if subnet:
+                return subnet
+    except OSError:
+        pass
+    return None

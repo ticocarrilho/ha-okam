@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import datetime
 import logging
 import time
+from pathlib import Path
 
 import voluptuous as vol
 from aiohttp import web
@@ -27,10 +29,12 @@ from .const import (
     CONF_LOGIN_TOKEN,
     CONF_OWNER_PASSWORD,
     CONF_RTSP_PASSWORD,
+    CONF_SIDEBAR_PANEL,
     CONF_TRANSPORT_UID,
     CONF_USER_ID,
     CONF_VUID,
     DEFAULT_LOCAL_DETECTION,
+    DEFAULT_SIDEBAR_PANEL,
     DOMAIN,
 )
 from .coordinator import OkamCoordinator
@@ -60,9 +64,105 @@ _RETIRED_ENTITY_SUFFIXES = ("_hue", "_zoom_in", "_zoom_out", "_zoom_stop")
 
 _LOGGER = logging.getLogger(__name__)
 
+PANEL_URL_PATH = "okam-local"
+PANEL_TITLE = "O-KAM cameras"
+PANEL_ICON = "mdi:cctv"
+PANEL_COMPONENT_NAME = "okam-local-panel"
+PANEL_JS_URL = f"/{DOMAIN}/okam-local-panel.js"
+PANEL_JS_PATH = Path(__file__).resolve().parent / "www" / "okam-local-panel.js"
+_PANEL_REGISTERED_KEY = "_okam_panel_registered"
+_PANEL_STATIC_REGISTERED_KEY = "_okam_panel_static_registered"
+_PANEL_LOCK_KEY = "_okam_panel_lock"
+
 # Short-lived in-memory store for full-screen QR SVG pages: token -> (svg_bytes, expires_at)
 QR_STORE: dict[str, tuple[bytes, float]] = {}
 _QR_TTL_SECONDS = 1800.0
+
+
+def _sidebar_panel_enabled(hass: HomeAssistant) -> bool:
+    """Return True if any O-KAM config entry enables the sidebar panel."""
+    config_entries = getattr(hass, "config_entries", None)
+    if config_entries is None or not hasattr(config_entries, "async_entries"):
+        return False
+    return any(
+        bool(entry.options.get(CONF_SIDEBAR_PANEL, DEFAULT_SIDEBAR_PANEL))
+        for entry in config_entries.async_entries(DOMAIN)
+    )
+
+
+async def async_register_sidebar_panel(hass: HomeAssistant) -> bool:
+    """Register the built-in O-KAM cameras sidebar panel once when opted in."""
+    hass_data = getattr(hass, "data", None)
+    if isinstance(hass_data, dict):
+        if hass_data.get(_PANEL_REGISTERED_KEY):
+            return True
+        if not _sidebar_panel_enabled(hass):
+            return False
+        lock = hass_data.setdefault(_PANEL_LOCK_KEY, asyncio.Lock())
+        async with lock:
+            return await _async_register_sidebar_panel_locked(hass, hass_data)
+    if not _sidebar_panel_enabled(hass):
+        return False
+    return await _async_register_sidebar_panel_locked(hass, None)
+
+
+async def _async_register_sidebar_panel_locked(
+    hass: HomeAssistant, hass_data: dict | None
+) -> bool:
+    if hass_data is not None and hass_data.get(_PANEL_REGISTERED_KEY):
+        return True
+    if not _sidebar_panel_enabled(hass):
+        return False
+    try:
+        if not PANEL_JS_PATH.is_file():
+            _LOGGER.warning(
+                "Skipping %s sidebar panel: missing %s", PANEL_TITLE, PANEL_JS_PATH
+            )
+            return False
+        http = getattr(hass, "http", None)
+        if http is None:
+            _LOGGER.warning("Skipping %s sidebar panel: hass.http unavailable", PANEL_TITLE)
+            return False
+        static_registered = (
+            hass_data is not None and bool(hass_data.get(_PANEL_STATIC_REGISTERED_KEY))
+        )
+        if not static_registered:
+            if hasattr(http, "async_register_static_paths"):
+                from homeassistant.components.http import StaticPathConfig
+
+                await http.async_register_static_paths(
+                    [StaticPathConfig(PANEL_JS_URL, str(PANEL_JS_PATH), False)]
+                )
+            elif hasattr(http, "register_static_path"):
+                http.register_static_path(
+                    PANEL_JS_URL, str(PANEL_JS_PATH), cache_headers=False
+                )
+            else:
+                _LOGGER.warning(
+                    "Skipping %s sidebar panel: static path registration unavailable",
+                    PANEL_TITLE,
+                )
+                return False
+            if hass_data is not None:
+                hass_data[_PANEL_STATIC_REGISTERED_KEY] = True
+
+        from homeassistant.components import panel_custom
+
+        await panel_custom.async_register_panel(
+            hass,
+            webcomponent_name=PANEL_COMPONENT_NAME,
+            frontend_url_path=PANEL_URL_PATH,
+            sidebar_title=PANEL_TITLE,
+            sidebar_icon=PANEL_ICON,
+            module_url=PANEL_JS_URL,
+            require_admin=False,
+        )
+    except Exception as err:  # noqa: BLE001 - optional UI must never block setup
+        _LOGGER.warning("Could not register %s sidebar panel: %s", PANEL_TITLE, err)
+        return False
+    if hass_data is not None:
+        hass_data[_PANEL_REGISTERED_KEY] = True
+    return True
 
 
 def ensure_qr_view(hass: HomeAssistant) -> None:
@@ -252,6 +352,7 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
         )
 
     ensure_qr_view(hass)
+    await async_register_sidebar_panel(hass)
 
     hass.services.async_register(
         DOMAIN, "ptz_move", handle_ptz_move, schema=PTZ_MOVE_SCHEMA
@@ -352,6 +453,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     coordinator.platforms = list(platforms)
 
     _remove_retired_entity_registry_entries(hass, entry.entry_id)
+    await async_register_sidebar_panel(hass)
 
     reg = er.async_get(hass)
     if coordinator.is_coexist:

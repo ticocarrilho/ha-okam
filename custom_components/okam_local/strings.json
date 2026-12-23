@@ -128,7 +128,7 @@
       "cloud_auth_failed": "Wrong O-KAM password (or temporary login lock after repeated failures - wait a few minutes before retrying).",
       "cloud_connect_failed": "Could not reach the O-KAM cloud service. Check Home Assistant's internet connection and try again.",
       "cloud_camera_not_matched": "Signed in, but none of the cameras on this O-KAM account matched that IP address. Check that you picked the right camera.",
-      "invalid_subnet": "Enter a valid IPv4 subnet (for example 192.168.20.0/24 or 192.168.20.*).",
+      "invalid_subnet": "Enter a valid IPv4 subnet or IP (for example 192.168.20.0/24, 192.168.20.*, or 192.168.20.50).",
       "subnet_too_large": "That subnet is too large to scan. Enter a /24 subnet or smaller (up to 254 addresses).",
       "no_cameras_in_subnet": "No O-KAM cameras replied in that subnet. Check the address range or enter the camera's exact IP."
     },
@@ -142,12 +142,20 @@
     "step": {
       "init": {
         "title": "Configure O-KAM camera",
-        "description": "Update the camera's video password, or open **Advanced** for stream and connection settings. In owner-login setups, change **Motion alerts** and **Motion hold time** directly on the camera's device page.",
+        "description": "Update the camera's IP address, video password, or **Advanced** settings. In owner-login setups, change **Motion alerts** and **Motion hold time** directly on the camera's device page.",
+        "menu_options": {
+          "settings": "Camera settings",
+          "wifi_select": "Change WiFi network"
+        },
         "data": {
-          "rtsp_password": "Video password"
+          "host": "Camera IP address",
+          "rtsp_password": "Video password",
+          "sidebar_panel": "Show O-KAM cameras sidebar panel"
         },
         "data_description": {
-          "rtsp_password": "Password for live video (usually 888888, or the local password set in the O-KAM app)."
+          "host": "Only change if the camera moved to a new IP. Home Assistant verifies the camera responds at the new address before saving.",
+          "rtsp_password": "Password for live video (usually 888888, or the local password set in the O-KAM app).",
+          "sidebar_panel": "Adds a sidebar view with grouped controls and a refreshing still preview. Enabling reloads this camera; disabling takes effect after restarting Home Assistant."
         },
         "sections": {
           "advanced": {
@@ -166,13 +174,95 @@
             }
           }
         }
+      },
+      "wifi_select": {
+        "title": "Pick a 2.4 GHz WiFi network",
+        "description": "Select the new **2.4 GHz** network (5 GHz is not supported), or enter a hidden network manually.",
+        "data": {
+          "wifi_ssid": "WiFi network"
+        }
+      },
+      "wifi_manual": {
+        "title": "Enter WiFi network details",
+        "description": "Enter your **2.4 GHz** WiFi name and security type. 5 GHz networks are not supported.",
+        "data": {
+          "wifi_ssid": "WiFi name (SSID)",
+          "wifi_security": "Security type"
+        }
+      },
+      "wifi_subnet": {
+        "title": "Is the new WiFi on a different subnet?",
+        "description": "Network: **\"{ssid}\"**.\n\n- Leave this off if the new WiFi is on the same subnet as Home Assistant.\n- Turn it on if the camera will move to another router or VLAN, then tap **Submit** to reveal the subnet field.\n- Cross-subnet control requires routed UDP without stateful NAT blocking camera replies.",
+        "data": {
+          "different_subnet": "New WiFi is on a different subnet",
+          "wifi_target_subnet": "New subnet or IP"
+        },
+        "data_description": {
+          "wifi_target_subnet": "Example: 192.168.20.0/24, 192.168.20.*, or 192.168.20.50"
+        }
+      },
+      "wifi_password": {
+        "title": "Enter WiFi password",
+        "description": "Network: **\"{ssid}\"** ({security}). Your password is sent once to the camera and never saved by Home Assistant.",
+        "data": {
+          "wifi_password": "WiFi password"
+        },
+        "data_description": {
+          "wifi_password": "8 to 63 standard ASCII characters (no accents or emoji)."
+        }
+      },
+      "wifi_confirm": {
+        "title": "Confirm WiFi change",
+        "description": "Ready to move camera at **{host}** to:\n\n- **SSID:** \"{ssid}\"\n- **Security:** {security}{subnet_line}\n\nBefore continuing:\n\n- The camera disconnects and reconnects.\n- It may return at a different IP address.\n- If the new network is on a different subnet/VLAN, Home Assistant scans any subnet you entered (if UDP discovery reaches it) and asks for the new IP or subnet if it is not found.\n- Open (no-password) networks save the new settings, but may require power-cycling the camera to connect.\n- Stay near the camera and keep QR setup ready if the password is wrong.",
+        "data": {
+          "confirm_reachable": "Home Assistant can reach the new network (same subnet/VLAN, or routed with UDP allowed)"
+        }
+      },
+      "wifi_apply": {
+        "title": "Changing WiFi network",
+        "description": "Sending the new WiFi settings once and waiting for the camera to reconnect (up to 90 seconds)."
+      },
+      "wifi_timeout": {
+        "title": "Camera not found yet",
+        "description": "Home Assistant has not found the camera on **\"{ssid}\"** yet, so the saved IP (**{host}**) was left unchanged.\n\n- Tap **Submit** to enter the camera's new IP or subnet to search.\n- Check your router's DHCP client list if it moved to another subnet.\n- Close this dialog to keep the saved IP, or reset and use QR setup if it never connects (see the [setup guide](https://github.com/ticocarrilho/ha-okam/blob/main/docs/setup-guide.md#change-wifi-network))."
+      },
+      "wifi_recovery": {
+        "title": "Find camera on new IP or subnet",
+        "description": "Search for the camera on **\"{ssid}\"** (saved IP **{host}** is unchanged until verified):\n\n- Enter the camera's new IP from your router's DHCP client list (for example `192.168.20.50`).\n- Or enter a `/24` subnet to scan (for example `192.168.20.0/24` or `192.168.20.*`).\n- Home Assistant will **not** resend the WiFi password.",
+        "data": {
+          "wifi_recovery_target": "New camera IP or subnet"
+        },
+        "data_description": {
+          "wifi_recovery_target": "Example: 192.168.20.50, 192.168.20.0/24, or 192.168.20.*"
+        }
+      },
+      "wifi_send_failed": {
+        "title": "Could not apply WiFi change",
+        "description": "The camera could not be reached or rejected the WiFi change request. Nothing was changed."
       }
+    },
+    "progress": {
+      "wifi_applying": "Switching the camera to the new WiFi network and searching for its new IP..."
     },
     "error": {
       "invalid_input": "That entry is too long or contains characters the camera cannot use. Shorten it and try again.",
       "invalid_url": "Enter a full URL starting with http:// or https:// (or leave blank).",
       "cannot_connect": "Could not reach the camera to update the RTSP password. Check that it is online and try again.",
-      "local_detection_owner_only": "Local motion detection requires Full Local mode (not available in Keep O-KAM App mode)."
+      "local_detection_owner_only": "Local motion detection requires Full Local mode (not available in Keep O-KAM App mode).",
+      "invalid_ssid": "Enter a valid WiFi network name (1 to 32 bytes).",
+      "invalid_wifi_password": "Enter 8 to 63 standard ASCII characters (no accents or emoji).",
+      "wifi_scan_unavailable": "Could not load a WiFi scan list from the camera. Enter the network name manually.",
+      "confirm_reachable_required": "Confirm Home Assistant can reach the new network before continuing.",
+      "invalid_recovery_target": "Enter a valid IPv4 address (for example 192.168.20.50) or a /24 subnet (for example 192.168.20.0/24 or 192.168.20.*).",
+      "wifi_recovery_not_found": "Could not verify the camera at that IP or subnet. Check the address and subnet reachability; the saved IP was left unchanged.",
+      "invalid_camera_ip": "Enter a valid IPv4 address (for example 192.168.20.50).",
+      "camera_ip_unreachable": "Camera did not respond at that address. Check the IP and subnet reachability; the saved IP was left unchanged.",
+      "invalid_subnet": "Enter a valid IPv4 subnet or IP (for example 192.168.20.0/24, 192.168.20.*, or 192.168.20.50).",
+      "subnet_too_large": "That subnet is too large to scan. Enter a /24 subnet or smaller (up to 254 addresses)."
+    },
+    "abort": {
+      "wifi_changed": "WiFi updated. Camera reconnected at {host}.",
+      "wifi_send_failed": "Could not reach the camera or the camera rejected the WiFi change."
     }
   },
   "entity": {
@@ -232,6 +322,17 @@
           "level_1": "Level 1",
           "level_2": "Level 2",
           "level_3": "Level 3"
+        }
+      },
+      "default_preset": {
+        "name": "Default preset",
+        "state": {
+          "off": "Off",
+          "preset_1": "Preset 1",
+          "preset_2": "Preset 2",
+          "preset_3": "Preset 3",
+          "preset_4": "Preset 4",
+          "preset_5": "Preset 5"
         }
       }
     }

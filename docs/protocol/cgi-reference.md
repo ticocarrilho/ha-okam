@@ -95,9 +95,49 @@ code are distributed. Everything below was verified live against real devices un
   back `speed` in `get_camera_params.cgi`, but live physical testing (2026-12-16, `speed=1` vs
   `speed=10`) showed no visible change in manual pan/tilt speed. Travel: `H_Motor_step=6800`,
   `V_Motor_step=2252` (from `get_misc.cgi`).
-- Presets slot state: `get_sensor_preset.cgi` (result=-1 when none set);
-  guard position select: `set_sensor_preset.cgi?sensorid=255&presetid=<1-5|0=off>`;
-  full slot read: `trans_cmd_string.cgi?cmd=2161&command=0` (returned echo only on this unit).
+- Default / guard preset:
+  - Readback (live-verified on `ZH161.8.53.31`, 2026-12-23, including readback after the live
+    write below):
+    `get_sensor_preset.cgi?cmd=1&` returns the P2P wrapper prefix `result= 0;\r\n` followed by
+    `var cmd=1;\r\n`, `var sensorid=<uninitialized>;\r\n` (observed as `0` on this probe from
+    uninitialized stack word `32(s8)` in handler `0x6338e4`), and `var presetid=<N>;\r\n` (from
+    `0xc51c14+28`, `0` = off). Missing `cmd` or `cmd!=1` appends `var result=-1;\r\n`.
+    `get_status.cgi` (`0x4288e0` via getter `0x6336ac`) also emits the same slot value as
+    `watch_preset`, so the integration reads `watch_preset` from `get_status.cgi` directly and
+    falls back to `get_sensor_preset.cgi?cmd=1&` only if `watch_preset` is absent on a PTZ camera.
+  - Write (live-verified on `ZH161.8.53.31`, 2026-12-23; handler details from static analysis
+    of `0x633bac` and `P2pCgiParamFunction` `0x45b424`): `set_sensor_preset.cgi?sensorid=255&presetid=<1-5|0=off>&` accepts `sensorid` `255` or
+    `254` and `presetid` `0..16` (otherwise appends `var result=-1;\r\n`), writes `0xc51c14+28`,
+    and saves the 128-byte struct to `/system/param/sensor.ini` (`0x632684`). The integration UI
+    exposes `0` (off) and `1..5` to match the 5 exposed preset slots. No timeout parameter exists;
+    handler `0x633bac` emits 0 bytes on success, leaving the P2P wrapper's `result= 0;\r\n`
+    prefix as the full response. Under `DualAuthentication=2`, `P2pCgiParamFunction` (`0x45b578`)
+    blocks both `get_sensor_preset.cgi` and `set_sensor_preset.cgi` with `result=-2` for `ExUser`
+    (`254`), so owner auth is required. Deleting a preset (`0x632728`) clears `0xc51c14+28` to
+    `0` if it matches the deleted slot (`1..15`). Live write confirmed 2026-12-23: selecting a
+    preset as the default in Home Assistant persisted it in the guard slot (read back as
+    `watch_preset=1` for Preset 1) and the camera physically returned to that preset after
+    being moved away and left idle (see below).
+  - Return-after-idle behavior (physical return live-verified on `ZH161.8.53.31`, 2026-12-23:
+    with a preset saved and selected as the default, moving the camera away and leaving it idle
+    made it drive back to the chosen preset on its own; the exact delay was not timed in that
+    test. Timing, counters, and deferral conditions below are from static analysis of
+    `alarmTiming`, `checkPtzFreeTime`, and `gotoWatchPreset` in `sensorManage.c`): the
+    `sleep(1)` loop
+    (`0x63319c`) increments idle counter `40(s8)` when the motor is idle and privacy mode is off
+    (resetting it to `0` at `0x63367c` otherwise) and triggers when `slti v0, v0, 30` fails
+    (`0x633420`, fixed 31-second idle check). Return is deferred by `checkPtzFreeTime` (`0x6328e0`)
+    while the motor is moving, HTTP/JPEG streaming is active, person or zoom tracking is active,
+    or a P2P live video viewer (`P2pLiveStream`) is connected within `121` seconds of the last PTZ
+    command (`0x510cd0`); a post-boot motor countdown (`0x418370 > 0`) also defers return. When
+    tracking `enable` (`sysparam+3811`) is on, `g_moto_run_num >= 31`, `>= 43200` s (12 h) have
+    elapsed, and no P2P clients are connected, it runs `GpioMotoGoto0` recalibration before
+    calling `gotoWatchPreset` (`0x632b10`). `gotoWatchPreset` skips moving if the target slot is
+    not saved (`watchPreset %d not used`) or the camera is already at that position. This is
+    separate from guard cruise (`decoder_control.cgi` commands `22`/`23`). Note: the mobile app
+    UI describes a 1-minute return delay, whereas this firmware build hardcodes the 30/31-second
+    idle counter (and 121-second P2P live-viewer hold).
+  - Full slot read: `trans_cmd_string.cgi?cmd=2161&command=0` (returned echo only on this unit).
 
 ## camera_control.cgi - `?param=<P>&value=<V>&`
 
@@ -187,11 +227,12 @@ Stream params through this CGI are inert on `ZH161.8.53.31` (live-verified 2026-
   `3`="wireless connection succeeded", `4`="network connection failed", `5`-`7`=silent,
   `100`=loud siren/test audio, did not stop within 5 s before manual power-off), `callstatus.cgi`, `qrcode_str.cgi`,
   `moto_step_correct.cgi`.
+- `set_wifi.cgi` (WPA2-PSK AES association live-verified on `ZH161.8.53.31`, 2026-12-23): with all stored integer keys sent explicitly (`poweronen=0`, `enable=1`, `wps_enable=0`, `ssid`, `wpa_psk`, `mode=0`, `channel=0`, `encrypt=0`, `authtype=4`, `keyformat=0`, `defkey=0`), the camera associated onto the target router, obtained a DHCP lease, played the connected voice prompt, and answered ICMP and TCP (`10554`/`10555`/`10080`). Cross-subnet PPPP rediscovery (`UDP 32108`) received no reply (no post-move P2P readback; cause not yet isolated between inter-subnet NAT/firewall and UDP filtering); same-subnet HA auto-rediscovery end-to-end, `authtype=2/3/5`, open-network (`wpa_psk=""`) reconnect, and `enable=0` remain unverified in [research/provisioning-wifi-auth.md](research/provisioning-wifi-auth.md).
 - **Broken/fake (advertised, non-functional)**: ONVIF RelativeMove (200 OK, no motion),
   AbsoluteMove, GetStatus position (always 0.0/0.0); ONVIF zoom spaces. `snapshot.cgi` not in
   the P2P tunnel; ONVIF GetSnapshotUri returns a stale ephemeral port.
 - **Deliberately NOT probed**: `set_formatsd`, `into_factory_mode`, `restore_factory`,
-  `upgrade_firmware`, `set_users`, `set_wifi`/`set_network`, `set_ipc_binding_info` (used in adoption; not probed ad-hoc),
+  `upgrade_firmware`, `set_users`, `set_network`, `set_wifi` (`enable=0`), `set_ipc_binding_info` (used in adoption; not probed ad-hoc),
   `record_fastplay` (known to deafen the tunnel).
 
 ## Device internals (via telnet root)

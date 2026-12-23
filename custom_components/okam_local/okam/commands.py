@@ -10,9 +10,157 @@ password in the `pwd` field (Credentials.device_password), not the owner passwor
 from __future__ import annotations
 
 import re
+import time
 from dataclasses import dataclass
 
 from .session import Credentials, OkamSession, parse_vars
+
+
+@dataclass(frozen=True)
+class WifiNetwork:
+    """One deduplicated WiFi access point returned by get_wifi_scan_result.cgi."""
+
+    ssid: str
+    security: int | None
+    rssi: int | None
+    authtype: int | None
+    needs_password: bool
+
+
+WIFI_AUTHTYPE_OPEN = 0
+WIFI_AUTHTYPE_WPA_AES = 2
+WIFI_AUTHTYPE_WPA_TKIP = 3
+WIFI_AUTHTYPE_WPA2_AES = 4
+WIFI_AUTHTYPE_WPA2 = 5
+# Authtype 1 (WEP) is never sent.
+ALLOWED_WIFI_AUTHTYPES = (
+    WIFI_AUTHTYPE_OPEN,
+    WIFI_AUTHTYPE_WPA_AES,
+    WIFI_AUTHTYPE_WPA_TKIP,
+    WIFI_AUTHTYPE_WPA2_AES,
+    WIFI_AUTHTYPE_WPA2,
+)
+
+_WIFI_SECURITY_LABELS = {
+    WIFI_AUTHTYPE_OPEN: "Open",
+    WIFI_AUTHTYPE_WPA_AES: "WPA-PSK (AES)",
+    WIFI_AUTHTYPE_WPA_TKIP: "WPA-PSK (TKIP)",
+    WIFI_AUTHTYPE_WPA2_AES: "WPA2-PSK (AES)",
+    WIFI_AUTHTYPE_WPA2: "WPA2-PSK (TKIP)",
+}
+
+
+def map_wifi_security(security: int | None) -> tuple[int, bool]:
+    """Map a scan `ap_security` integer to `(authtype, needs_password)`.
+
+    Mirrors the firmware scan semantics: 4 is WPA2-PSK/AES and 5 is
+    WPA2-PSK/TKIP. Unknown/missing security defaults to WPA2-PSK/AES.
+    Raises ValueError for WEP (1), which is unsupported.
+    """
+    if security == 0:
+        return (WIFI_AUTHTYPE_OPEN, False)
+    if security == 1:
+        raise ValueError("WEP WiFi networks are not supported")
+    if security == 2:
+        return (WIFI_AUTHTYPE_WPA_AES, True)
+    if security == 3:
+        return (WIFI_AUTHTYPE_WPA_TKIP, True)
+    if security == 5:
+        return (WIFI_AUTHTYPE_WPA2, True)
+    return (WIFI_AUTHTYPE_WPA2_AES, True)
+
+
+def wifi_security_label(authtype: int | None) -> str:
+    """Return a short human-readable label for a safe WiFi authtype."""
+    return _WIFI_SECURITY_LABELS.get(authtype, "WPA2-PSK")
+
+
+def _extract_indexed_values(body: str, prefix: str) -> dict[int, str]:
+    """Extract `prefix[i] = value` entries allowing optional quotes and spaces."""
+    pattern = re.compile(
+        rf'\b{re.escape(prefix)}\[(\d+)\]\s*=\s*'
+        r'(?:"((?:[^"\\]|\\.|"(?!\s*(?:;\s*(?:$|ap_[a-z0-9_]+\[\d+\]|var\b|result\b)|,|\r|\n|$)))*)"'
+        r'|([^;\s,]+))'
+    )
+    out: dict[int, str] = {}
+    for match in pattern.finditer(body):
+        idx = int(match.group(1))
+        if match.group(2) is not None:
+            # Preserve leading/trailing spaces inside quoted strings (e.g. SSIDs).
+            # Only unescape \" and \\ so literal backslashes in unescaped SSIDs survive.
+            out[idx] = re.sub(r'\\(["\\])', r"\1", match.group(2))
+        else:
+            out[idx] = match.group(3).strip()
+    return out
+
+
+def _parse_optional_int(raw: str | None) -> int | None:
+    if raw is None or raw == "":
+        return None
+    try:
+        return int(raw.strip().strip('"'))
+    except ValueError:
+        return None
+
+
+def parse_wifi_scan_results(body: str) -> list[WifiNetwork]:
+    """Parse `get_wifi_scan_result.cgi` body into deduped, RSSI-sorted APs.
+
+    Handles quoted or bare values, extra spaces around `=`, duplicate or
+    out-of-order frames, and empty scans (`ap_number=0`). Empty SSIDs are
+    dropped, duplicate SSIDs keep the strongest RSSI, and results are sorted
+    strongest first.
+    """
+    if re.search(r"\bap_number\s*=\s*0\b", body):
+        return []
+    ssids = _extract_indexed_values(body, "ap_ssid")
+    securities = _extract_indexed_values(body, "ap_security")
+    rssis = _extract_indexed_values(body, "ap_rssi")
+
+    best: dict[str, WifiNetwork] = {}
+    for idx, ssid in ssids.items():
+        if (
+            not ssid
+            or not ssid.strip()
+            or "\ufffd" in ssid
+            or _has_control_chars(ssid)
+            or len(ssid.encode("utf-8")) > 32
+        ):
+            continue
+        sec = _parse_optional_int(securities.get(idx))
+        rssi = _parse_optional_int(rssis.get(idx))
+        try:
+            authtype, needs_password = map_wifi_security(sec)
+        except ValueError:
+            authtype = None
+            needs_password = True
+        candidate = WifiNetwork(
+            ssid=ssid,
+            security=sec,
+            rssi=rssi,
+            authtype=authtype,
+            needs_password=needs_password,
+        )
+        prev = best.get(ssid)
+        if prev is None:
+            best[ssid] = candidate
+            continue
+        prev_rssi = prev.rssi
+        if rssi is not None and (prev_rssi is None or rssi > prev_rssi):
+            best[ssid] = candidate
+
+    return sorted(
+        best.values(),
+        key=lambda ap: (ap.rssi is None, -(ap.rssi if ap.rssi is not None else -999), ap.ssid),
+    )
+
+
+def _has_control_chars(value: str) -> bool:
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+
+
+def _is_printable_ascii(value: str) -> bool:
+    return all(0x20 <= ord(ch) <= 0x7E for ch in value)
 
 
 @dataclass
@@ -126,6 +274,99 @@ class OkamClient:
     def wifi_scan(self, session: OkamSession) -> None:
         """Trigger a WiFi AP scan (populates get_wifi_scan_result.cgi cache)."""
         self.request(session, "wifi_scan.cgi", [], expect="result=")
+
+    def get_wifi_scan_results(self, session: OkamSession) -> list[WifiNetwork]:
+        """Read and parse cached AP scan results from get_wifi_scan_result.cgi."""
+        body = session.request(
+            "get_wifi_scan_result.cgi", self._base(), expect="result="
+        )
+        return parse_wifi_scan_results(body)
+
+    def scan_wifi_networks(self, session: OkamSession) -> list[WifiNetwork]:
+        """Trigger one WiFi scan and return deduplicated, strongest-first APs.
+
+        The firmware runs the scan asynchronously and rewrites its cache a
+        few seconds later, so poll the cache until the result set changes
+        (bounded) instead of reading the stale cached list immediately.
+        """
+        before = self.get_wifi_scan_results(session)
+        before_sig = tuple(
+            sorted((ap.ssid, ap.security, ap.rssi) for ap in before)
+        )
+        self.wifi_scan(session)
+        start = time.monotonic()
+        min_settle = start + 3.0
+        deadline = start + 12.0
+        latest = before
+        while time.monotonic() < deadline:
+            time.sleep(1.0)
+            latest = self.get_wifi_scan_results(session)
+            sig = tuple(sorted((ap.ssid, ap.security, ap.rssi) for ap in latest))
+            if sig != before_sig or (
+                len(latest) > 1 and time.monotonic() >= min_settle
+            ):
+                return latest
+        return latest
+
+    def set_wifi(
+        self,
+        session: OkamSession,
+        ssid: str,
+        psk: str,
+        authtype: int = WIFI_AUTHTYPE_WPA2_AES,
+    ) -> None:
+        """Update camera WiFi credentials via set_wifi.cgi.
+
+        Sends the evidenced minimal safe parameter set for CgiSetWifi
+        (0x437a78): every stored integer key is set explicitly because the
+        firmware reuses one stack int variable across missing keys. Never sends
+        enable=0 (clears saved PSK buffer) or WEP. Authtype mirrors the scan
+        security (4=WPA2-PSK/AES, 5=WPA2-PSK/TKIP). Caller should expect the
+        active P2P session to drop after this request and must not retry it
+        automatically.
+        """
+        if (
+            isinstance(authtype, bool)
+            or not isinstance(authtype, int)
+            or authtype not in ALLOWED_WIFI_AUTHTYPES
+        ):
+            raise ValueError(f"unsupported WiFi authtype: {authtype!r}")
+        if (
+            not ssid
+            or not ssid.strip()
+            or "\ufffd" in ssid
+            or len(ssid.encode("utf-8")) > 32
+            or _has_control_chars(ssid)
+        ):
+            raise ValueError("SSID must be 1..32 UTF-8 bytes without control characters")
+        if authtype == WIFI_AUTHTYPE_OPEN:
+            if psk:
+                raise ValueError("open WiFi network requires an empty password")
+            send_psk = ""
+        else:
+            if (
+                len(psk) < 8
+                or len(psk) > 63
+                or not _is_printable_ascii(psk)
+            ):
+                raise ValueError(
+                    "WiFi password must be 8..63 printable ASCII characters"
+                )
+            send_psk = psk
+        params = [
+            ("poweronen", "0"),
+            ("enable", "1"),
+            ("wps_enable", "0"),
+            ("ssid", ssid),
+            ("wpa_psk", send_psk),
+            ("mode", "0"),
+            ("channel", "0"),
+            ("encrypt", "0"),
+            ("authtype", str(authtype)),
+            ("keyformat", "0"),
+            ("defkey", "0"),
+        ]
+        self.request(session, "set_wifi.cgi", params, expect="result=")
 
     # -- light / siren (cmd=2109) ---------------------------------------------
 
@@ -244,6 +485,19 @@ class OkamClient:
         """Set image saturation (param=8, 0..255, firmware default 128)."""
         self._image_param(session, 8, value, "saturation")
 
+    def reset_image_settings(self, session: OkamSession) -> None:
+        """Reset brightness, contrast, saturation, and hue to 128 (param=7).
+
+        The firmware handler ignores the value and applies 128 to all four
+        parameters; value=0 is sent because CgiCameraControl requires both
+        param and value in the query string.
+        """
+        self.request(
+            session,
+            "camera_control.cgi",
+            [("param", "7"), ("value", "0")],
+        )
+
     def speaker_volume(self, session: OkamSession, level: int) -> None:
         self.request(session, "camera_control.cgi", [("param", "25"), ("value", str(level))])
 
@@ -328,6 +582,47 @@ class OkamClient:
             cmd = base + 2 * index
         self.request(session, "decoder_control.cgi",
                      [("command", str(cmd)), ("onestep", "0")])
+
+    def get_guard_preset(self, session: OkamSession) -> int | None:
+        """Read default/guard preset slot (get_sensor_preset.cgi?cmd=1 -> presetid).
+
+        Returns 0 when off, 1..16 for a configured slot, or None when the camera
+        reports result=-1 or omits a valid presetid.
+        """
+        vars_ = self.request(
+            session,
+            "get_sensor_preset.cgi",
+            [("cmd", "1")],
+            expect="presetid",
+        )
+        if vars_.get("result") == "-1":
+            return None
+        raw = vars_.get("presetid")
+        if raw is None:
+            return None
+        try:
+            preset_id = int(raw)
+        except ValueError:
+            return None
+        return preset_id if 0 <= preset_id <= 16 else None
+
+    def set_guard_preset(self, session: OkamSession, preset_id: int) -> None:
+        """Set default/guard preset slot (set_sensor_preset.cgi, sensorid=255, 0..5).
+
+        0 disables the guard preset; 1..5 selects the corresponding preset slot.
+        The return-after-idle delay is fixed in firmware (no timeout parameter).
+        """
+        if (
+            isinstance(preset_id, bool)
+            or not isinstance(preset_id, int)
+            or not 0 <= preset_id <= 5
+        ):
+            raise ValueError("guard preset must be an integer 0..5")
+        self.request(
+            session,
+            "set_sensor_preset.cgi",
+            [("sensorid", "255"), ("presetid", str(preset_id))],
+        )
 
     def reboot(self, session: OkamSession) -> None:
         """Reboot the camera (RTSP/encoder restart). Destructive-adjacent: expose

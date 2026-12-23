@@ -2188,8 +2188,10 @@ class TestDevicePageControlsAndReloadSuppression(unittest.IsolatedAsyncioTestCas
         self.assertFalse(hasattr(sw_mod.OkamTracking, "_attr_entity_category"))
         self.assertEqual(sw_mod.OkamOsdSwitch._attr_name, "Show timestamp on video")
         self.assertEqual(sw_mod.OkamOsdSwitch._attr_entity_category, "config")
+        self.assertTrue(getattr(sw_mod.OkamOsdSwitch, "_attr_entity_registry_enabled_default", True))
         self.assertEqual(sw_mod.OkamHideLedSwitch._attr_name, "Hide status LED")
         self.assertEqual(sw_mod.OkamHideLedSwitch._attr_entity_category, "config")
+        self.assertFalse(sw_mod.OkamHideLedSwitch._attr_entity_registry_enabled_default)
         self.assertEqual(sw_mod.OkamHumanoidFrameSwitch._attr_name, "Show person outline")
         self.assertEqual(sw_mod.OkamHumanoidFrameSwitch._attr_entity_category, "config")
         self.assertEqual(num_mod.OkamVolumeNumber._attr_entity_category, "config")
@@ -2419,6 +2421,8 @@ class TestConfigFlowQrAndOptions(unittest.IsolatedAsyncioTestCase):
         form = await flow.async_step_init()
         top_keys = {k.schema: v for k, v in form["data_schema"].schema.items()}
         self.assertIn("rtsp_password", top_keys)
+        self.assertIn("sidebar_panel", top_keys)
+        self.assertFalse(next(k.default for k in form["data_schema"].schema if k.schema == "sidebar_panel"))
         self.assertIn("advanced", top_keys)
         self.assertNotIn("local_detection", top_keys)
         self.assertNotIn("detection_hold_seconds", top_keys)
@@ -2467,10 +2471,22 @@ class TestConfigFlowQrAndOptions(unittest.IsolatedAsyncioTestCase):
                 "detection_hold_seconds": 180,
                 "event_port": 3010,
                 "event_strict_peer": True,
+                "sidebar_panel": False,
             },
         )
 
-        # Coexist mode: advanced section contains only go2rtc_url.
+        # Opting in to sidebar_panel saves True in both owner and coexist modes.
+        opt_in_owner = await flow.async_step_init(
+            {
+                "rtsp_password": "old",
+                "sidebar_panel": True,
+                "advanced": {"go2rtc_url": ""},
+            }
+        )
+        self.assertEqual(opt_in_owner["type"], "create_entry")
+        self.assertTrue(opt_in_owner["data"]["sidebar_panel"])
+
+        # Coexist mode: advanced section contains only go2rtc_url, sidebar_panel allowed.
         coexist_entry = _FakeEntry(
             entry_id="opt-2",
             data={"host": "198.51.100.11", "owner_password": "pw", "user_id": ""},
@@ -2489,6 +2505,13 @@ class TestConfigFlowQrAndOptions(unittest.IsolatedAsyncioTestCase):
             ].schema.schema
         }
         self.assertEqual(c_adv_keys, {"go2rtc_url"})
+        c_top_keys = {k.schema for k in c_form["data_schema"].schema}
+        self.assertIn("sidebar_panel", c_top_keys)
+        c_opt_in = await coexist_flow.async_step_init(
+            {"sidebar_panel": True, "advanced": {"go2rtc_url": ""}}
+        )
+        self.assertEqual(c_opt_in["type"], "create_entry")
+        self.assertTrue(c_opt_in["data"]["sidebar_panel"])
 
 
 class TestLastMotionImageEntity(unittest.IsolatedAsyncioTestCase):

@@ -46,6 +46,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
             for d in ("up", "down", "left", "right")
         ]
         buttons.append(OkamPTZStop(coordinator, entry.entry_id, "ptz_stop"))
+    buttons.append(OkamResetImageSettings(coordinator, entry.entry_id, "reset_image_settings"))
     buttons.append(OkamEnableRtspOnvif(coordinator, entry.entry_id, "enable_rtsp_onvif"))
     buttons.append(OkamSyncClock(coordinator, entry.entry_id, "sync_clock"))
     buttons.append(OkamReboot(coordinator, entry.entry_id, "reboot"))
@@ -84,6 +85,7 @@ class OkamPresetSet(OkamEntity, ButtonEntity):
     """
 
     _attr_entity_category = EntityCategory.CONFIG
+    _attr_entity_registry_enabled_default = False
     _attr_icon = "mdi:content-save"
 
     def __init__(self, coordinator: OkamCoordinator, entry_id: str, index: int) -> None:
@@ -220,6 +222,29 @@ class OkamPTZStop(OkamEntity, ButtonEntity):
         self.coordinator.data.status["preset_cruise_status_h"] = "0"
         self.coordinator.data.status["preset_cruise_status_v"] = "0"
         self.coordinator.async_update_listeners()
+
+
+class OkamResetImageSettings(OkamEntity, ButtonEntity):
+    """Reset brightness, contrast, saturation, and hue back to default (128)."""
+
+    _attr_name = "Reset image settings"
+    _attr_icon = "mdi:restore"
+    _attr_entity_category = EntityCategory.CONFIG
+    _attr_entity_registry_enabled_default = False
+
+    def __init__(self, coordinator: OkamCoordinator, entry_id: str, suffix: str) -> None:
+        super().__init__(coordinator, entry_id, suffix)
+
+    async def async_press(self) -> None:
+        await self.coordinator.async_command(
+            lambda client, session: client.reset_image_settings(session)
+        )
+        self.coordinator.data.camera_params["vbright"] = "128"
+        self.coordinator.data.camera_params["vcontrast"] = "128"
+        self.coordinator.data.camera_params["vsaturation"] = "128"
+        self.async_write_ha_state()
+        self.coordinator.async_update_listeners()
+        await self.coordinator.async_request_heavy_refresh()
 
 
 class OkamEnableRtspOnvif(OkamEntity, ButtonEntity):

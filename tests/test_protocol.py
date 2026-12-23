@@ -239,6 +239,13 @@ class TestOkamClientCommands(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     fn(self.session, bad)
 
+        self.session.request.reset_mock()
+        self.client.reset_image_settings(self.session)
+        path, params = self.session.request.call_args.args
+        self.assertEqual(path, "camera_control.cgi")
+        p = dict(params)
+        self.assertEqual((p["param"], p["value"]), ("7", "0"))
+
     def test_clock_format_commands(self) -> None:
         self.session.request.return_value = "var osd_12h_mode=1;\nresult=0;"
         parsed = self.client.clock_time_format_status(self.session)
@@ -274,6 +281,47 @@ class TestOkamClientCommands(unittest.TestCase):
         for bad in (-1, 3, True, False, 1.0, "1"):
             with self.assertRaises(ValueError):
                 self.client.clock_date_format(self.session, bad)
+
+    def test_guard_preset_commands(self) -> None:
+        self.session.request.return_value = (
+            "result= 0;\r\nvar cmd=1;\r\nvar sensorid=-1073741824;\r\nvar presetid=3;\r\n"
+        )
+        self.assertEqual(self.client.get_guard_preset(self.session), 3)
+        path, params = self.session.request.call_args.args
+        self.assertEqual(path, "get_sensor_preset.cgi")
+        self.assertEqual(dict(params)["cmd"], "1")
+        self.assertEqual(self.session.request.call_args.kwargs["expect"], "presetid")
+
+        self.session.request.return_value = (
+            "result= 0;\r\nvar cmd=1;\r\nvar sensorid=0;\r\nvar presetid=0;\r\n"
+        )
+        self.assertEqual(self.client.get_guard_preset(self.session), 0)
+
+        for body in (
+            "var result=-1;\r\n",
+            "result= 0;\r\nvar result=-1;\r\n",
+            "var result=-1;\r\nvar presetid=2;\r\n",
+            "var result=0;\r\nvar cmd=1;\r\n",
+            "var result=0;\r\nvar presetid=abc;\r\n",
+            "var result=0;\r\nvar presetid=17;\r\n",
+            "var result=0;\r\nvar presetid=-1;\r\n",
+        ):
+            self.session.request.return_value = body
+            self.assertIsNone(self.client.get_guard_preset(self.session))
+
+        # Handler emits 0 bytes on success; P2P wrapper sends "result= 0;\r\n".
+        self.session.request.return_value = "result= 0;\r\n"
+        for preset_id in range(6):
+            self.session.request.reset_mock()
+            self.client.set_guard_preset(self.session, preset_id)
+            path, params = self.session.request.call_args.args
+            self.assertEqual(path, "set_sensor_preset.cgi")
+            p = dict(params)
+            self.assertEqual((p["sensorid"], p["presetid"]), ("255", str(preset_id)))
+            self.assertEqual(self.session.request.call_args.kwargs["expect"], "result=")
+        for bad in (-1, 6, 16, True, False, 1.0, "1"):
+            with self.assertRaises(ValueError):
+                self.client.set_guard_preset(self.session, bad)
 
     def test_ir_led_brightness_commands(self) -> None:
         self.session.request.return_value = "var value=65;\r\n"

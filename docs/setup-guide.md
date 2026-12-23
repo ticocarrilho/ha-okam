@@ -11,7 +11,7 @@ You can run your camera **100% locally** (no O-KAM app) or **keep the O-KAM app 
 | Feature | Full Local | Keep App + All Controls (1-time login) | Keep App (No Login) |
 |---|---|---|---|
 | Live RTSP video (all lenses, main + sub) | Yes | Yes | Yes |
-| PTZ move, stop, presets & patrol | Yes | Yes | ONVIF move/stop only |
+| PTZ move, stop, presets, default preset & patrol | Yes | Yes | ONVIF move/stop only |
 | Spotlight, siren, night vision, night light mode, IR light brightness | Yes | Yes | No |
 | Speaker & microphone volume sliders | Yes | Yes | No |
 | Image rotation, anti-flicker, brightness/contrast/saturation, show timestamp on video, clock time & date formats, hide status LED | Yes | Yes | No |
@@ -23,7 +23,7 @@ You can run your camera **100% locally** (no O-KAM app) or **keep the O-KAM app 
 | O-KAM login needed | Never | Once at setup (never saved) | Never |
 | Works 100% offline (WAN blocked) | Yes | Yes (after setup; app needs internet) | Needs internet for the phone app |
 
-Text overlay works in no-login mode too. Person sensitivity (`Level 0` - `Level 3`, owner mode) adjusts how readily built-in person detection triggers; try the levels live to see which works best in your scene. Clock date format remembers the last choice made in Home Assistant (the camera does not report its current date format, so changes made in the O-KAM app will not update HA).
+Text overlay works in no-login mode too. Person sensitivity (`Level 0` - `Level 3`, owner mode) adjusts how readily built-in person detection triggers; try the levels live to see which works best in your scene. Clock date format remembers the last choice made in Home Assistant (the camera does not report its current date format, so changes made in the O-KAM app will not update HA). Save a preset first (**Save preset 1-5**, hidden by default under **Configuration** on the device page) before picking it as **Default preset** (under **Configuration**) so the camera has a stored position to return to after sitting idle (fixed built-in delay).
 
 ---
 
@@ -149,11 +149,48 @@ How the camera's control channel behaves across routers depends on which P2P tra
 
 - **Newer `HLP2P` cameras (UDP `65530`)**: both the initial handshake (`65530`) and the dynamic session port are initiated **outbound from Home Assistant to the camera**. They work through routed VLANs, double-NAT, and VPNs (such as Tailscale) automatically with no special firewall rules, as long as HA can reach the camera's IP on UDP `65530`, dynamic UDP ports, and TCP `10554`+ / `10080` (for RTSP/ONVIF).
 - **Classic `PPPP` cameras (UDP `32108`)**: Home Assistant sends discovery to `<camera_ip>:32108`, but the camera **replies from a random ephemeral UDP source port** back to HA's port.
-  - Because the reply comes from a different port than `32108`, **stateful firewalls or NAT (including VPN subnet-router SNAT/masquerading)** often drop the reply even when TCP RTSP (`10554`) works fine.
+  - Because the reply comes from a different port than `32108`, **stateful firewalls or NAT (including VPN subnet-router SNAT/masquerading)** often drop the reply even when TCP RTSP (`10554`) and ONVIF (`10080`) appear open.
   - **Between routed VLANs (no NAT)**: allow UDP from `<ha_ip> -> <camera_ip>:32108` AND allow UDP from `<camera_ip>:any -> <ha_ip>:any`, plus TCP `10554`+ and `10080`.
   - **Across NAT / double-NAT / VPN SNAT**: either disable SNAT between the subnets (with a static return route on the camera's router) or forward incoming UDP from `<camera_ip>` on the router doing NAT to `<ha_ip>` **without remapping the destination port** (preserve the exact UDP port; do not map a port range to a port range).
 
 ---
+
+## Change WiFi network
+
+WiFi cameras set up in **Full Local** or **Keep app + all controls** mode can switch WiFi networks from **Configure -> Change WiFi network**. Ethernet-only and Keep app no-login cameras do not show this option.
+
+1. Open your camera under **Settings -> Devices & services -> O-KAM Local** and tap **Configure**.
+2. Tap **Change WiFi network** and pick a **2.4 GHz** network (or enter a hidden network manually).
+3. If the new network is on a different router or subnet, turn on **New WiFi is on a different subnet**, tap **Submit** to reveal the field, and enter its `/24` subnet, wildcard, or an IP address on that subnet (for example `192.168.20.0/24`, `192.168.20.*`, or `192.168.20.50`) before continuing.
+4. Enter the WiFi password (skipped automatically for open networks), then confirm that Home Assistant can reach the new network.
+5. Home Assistant sends the change once and waits up to 90 seconds to find and verify the camera again (checking the old IP, LAN broadcast discovery, your primary `/24` subnet, and any target subnet you entered).
+
+Keep in mind:
+
+- This feature is experimental; keep QR setup handy if the camera does not reconnect.
+- The camera disconnects and may return at a different IP address. Home Assistant updates the saved address only after verifying the camera responds with the same credentials.
+- Open (no-password) networks save the new WiFi name, but the camera may need a power cycle to connect to it.
+- If the new network is on a different subnet or VLAN and you did not declare it beforehand (or it still times out), enter the camera's new IP (from your router's DHCP client list) or its `/24` subnet (for example `192.168.20.0/24` or `192.168.20.*`) on the recovery screen to search and verify it without resending WiFi settings. You can also correct a stale IP later using **Camera IP address** (**Configure -> Camera settings** on online WiFi cameras in Full Local or Keep app + all controls mode, or directly under **Configure** on wired, no-login, or currently offline cameras; the new address is verified before saving). Setting a DHCP reservation on your router helps keep the address stable.
+- **Classic `PPPP` cameras (UDP `32108`) across NAT or stateful firewalls:** moving a `PPPP` camera to a subnet separated by stateful NAT or a firewall can block Home Assistant rediscovery and local control (even if live RTSP video and ONVIF ports still appear reachable), because `PPPP` replies come from random ephemeral UDP ports. Check **[Cameras on a different subnet, VLAN, or VPN](#cameras-on-a-different-subnet-vlan-or-vpn-eg-tailscale)** above before moving a camera across routers.
+- If the password was wrong, the camera stays offline until you hold its physical reset button and re-run **[Path A (QR setup)](#path-a-not-on-wifi-yet-fresh-or-factory-reset---100-cloud-free)** from **Add integration** (or re-pair in the O-KAM app if keeping the app).
+
+---
+
+## O-KAM cameras sidebar panel
+
+The **O-KAM cameras** sidebar panel is optional and off by default. To enable it:
+
+1. Open any camera under **Settings -> Devices & services -> O-KAM Local** and tap **Configure** (on online WiFi cameras in Full Local or Keep app + all controls mode, choose **Camera settings**).
+2. Turn on **Show O-KAM cameras sidebar panel** and tap **Submit**.
+3. Enabling reloads the camera entry and adds **O-KAM cameras** to the sidebar (it also loads automatically on Home Assistant startup while enabled on any camera).
+
+The panel groups each camera's controls into **Image**, **Night and light**, **Motion**, **PTZ**, and a collapsed **Details** section (omitting anything your camera model or setup mode does not expose). When the camera exposes an image, the top of each camera section shows a still **Preview** that refreshes about every 10 seconds and on camera state updates. Controls that are hidden by default do not appear in the panel until you enable them on the camera's device page. The camera's device page remains the primary control surface and hosts the live video streams.
+
+To turn the panel off, disable **Show O-KAM cameras sidebar panel** on every camera where you turned it on, then restart Home Assistant (disabling takes effect after the next restart).
+
+### Hidden-by-default controls
+
+To keep new setups clean, **Save preset 1-5**, **Anti-flicker**, **Clock time format**, **Clock date format**, **Reset image settings** (experimental), and **Hide status LED** are hidden by default under **Configuration** on the camera's device page (entities you already enabled stay enabled; **Default preset** and **Show timestamp on video** remain visible under **Configuration**). You can enable any hidden control from the camera's device page by opening the hidden/disabled entities list in the **Configuration** card footer, selecting the entity, and enabling it. Entity IDs and names are unchanged.
 
 ## Optional: Local motion detection (experimental)
 

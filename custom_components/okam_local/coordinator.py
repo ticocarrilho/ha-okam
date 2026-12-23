@@ -31,6 +31,17 @@ _LOGGER = logging.getLogger(__name__)
 _SESSION_IDLE_TTL = 20.0  # camera drops idle P2P sessions well before 30s
 
 
+def _parse_guard_preset(raw: str | None) -> str | None:
+    """Parse a watch_preset / guard preset integer in firmware range 0..16."""
+    if raw is None or raw == "":
+        return None
+    try:
+        val = int(raw)
+    except ValueError:
+        return None
+    return str(val) if 0 <= val <= 16 else None
+
+
 @dataclass
 class OkamData:
     status: dict[str, str] = field(default_factory=dict)
@@ -44,6 +55,7 @@ class OkamData:
     humanoid_frame: str = "0"
     humanoid_sensitive: str | None = None
     clock_12h_mode: str | None = None
+    guard_preset: str | None = None
     ir_led_brightness: str | None = None
     motion_armed: str = "0"
     siren_status: str = "0"
@@ -161,6 +173,7 @@ class OkamCoordinator(DataUpdateCoordinator[OkamData]):
 
     def _fill_poll(self, data: OkamData) -> None:
         data.status = self._call(lambda client, s: client.get_status(s).raw)
+        status_guard = _parse_guard_preset(data.status.get("watch_preset"))
         if self.is_coexist or not self._heavy:
             # Coexistence mode (ExUser 254) only permits get_status.cgi; light
             # polls also skip heavy details to keep the 30s cadence fast.
@@ -173,6 +186,11 @@ class OkamCoordinator(DataUpdateCoordinator[OkamData]):
             data.humanoid_frame = self.data.humanoid_frame
             data.humanoid_sensitive = self.data.humanoid_sensitive
             data.clock_12h_mode = self.data.clock_12h_mode
+            data.guard_preset = (
+                self.data.guard_preset
+                if self.is_coexist or status_guard is None
+                else status_guard
+            )
             data.ir_led_brightness = self.data.ir_led_brightness
             data.motion_armed = self.data.motion_armed
             data.wifi_rssi = self.data.wifi_rssi
@@ -230,6 +248,20 @@ class OkamCoordinator(DataUpdateCoordinator[OkamData]):
             )
         except OkamError:
             data.clock_12h_mode = self.data.clock_12h_mode
+        if status_guard is not None:
+            data.guard_preset = status_guard
+        elif data.status.get("haveMotor", "1") != "0":
+            try:
+                guard = self._call(lambda client, s: client.get_guard_preset(s))
+                data.guard_preset = (
+                    str(guard)
+                    if guard is not None and 0 <= guard <= 16
+                    else self.data.guard_preset
+                )
+            except OkamError:
+                data.guard_preset = self.data.guard_preset
+        else:
+            data.guard_preset = self.data.guard_preset
         try:
             ir_raw = self._call(
                 lambda client, s: client.ir_led_brightness_status(s)

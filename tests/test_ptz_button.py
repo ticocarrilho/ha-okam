@@ -198,5 +198,61 @@ class TestOkamPTZMove(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(coord.ptz_busy)
 
 
+class TestOkamResetImageSettings(unittest.IsolatedAsyncioTestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.btn_mod = _load_button_module()
+
+    async def test_owner_only_and_coexist_absent(self) -> None:
+        added_owner = []
+        coord = _make_coordinator(is_coexist=False)
+        coord.data = types.SimpleNamespace(status={"haveMotor": "0"}, camera_params={})
+        entry = types.SimpleNamespace(entry_id="entry1", runtime_data=coord)
+        await self.btn_mod.async_setup_entry(None, entry, added_owner.extend)
+        by_key = {b.key: b for b in added_owner}
+        self.assertIn("reset_image_settings", by_key)
+        btn = by_key["reset_image_settings"]
+        self.assertEqual(btn._attr_name, "Reset image settings")
+        self.assertEqual(btn._attr_icon, "mdi:restore")
+        self.assertEqual(btn._attr_entity_category, "config")
+        self.assertFalse(btn._attr_entity_registry_enabled_default)
+        self.assertFalse(self.btn_mod.OkamResetImageSettings._attr_entity_registry_enabled_default)
+        self.assertFalse(self.btn_mod.OkamPresetSet._attr_entity_registry_enabled_default)
+        self.assertTrue(getattr(self.btn_mod.OkamPreset, "_attr_entity_registry_enabled_default", True))
+        self.assertTrue(getattr(self.btn_mod.OkamCenter, "_attr_entity_registry_enabled_default", True))
+
+        added_coexist = []
+        coord_cx = _make_coordinator(is_coexist=True)
+        coord_cx.data = types.SimpleNamespace(status={"haveMotor": "1"}, camera_params={})
+        entry_cx = types.SimpleNamespace(entry_id="entry2", runtime_data=coord_cx)
+        await self.btn_mod.async_setup_entry(None, entry_cx, added_coexist.extend)
+        self.assertNotIn("reset_image_settings", {b.key for b in added_coexist})
+
+    async def test_press_calls_reset_and_sets_optimistic_defaults(self) -> None:
+        coord = _make_coordinator(is_coexist=False)
+        coord.data = types.SimpleNamespace(
+            status={},
+            camera_params={"vbright": "200", "vcontrast": "90", "vsaturation": "175"},
+        )
+        coord.async_request_heavy_refresh = AsyncMock()
+        btn = self.btn_mod.OkamResetImageSettings(coord, "entry1", "reset_image_settings")
+        written = []
+        btn.async_write_ha_state = lambda: written.append(True)
+
+        await btn.async_press()
+
+        coord.async_command.assert_awaited_once()
+        client = MagicMock()
+        sess = MagicMock()
+        coord.async_command.call_args.args[0](client, sess)
+        client.reset_image_settings.assert_called_once_with(sess)
+        self.assertEqual(coord.data.camera_params["vbright"], "128")
+        self.assertEqual(coord.data.camera_params["vcontrast"], "128")
+        self.assertEqual(coord.data.camera_params["vsaturation"], "128")
+        self.assertEqual(len(written), 1)
+        coord.async_update_listeners.assert_called_once()
+        coord.async_request_heavy_refresh.assert_awaited_once()
+
+
 if __name__ == "__main__":
     unittest.main()
