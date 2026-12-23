@@ -224,7 +224,7 @@
       },
       "wifi_timeout": {
         "title": "Camera not found yet",
-        "description": "Home Assistant has not found the camera on **\"{ssid}\"** yet, so the saved IP (**{host}**) was left unchanged.\n\n- Tap **Submit** to enter the camera's new IP or subnet to search.\n- Check your router's DHCP client list if it moved to another subnet.\n- Close this dialog to keep the saved IP, or reset and use QR setup if it never connects (see the [setup guide](https://github.com/ticocarrilho/ha-okam/blob/main/docs/setup-guide.md#change-wifi-network))."
+        "description": "Home Assistant has not found the camera on **\"{ssid}\"** yet, so the saved IP (**{host}**) was left unchanged.\n\n- Tap **Submit** to enter the camera's new IP or subnet to search.\n- Check your router's DHCP client list if it moved to another subnet.\n- Close this dialog to keep the saved IP, or reset and use QR setup if it never connects (see the setup guide, Change WiFi network section)."
       },
       "wifi_recovery": {
         "title": "Find camera on new IP or subnet",
