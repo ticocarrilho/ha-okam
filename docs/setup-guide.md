@@ -17,13 +17,13 @@ You can run your camera **100% locally** (no O-KAM app) or **keep the O-KAM app 
 | Image rotation, anti-flicker, brightness/contrast/saturation, show timestamp on video, clock time & date formats, hide status LED | Yes | Yes | No |
 | Live text overlay and corner positions (`Text on video` entity, `set_osd` service) | Yes | Yes | Yes |
 | Person tracking, show person outline, person sensitivity, motion detection | Yes | Yes | No |
-| Local motion detection (`Motion` binary sensor + `Last motion` image, opt-in) | Yes (opt-in) | Yes (opt-in; stops phone push while enabled) | No |
+| Local motion detection (`Motion` binary sensor + `Last motion` image) | Yes (on by default for new setups) | Yes (opt-in; stops phone push while enabled) | No |
 | Clock sync, restart, WiFi network & signal, main/sub stream bitrate & fps | Yes | Yes | Firmware version / CPU / memory / active connections only |
 | O-KAM Pro mobile app still works | No (cloud removed) | Yes | Yes |
 | O-KAM login needed | Never | Once at setup (never saved) | Never |
 | Works 100% offline (WAN blocked) | Yes | Yes (after setup; app needs internet) | Needs internet for the phone app |
 
-Text overlay works in no-login mode too. Person sensitivity (`Level 0` - `Level 3`, owner mode) adjusts how readily built-in person detection triggers; try the levels live to see which works best in your scene. Clock date format remembers the last choice made in Home Assistant (the camera does not report its current date format, so changes made in the O-KAM app will not update HA). Save a preset first (**Save preset 1-5**, hidden by default under **Configuration** on the device page) before picking it as **Default preset** (under **Configuration**) so the camera has a stored position to return to after sitting idle (fixed built-in delay).
+Text overlay works in no-login mode too. Person sensitivity (`Level 0` - `Level 3`, experimental, owner mode) adjusts how readily built-in person detection triggers; try the levels live to see which works best in your scene. Clock date format remembers the last choice made in Home Assistant (the camera does not report its current date format, so changes made in the O-KAM app will not update HA). Save a preset first (**Save preset 1-5**, hidden by default under **Configuration** on the device page) before picking it as **Default preset** (under **Configuration**) so the camera has a stored position to return to after sitting idle (fixed built-in delay).
 
 ---
 
@@ -33,7 +33,9 @@ Text overlay works in no-login mode too. Person sensitivity (`Level 0` - `Level 
 |---|---|---|
 | Not on WiFi yet (fresh or factory-reset) | 100% local, no O-KAM app | [Path A](#path-a-not-on-wifi-yet-fresh-or-factory-reset---100-cloud-free) |
 | Plugged in via Ethernet (not paired to app) | 100% local, no WiFi/QR needed | [Path B](#path-b-plugged-in-via-ethernet-not-paired-to-app---100-cloud-free) |
+| Several fresh / unbound cameras on your LAN | Adopt a batch together in one wizard | [Bulk local adoption](#bulk-local-adoption-multiple-unbound-cameras) |
 | Already in the O-KAM app | Keep using the app + add to HA | [Path C](#path-c-already-in-the-o-kam-app---keep-the-app--add-to-ha) |
+| Several cameras already in the O-KAM app | Import a batch with one 1-time login | [Import many from your O-KAM account](#import-many-cameras-from-your-o-kam-account) |
 | Already in the O-KAM app | Remove app/cloud, unlock all controls | [Path D](#path-d-already-in-the-o-kam-app---go-fully-local) |
 
 *(Not on WiFi yet and want to **keep** the O-KAM app? Set up the camera in the O-KAM app first, then follow [Path C](#path-c-already-in-the-o-kam-app---keep-the-app--add-to-ha).)*
@@ -58,24 +60,60 @@ Copy `custom_components/okam_local` into your Home Assistant `<config>/custom_co
 
 ### Path A: Not on WiFi yet (fresh or factory-reset) - 100% cloud-free
 
-No O-KAM app or vendor account is ever needed.
+> **Experimental:** Multi-camera QR pairing sessions are experimental and have not yet been live-verified on a real multi-camera Home Assistant setup.
 
-1. Power on the camera and make sure it is in pairing mode (if it was previously paired, hold the physical reset button until it resets).
+No O-KAM app or vendor account is ever needed. The same **30-minute pairing session** works for 1 camera or an assembly line of many:
+
+1. Power on each camera and make sure it is in pairing mode (if it was previously paired, hold the physical reset button until it resets).
 2. In Home Assistant, go to **Settings -> Devices & services -> Add integration -> O-KAM Local**.
-3. Choose **Camera not on WiFi yet (fresh or factory-reset)** -> **Fully local - show QR code (no app)**.
-4. Enter your **2.4 GHz** WiFi name and password (5 GHz is not supported by these cameras; leave password blank for open WiFi).
-5. Turn your screen brightness up and hold the QR code 15-25 cm in front of the camera lens.
-   - Tip: if the QR code is too small on your screen, copy the full-screen link shown below the QR and open it in a new browser tab.
-6. The camera chimes and says *"Wireless connected"*. Wait ~15 seconds, then click **Submit** (if you are on Docker/VLANs where auto-discovery cannot see the camera, pick **Enter camera IP manually** under **Next step**).
-7. HA detects the unbound camera and opens **Set up this camera** (1-click local setup): enter a camera name, leave the RTSP password as `888888` unless you want a custom one, and click **Submit**.
+3. Choose **Camera not on WiFi yet (fresh or factory-reset)** -> **Fully local - show QR code (no app)** (or choose **Set up in O-KAM app first**, or go **Back to camera list** for manual IP/subnet setup).
+4. Before the QR code is shown, enter:
+   - Your **2.4 GHz** WiFi name and password (5 GHz is not supported by these cameras; leave password blank for open WiFi). The WiFi password stays in memory only while building the QR and is never saved by Home Assistant.
+   - **Name prefix** (default `Camera`): cameras are named `Prefix 01`, `Prefix 02`, and so on (continuing past any existing cameras with that prefix); you can rename cameras later on each camera's device page.
+   - **RTSP stream password**: prefilled from your current session default (or `888888`).
+   - **Show O-KAM cameras sidebar panel**: off by default; when checked, enables the sidebar panel on the **first added camera** in the session (turn it off later under **Configure** and restart Home Assistant).
+5. Turn screen brightness up and hold the QR code **15-25 cm** in front of each camera lens:
+   - Wait for the chime and *"Wireless connected"*, then move to the next camera. Home Assistant watches your LAN in the background, skips cameras already configured or paired to an app, and adopts and saves each new unbound camera one by one (with motion alerts routed to **Home Assistant** by default, changeable anytime on each camera's device page).
+   - If you are not watching the live link below, wait **~15-20 seconds** after the last camera says *"Wireless connected"* before tapping **Submit** so Home Assistant finishes adding it.
+   - **Second screen or printout:** open the full-screen QR link shown below the QR on a tablet/laptop/second browser tab to see the live count, countdown timer, per-camera status list, **Stop session** button, and optional screen wake-lock + added/error chimes (browsers may require tapping **Enable sound alerts** first; if audio or wake-lock is unavailable, setup still works silently). **Warning:** the QR code encodes your WiFi password in plain text — if you print it, **shred the printout** when you are done.
+6. When finished, tap **Stop session** on the QR page or **Submit** in Home Assistant. Stopping invalidates the QR code link immediately (while keeping final status visible briefly on an open second screen), and any camera currently being saved completes before the session closes. Closing the Home Assistant dialog without tapping **Submit** leaves the background session running so a second screen can keep pairing — tap **Stop session** on the QR page when done, start a new QR session (which automatically stops the previous one), or let it **auto-stop after 30 minutes**.
+7. Review the summary (added, live video pending, already in Home Assistant, failed; per-camera lines list failures and live-video-pending items first) and tap **Submit** to close the wizard.
+   - If **0 cameras** joined: confirm you used **2.4 GHz** WiFi, confirm the camera is in pairing mode (hold the physical reset button if it was paired before), or choose **Add integration -> O-KAM Local -> Enter IP address or scan subnet** (useful on Docker/VLANs or when re-adding a reset camera).
+   - If a camera shows **added (live video pending)**: open its device page, enable **Enable RTSP / ONVIF** under **Diagnostic**, and press it.
 
 ### Path B: Plugged in via Ethernet (not paired to app) - 100% cloud-free
 
 No WiFi, no QR code, and no O-KAM app needed.
 
 1. Plug the camera into your router or switch with an Ethernet cable and power it on.
-2. In Home Assistant, go to **Settings -> Devices & services -> Add integration -> O-KAM Local** and pick the discovered camera IP (once you have at least one camera added, HA also shows automatic discovery cards for additional cameras).
-3. HA sees the camera is unbound and opens **Set up this camera** (1-click local setup): enter a camera name and click **Submit**.
+2. In Home Assistant, go to **Settings -> Devices & services -> Add integration -> O-KAM Local** and pick the discovered camera IP (once active, HA also scans your LAN automatically in the background — see [Automatic LAN discovery](#automatic-lan-discovery) below).
+3. HA sees the camera is unbound and opens **Set up this camera** (1-click local setup): enter a camera name (and optional RTSP stream password, default `888888`) and click **Submit**. Motion alerts are routed to **Home Assistant** by default (changeable anytime on the camera's device page).
+
+*Adding multiple cameras?* Already-configured cameras are hidden from the picker (including after manual subnet scans). When multiple unbound cameras are ready, you can adopt them together using [Bulk local adoption](#bulk-local-adoption-multiple-unbound-cameras) below; paired cameras stay on Import or manual single setup. Within a running Home Assistant session, the wizard remembers your last RTSP stream password, manual IP/subnet target, and (for manual-credentials setups) motion-alert choice in memory so you do not have to retype them for every camera (cleared on restart; **Keep app + all controls** always defaults to **O-KAM app**, and O-KAM account and WiFi passwords are never cached).
+
+### Bulk local adoption (multiple unbound cameras)
+
+> **Experimental:** Bulk local adoption is experimental and has not yet been live-verified on a real multi-camera Home Assistant setup. For cameras not on WiFi yet, use the experimental [Path A QR pairing session](#path-a-not-on-wifi-yet-fresh-or-factory-reset---100-cloud-free).
+
+Use this when you have two or more factory-fresh or app-deleted (unbound) cameras already on your network (for example via Ethernet or after WiFi setup):
+
+1. Open the batch discovery card (shown automatically when 4 or more new cameras appear on your LAN), or go to **Settings -> Devices & services -> Add integration -> O-KAM Local** and choose **Set up multiple ready cameras** (shown whenever 2 or more unconfigured cameras are found on your LAN or via a manual subnet scan).
+2. Home Assistant checks which discovered cameras are unbound:
+   - **0 unbound**: shows how many cameras were paired or did not answer, with options to jump straight into [Import many cameras from your O-KAM account](#import-many-cameras-from-your-o-kam-account) (default when paired cameras were found) or return to the camera list.
+   - **1 unbound**: jumps straight into the single-camera 1-click local setup screen when no other paired or unreachable cameras were found; otherwise opens the checklist so you can see the skipped-camera notes.
+   - **2 or more unbound**: opens the checklist with all unbound cameras pre-checked, labeled by IP address (plus the last 6 characters of the transport ID on newer `HLP2P` cameras, or a 6-character `ppp:<tag>` fingerprint tag on classic `PPPP` cameras, when known). Paired cameras are excluded with a plain count note; use Import or manual single setup for those.
+3. Uncheck any cameras you want to skip, then set shared defaults before Home Assistant touches any camera:
+   - **Name prefix** (default `Camera`): selected cameras get contiguous zero-padded names (`Prefix 01`, `Prefix 02`, ...). If you already have cameras with the same prefix from an earlier batch, numbering continues automatically after the highest existing number.
+   - **RTSP stream password**: prefilled from your current session default (or `888888`).
+   - **Motion alerts in Home Assistant**: on by default (no O-KAM app is paired).
+   - **Show O-KAM cameras sidebar panel**: off by default; when checked, enables the sidebar panel on the **first added camera** in the batch (so you only need to uncheck one camera if you turn it off later).
+4. Tap **Submit**. Home Assistant adopts and saves each camera one by one, finishing and saving each camera's credentials before starting the next:
+   - Already-completed cameras stay saved even if your phone screen locks, you switch tabs, or you close the dialog.
+   - A failure on one camera is isolated and reported in plain text without stopping the rest of the batch.
+   - If a camera's credentials were rotated and saved but live video unlock hit a transient error, it appears as **added (live video pending)**; open that camera's device page, enable **Enable RTSP / ONVIF** under **Diagnostic**, and press it.
+5. Review the summary counts and per-camera results (failures and live-video-pending items listed first), then tap **Submit** to finish.
+
+After bulk setup, you can enable the **O-KAM cameras** sidebar panel to preview each camera, blink its spotlight to see which physical unit it is, and rename it in place.
 
 ### Path C: Already in the O-KAM app -> Keep the app + add to HA
 
@@ -87,9 +125,10 @@ Unlocks **every** local control (spotlight, siren, speaker/mic volume, night vis
 
 1. In Home Assistant, go to **Settings -> Devices & services -> Add integration -> O-KAM Local** and pick the camera (or click **Configure -> Submit** on a discovery card).
 2. Choose **Keep app + all controls (1-time login)**.
-3. Sign in once with your O-KAM email/username and password -> click **Submit**.
+3. Sign in once with your O-KAM email/username and password (you can also set an optional camera name to override the O-KAM nickname, and an optional RTSP password used only if live video is not already enabled — cameras with live video already enabled keep their current video password) -> click **Submit**.
    - Your O-KAM password is **never saved**; HA extracts only the camera's local credentials and auto-enables live video and pan/tilt if needed.
    - *Signed up with Google or Apple (no password)?* Set an account password once in the O-KAM app under Account Settings, or use Option C2 below.
+4. On **Where should motion alerts go?**, pick **O-KAM app** (default, so your phone keeps getting push alerts) or **Home Assistant** (replaces O-KAM phone push alerts) -> click **Submit**. You can change this anytime under **Configuration** on the camera's device page.
 
 #### Option C2: Keep app + video & PTZ (no login)
 
@@ -103,6 +142,32 @@ No O-KAM login required; gives live video (all lenses), ONVIF pan/tilt, and CPU/
 2. In Home Assistant, go to **Settings -> Devices & services -> Add integration -> O-KAM Local** and pick the camera.
 3. Choose **Keep app + video & PTZ (no login)**.
 4. Enter a camera name and the exact local password you set in step 1 -> click **Submit**.
+
+### Import many cameras from your O-KAM account
+
+> **Experimental:** Bulk import from an O-KAM account is experimental and has not yet been live-verified on a real multi-camera Home Assistant setup.
+
+Use this when you have several cameras already paired to the O-KAM app and want to add them all with **one 1-time login** while keeping the app working:
+
+1. Go to **Settings -> Devices & services -> Add integration -> O-KAM Local** and choose **Import cameras from O-KAM account (one login for all)**. (If bulk local setup finds only paired cameras, its screen also lets you continue straight into this flow.)
+2. Enter your O-KAM email/username and password, plus an optional `/24` subnet (for example `192.168.20.0/24` or `192.168.20.*`) if your cameras are on another VLAN. Home Assistant automatically scans up to 3 `/24` subnets derived from cameras already configured in Home Assistant (most-populated subnets first, skipping Home Assistant's own primary subnet which broadcast already covers and any duplicate subnet you entered); still fill in the subnet field when no camera is configured yet on that subnet (for example, on a first-ever import or a new VLAN) or if your cameras span more than 3 subnets. Leave it blank if cameras are on the same network as Home Assistant or on one of those already-configured subnets.
+   - Your O-KAM password is used **once in memory** and is **never saved**.
+   - Home Assistant checks all O-KAM account regions together and combines cameras from every region that matches your email/username (if one region fails to respond or rejects the login while at least one other region succeeds, Home Assistant continues with the cameras from the region(s) that succeeded).
+   - Home Assistant scans your network and matches cameras **read-only** in a progress step first — nothing on any camera is changed until you confirm the checklist.
+   - **Matching speed note:** newer `HLP2P` cameras advertise their device ID on the LAN and match quickly, whereas large fleets of classic `PPPP` cameras can still take noticeably longer during matching (without timing out the login step) because Home Assistant must test unclaimed account records against each camera individually.
+   - If **0 cameras** match, you get plain guidance (check power/online status, subnet field, and account region) with options to retry, enter a subnet/IP manually, or return to the camera list.
+3. Review the checklist of matched cameras (all pre-checked, labeled with their O-KAM **nickname** and **IP address**, plus a short `ppp:<tag>` on classic `PPPP` cameras when known):
+   - Uncheck any cameras you want to skip.
+   - Already-added cameras are automatically excluded on re-run (with a count note).
+   - Cameras on your account that were not found on this network are listed by nickname, and unmatched LAN cameras are noted by count.
+4. Set shared defaults before Home Assistant updates any camera:
+   - **Motion alerts**: defaults to **O-KAM app** so your phone keeps getting push alerts (switch to **Home Assistant** only if you want HA to replace phone push alerts).
+   - **RTSP stream password (optional)**: used when enabling live video on cameras that do not have it yet (leave blank for `888888`, never prefilled); cameras with live video already enabled keep their current video password.
+   - **Show O-KAM cameras sidebar panel**: off by default; when checked, enables the panel on the **first added camera** in the batch.
+5. Tap **Submit**. Home Assistant connects, enables live video only for selected cameras that do not have it yet, and saves each camera immediately before moving to the next:
+   - Failures on individual cameras are isolated and shown in the summary without stopping the rest.
+   - If a camera shows **added (live video pending)**, open its device page, enable **Enable RTSP / ONVIF** under **Diagnostic**, and press it.
+6. Review the summary (by nickname, with failures and live-video-pending items listed first) and tap **Submit** to finish. Staged cloud credentials are cleared from memory when the flow finishes or cancels.
 
 ### Path D: Already in the O-KAM app -> Go fully local
 
@@ -130,14 +195,26 @@ When you enter a camera name (and optionally a custom RTSP password, which defau
 3. **Binds the camera to Home Assistant** and rotates the camera's owner password away from `888888` so nothing else on your LAN can take it over.
 4. **Verifies the new credentials** and reads the camera's unique device ID.
 5. **Unlocks local RTSP** (port `10554` for the main lens, plus `10555+` on multi-lens models) and **ONVIF** (`10080`) immediately, with no reboot required.
-6. **Saves the credentials** in Home Assistant's config entry storage and creates all entities.
+6. **Saves the credentials immediately** in Home Assistant's config entry storage, creates all entities, and routes motion alerts to **Home Assistant** by default (changeable anytime on the camera's device page).
 
 ---
 
 ## Switching modes later
 
-- **From Keep O-KAM App to Full Local**: go to **Settings -> Devices & services -> Add integration -> O-KAM Local**, pick the camera, choose **Fully local (removes app)**, tap **Delete Device** in the O-KAM app, and finish **Set up this camera**. Home Assistant updates the existing entry in place and unlocks all full-local entities.
-- **From Full Local back to the O-KAM App**: enable and press **Factory reset (keeps WiFi)** in the device's **Diagnostic** card (disabled by default) or hold the physical reset button, then pair the camera in the O-KAM app. To keep it in HA too, re-add it via **Add integration -> O-KAM Local** in **Keep app + all controls (1-time login)** or **Keep app + video & PTZ (no login)** mode (or delete the old HA entry).
+- **From Keep O-KAM App to Full Local**: go to **Settings -> Devices & services -> Add integration -> O-KAM Local**, choose **Enter IP address or scan subnet** (already-configured cameras are hidden from the picker), enter the camera's IP address, choose **Fully local (removes app)**, tap **Delete Device** in the O-KAM app, and finish **Set up this camera**. Home Assistant updates the existing entry in place and unlocks all full-local entities.
+- **From Full Local back to the O-KAM App**: enable and press **Factory reset (keeps WiFi)** in the device's **Diagnostic** card (disabled by default) or hold the physical reset button, then pair the camera in the O-KAM app. To keep it in HA too, either delete the old HA entry first and re-add normally, or go to **Add integration -> O-KAM Local**, choose **Enter IP address or scan subnet**, enter the camera's IP address, and pick **Keep app + all controls (1-time login)** or **Keep app + video & PTZ (no login)** to update the existing entry in place.
+
+---
+
+## Automatic LAN discovery
+
+Once at least one camera is set up in Home Assistant (no background discovery runs before your first manual **Add integration**), O-KAM Local scans your LAN automatically on startup and every **15 minutes** across both camera protocol generations (classic `PPPP` and newer `HLP2P`):
+
+- **1 to 3 new cameras:** Home Assistant creates an individual discovery card for each camera.
+- **4 or more new cameras:** Home Assistant collapses them into **one combined batch card** (`O-KAM Local (N cameras)`) that opens [Bulk local adoption](#bulk-local-adoption-multiple-unbound-cameras), keeping the Integrations page clean.
+- **Deduplication:** already-configured cameras are matched by camera ID and IP address and hidden from discovery cards, the setup picker, and manual subnet scans.
+- **Ignoring cards:** clicking **Ignore** on an individual camera card hides that camera from future discovery cards. Clicking **Ignore** on the combined batch card suppresses **all future batch cards** until you un-ignore it under **Settings -> Devices & services -> Show ignored integrations** (you can still run **Add integration -> O-KAM Local -> Set up multiple ready cameras** manually at any time).
+- **DHCP IP changes on classic `PPPP` cameras:** newer `HLP2P` cameras report their unique transport ID in LAN discovery replies, so Home Assistant still recognizes an already-configured camera if its IP changes. Classic `PPPP` cameras are also deduplicated by a discovery fingerprint saved during setup (older entries backfill automatically when empty once a scan sees them online at their saved IP), though setting a DHCP reservation on your router is still recommended to keep camera IPs stable (and update **Camera IP address** in **Configure** if a camera moves).
 
 ---
 
@@ -172,7 +249,7 @@ Keep in mind:
 - Open (no-password) networks save the new WiFi name, but the camera may need a power cycle to connect to it.
 - If the new network is on a different subnet or VLAN and you did not declare it beforehand (or it still times out), enter the camera's new IP (from your router's DHCP client list) or its `/24` subnet (for example `192.168.20.0/24` or `192.168.20.*`) on the recovery screen to search and verify it without resending WiFi settings. You can also correct a stale IP later using **Camera IP address** (**Configure -> Camera settings** on online WiFi cameras in Full Local or Keep app + all controls mode, or directly under **Configure** on wired, no-login, or currently offline cameras; the new address is verified before saving). Setting a DHCP reservation on your router helps keep the address stable.
 - **Classic `PPPP` cameras (UDP `32108`) across NAT or stateful firewalls:** moving a `PPPP` camera to a subnet separated by stateful NAT or a firewall can block Home Assistant rediscovery and local control (even if live RTSP video and ONVIF ports still appear reachable), because `PPPP` replies come from random ephemeral UDP ports. Check **[Cameras on a different subnet, VLAN, or VPN](#cameras-on-a-different-subnet-vlan-or-vpn-eg-tailscale)** above before moving a camera across routers.
-- If the password was wrong, the camera stays offline until you hold its physical reset button and re-run **[Path A (QR setup)](#path-a-not-on-wifi-yet-fresh-or-factory-reset---100-cloud-free)** from **Add integration** (or re-pair in the O-KAM app if keeping the app).
+- If the password was wrong, the camera stays offline until you hold its physical reset button and re-run **[Path A (QR setup)](#path-a-not-on-wifi-yet-fresh-or-factory-reset---100-cloud-free)** from **Add integration** (or re-pair in the O-KAM app if keeping the app). If the camera is still configured in Home Assistant, remove the old HA entry first or enter the camera's IP manually from **Add integration -> O-KAM Local -> Enter IP address or scan subnet**, since QR auto-discovery skips already-configured cameras.
 
 ---
 
@@ -180,13 +257,23 @@ Keep in mind:
 
 The **O-KAM cameras** sidebar panel is optional and off by default. To enable it:
 
-1. Open any camera under **Settings -> Devices & services -> O-KAM Local** and tap **Configure** (on online WiFi cameras in Full Local or Keep app + all controls mode, choose **Camera settings**).
+1. Open any camera under **Settings -> Devices & services -> O-KAM Local** and tap **Configure** (on online WiFi cameras in Full Local or Keep app + all controls mode, choose **Camera settings**), **or** check **Show O-KAM cameras sidebar panel** during [Path A (QR setup)](#path-a-not-on-wifi-yet-fresh-or-factory-reset---100-cloud-free), [Bulk local adoption](#bulk-local-adoption-multiple-unbound-cameras), or [Import many cameras from your O-KAM account](#import-many-cameras-from-your-o-kam-account) (which enables it on the first added camera in that batch or session).
 2. Turn on **Show O-KAM cameras sidebar panel** and tap **Submit**.
 3. Enabling reloads the camera entry and adds **O-KAM cameras** to the sidebar (it also loads automatically on Home Assistant startup while enabled on any camera).
 
-The panel groups each camera's controls into **Image**, **Night and light**, **Motion**, **PTZ**, and a collapsed **Details** section (omitting anything your camera model or setup mode does not expose). When the camera exposes an image, the top of each camera section shows a still **Preview** that refreshes about every 10 seconds and on camera state updates. Controls that are hidden by default do not appear in the panel until you enable them on the camera's device page. The camera's device page remains the primary control surface and hosts the live video streams.
+The panel groups each camera's controls into **Image**, **Night and light**, **Motion**, **PTZ**, and a collapsed **Details** section (omitting anything your camera model or setup mode does not expose). When the camera exposes an image, the top of each camera section shows a **still image preview** (not a live video stream) that loads only as you scroll near it and refreshes only visible cameras on staggered intervals that lengthen automatically for larger fleets (10 s for up to 10 cameras, 20 s for 11-19, 30 s for 20+) while the browser tab is visible. Updates to sensors inside a collapsed **Details** section do not rebuild the panel (they refresh when you expand **Details**), and camera picture/token-only updates patch the preview in place; other tracked camera state changes still rebuild the panel and refresh visible previews. Above the preview, each camera includes an identify bar:
 
-To turn the panel off, disable **Show O-KAM cameras sidebar panel** on every camera where you turned it on, then restart Home Assistant (disabling takes effect after the next restart).
+- **Inline rename** (admin users only): edit the camera's display name and tap **Save name** (or press Enter) to update the Home Assistant device name in place (hidden for non-admin users).
+- **Flash spotlight**: toggles the camera's spotlight for 3 seconds (turns it on if off, or off if already on) to identify the physical unit, then restores its previous on/off state and brightness (hidden on cameras without a spotlight entity; never uses the siren).
+
+Controls that are hidden by default do not appear in the panel until you enable them on the camera's device page. Use **Live view & device** in a camera's header to open its device page, which remains the primary control surface and hosts live video streams.
+
+To turn the panel off, disable **Show O-KAM cameras sidebar panel** on every camera where you turned it on (if you enabled it during bulk setup, that is only the first added camera in that batch), then restart Home Assistant (disabling takes effect after the next restart).
+
+### Known limitations (large fleets)
+
+- **Sidebar panel preview refresh load (~30+ cameras):** previews load only as you scroll near them and refresh only while visible on staggered intervals that lengthen automatically with fleet size (10 s up to 10 cameras, 20 s for 11-19, 30 s for 20+, pausing when the tab is hidden), while collapsed **Details** sensor updates and picture/token-only updates avoid full panel rebuilds. Even so, we still advise care when leaving the panel open on 30+ cameras because other tracked camera state changes still rebuild the panel and re-fetch visible previews, so Home Assistant snapshot generation load remains (close or switch away from the panel when done; external `go2rtc` can also reduce snapshot overhead).
+- **Home Assistant startup load (~20-30+ cameras):** Home Assistant bounds concurrent camera first-refreshes to 4 at a time and staggers background local motion detection startup across the first 30 seconds (up to 3 cameras at a time, briefly reporting `starting` until ready). This prevents a startup stampede rather than making startup instant: total startup time still scales with fleet size.
 
 ### Hidden-by-default controls
 
@@ -194,7 +281,7 @@ To keep new setups clean, **Save preset 1-5**, **Anti-flicker**, **Clock time fo
 
 ## Optional: Local motion detection (experimental)
 
-Set **Motion alerts** to **Home Assistant** under **Configuration** on the camera's device page if you want a `binary_sensor.<camera>_motion` entity and an in-memory `image.<camera>_last_motion` snapshot without external NVR software. Your phone will stop getting O-KAM push alerts while **Motion alerts** is set to **Home Assistant**.
+Newly adopted **Full Local** cameras (single 1-click adoption, QR pairing sessions, and bulk local adoption) set **Motion alerts** to **Home Assistant** by default, giving you a `binary_sensor.<camera>_motion` entity and an in-memory `image.<camera>_last_motion` snapshot without external NVR software. **Keep app + all controls** setups (single 1-time login and bulk account import) default to **O-KAM app** so your phone keeps getting push alerts; you can opt in to **Home Assistant** during setup or switch **Motion alerts** anytime under **Configuration** on the camera's device page. Your phone will stop getting O-KAM push alerts while **Motion alerts** is set to **Home Assistant**.
 
 It needs an owner-login setup and is not available in Keep App no-login mode. Details, limitations, and turning it off: [Local motion detection](local-motion.md).
 

@@ -44,7 +44,7 @@ go2rtc:
 ```
 
 3. Reference the streams (WebRTC card, Frigate, dashboards) by name:
-   `okam_ptz` / `okam_fixed`.
+   `okam_lens1` / `okam_lens2`.
 
 - `admin` plus the camera web/RTSP password (the same `rtsp_password` the integration
   asks for; factory default `888888`).

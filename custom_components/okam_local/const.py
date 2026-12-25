@@ -10,6 +10,7 @@ CONF_LOGIN_TOKEN = "login_token"
 CONF_DEVICE_PASSWORD = "device_password"
 CONF_VUID = "vuid"
 CONF_TRANSPORT_UID = "transport_uid"
+CONF_PPP_FINGERPRINT = "ppp_fingerprint"
 CONF_NAME = "name"
 CONF_RTSP_PASSWORD = "rtsp_password"
 CONF_GO2RTC_URL = "go2rtc_url"
@@ -26,6 +27,13 @@ DEFAULT_AREA = "3"
 
 POLL_INTERVAL_SECONDS = 30
 DEFAULT_GO2RTC_URL = ""  # opt-in only; blank uses HA's built-in stream engine
+
+FLEET_DISCOVERY_THRESHOLD = 4
+FLEET_DISCOVERY_UNIQUE_ID = "fleet_discovery"
+DISCOVERY_FLEET = "fleet"
+DISCOVERY_HOSTS = "hosts"
+DISCOVERY_HLP2P_UIDS = "hlp2p_uids"
+DISCOVERY_PPP_FINGERPRINTS = "ppp_fingerprints"
 
 DEFAULT_LOCAL_DETECTION = False
 DEFAULT_DETECTION_HOLD_SECONDS = 60

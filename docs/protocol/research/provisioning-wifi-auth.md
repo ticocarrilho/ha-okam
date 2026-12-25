@@ -2,14 +2,20 @@
 
 ## Status
 
-Partially open. `set_wifi.cgi` `authtype=4` (WPA2-PSK AES) association with explicit integer keys is live-verified on `ZH161.8.53.31` (2026-12-23; see [../cgi-reference.md](../cgi-reference.md)). AP/BLE cloud-free behavior, same-subnet HA auto-rediscovery end-to-end, open-network reconnect, `authtype=2/3/5`, `enable=0`, and static auth notes remain unverified live where noted.
+Partially open. `set_wifi.cgi` `authtype=4` (WPA2-PSK AES) association with explicit integer keys (`ZH161.8.53.31`, 2026-12-23), multi-camera WiFi join via one cloud-free `"RS"` QR payload / `"U"` (2026-12-24), and single-camera `f1 41` PPPP discovery reply format/stability across reboot + routed unicast (`ZH161.8.53.31`, 2026-12-24) are live-verified in [../cgi-reference.md](../cgi-reference.md). PPPP fingerprint cross-device uniqueness/cloud-UID relation, PPPP unauthenticated probe-session reuse during cloud matching, AP/BLE cloud-free behavior, same-subnet HA auto-rediscovery end-to-end, open-network reconnect, `authtype=2/3/5`, `enable=0`, and static auth notes remain unverified live where noted.
 
 ## Open question
 
+- Are the `f1 41` PPPP fingerprint bytes (`plain[8:]`) unique across two or more distinct physical PPPP cameras, and do they have any relationship to the vendor cloud UID?
+- Does reusing one unauthenticated `PPPP` session across multiple candidate `get_status.cgi` probes (deferring `eye4_authentication.cgi` until match, with dedicated-session fallback on `result=-2`) behave reliably live during multi-camera cloud bulk matching?
 - Does AP-mode or BLE provisioning leave the `AppBind` gate at `area=0` (cloud-free) like QR `"RS"`?
 - How do same-subnet HA auto-rediscovery end-to-end, `set_wifi.cgi` `authtype=2/3/5`, open-network reconnect, and `enable=0` behave live?
 
 ## Findings / what was tried
+
+### Multi-camera cloud-free QR payload reuse (verified)
+
+- Showing one cloud-free `"RS"` QR payload (reusing the same `"U"` value) to multiple cameras connected each camera to WiFi without the app (owner live test, 2026-12-24); end-to-end Home Assistant multi-camera QR pairing sessions remain experimental. See [../cgi-reference.md](../cgi-reference.md).
 
 ### AP-mode & BLE provisioning (alternatives to QR)
 
@@ -187,6 +193,21 @@ transport facts cleanly:
 
 ## Next test
 
+- **PPPP discovery fingerprint (updated 2026-12-24):** DHCP deduplication is now implemented in the
+  integration using a truncated SHA-256 digest of the `f1 41` payload after the 4-byte header and
+  4-byte vendor tag (`sha256(plain[8:]).hexdigest()[:32]`, 32 lowercase hex chars / 128 bits
+  regardless of reply length `16..40` bytes; raw bytes are never stored, and the vendor tag is
+  present in the reply but deliberately excluded because it may vary by vendor/batch). Stored
+  separately as
+  `ppp_fingerprint` (redacted in diagnostics), namespaced as `ppp:<hex>` in
+  identity checks, and backfilled once when empty on a matching IP sighting of a healthy active entry
+  (never overwrites an existing stored fingerprint; never placed in `transport_uid`). Directed unicast from a routed LAN host returned
+  identical `f1 41` replies across 11 probes and after reboot (see `cgi-reference.md`). Open:
+  - Cross-device uniqueness across two or more distinct physical PPPP cameras (currently assumed
+    from a single unit).
+  - Relationship, if any, between the PPPP fingerprint bytes and the vendor cloud UID (currently
+    unknown; cloud matching remains auth-ground-truth only).
+- **PPPP probe-session reuse during cloud bulk matching (unverified live):** client implementation reuses one unauthenticated `PPPP` session per host across candidate `get_status.cgi` probes (deferring `eye4_authentication.cgi` until match and falling back to dedicated authenticated sessions on `result=-2`). Live-check on real PPPP cameras under `DualAuthentication=2` to confirm whether cameras accept multi-candidate `get_status.cgi` probes on one session or drop/require per-candidate sessions.
 - Capture or probe UDP `32108` from a host on the same target `/24` subnet to confirm whether the
   router/NAT is dropping `f1 41` ephemeral-port replies or if `P2pListenThread` is blocked on-device.
 - Live or PCAP verification that AP-mode onboarding and BLE `Area=0` stay cloud-free (`area=0`, no `BindTimeoutCheckPth` wipe).

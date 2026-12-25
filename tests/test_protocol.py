@@ -657,6 +657,61 @@ class TestValidationAndResilience(unittest.TestCase):
         self.assertNotEqual(res.credentials.owner_password, "888888")
         self.assertFalse(res.rtsp_unlocked)
 
+    def test_adopt_preserves_creds_if_post_rotation_verification_fails(self) -> None:
+        from okam.session import OkamError
+
+        # Case 1: second session (post-rotation) fails to connect/get_status with OkamError
+        class _VerifyTimeoutSession:
+            call_num = 0
+
+            def __init__(self, creds, config=None):
+                self.creds = creds
+                type(self).call_num += 1
+                self.instance_num = type(self).call_num
+
+            def __enter__(self):
+                if self.instance_num == 2:
+                    raise OkamError("transient WiFi timeout after rotation")
+                return self
+
+            def __exit__(self, *exc):
+                return None
+
+            def request(self, path, params, expect="result="):
+                return "var result=0;"
+
+        with patch.object(okam_adopt, "OkamSession", _VerifyTimeoutSession):
+            res = okam_adopt.adopt("192.0.2.10", "123456", "Cam")
+
+        self.assertEqual(res.credentials.vuid, "")
+        self.assertNotEqual(res.credentials.owner_password, "888888")
+        self.assertTrue(res.credentials.login_token)
+        self.assertFalse(res.rtsp_unlocked)
+
+        # Case 2: get_status returns non-zero result after rotation
+        class _VerifyBadResultSession:
+            def __init__(self, creds, config=None):
+                self.creds = creds
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return None
+
+            def request(self, path, params, expect="result="):
+                if path == "get_status.cgi":
+                    return "var result=-1;"
+                return "var result=0;"
+
+        with patch.object(okam_adopt, "OkamSession", _VerifyBadResultSession):
+            res2 = okam_adopt.adopt("192.0.2.10", "123456", "Cam")
+
+        self.assertEqual(res2.credentials.vuid, "")
+        self.assertNotEqual(res2.credentials.owner_password, "888888")
+        self.assertTrue(res2.credentials.login_token)
+        self.assertFalse(res2.rtsp_unlocked)
+
     def test_cloud_derive_owner_password_and_fetch(self) -> None:
         import hashlib
 
@@ -674,11 +729,14 @@ class TestValidationAndResilience(unittest.TestCase):
 
         self.assertEqual(cloud_import.derive_owner_password(sec_hex, double_check), expected_pwd)
 
+        seen_urls: list[str] = []
+
         def _fake_http(url, *, data=None, timeout=10.0):
-            if "api-1.eye4.cn/user/summary" in url:
-                return 404, {}
+            seen_urls.append(url)
             if "api-2.eye4.cn/user/summary" in url:
                 return 200, {"userid": 12345678, "dbArea": 3}
+            if "/user/summary" in url:
+                return 404, {}
             if "api-3.eye4.cn/login/token" in url:
                 return 200, {"token": "tok_abc"}
             if "api-3.eye4.cn/PC/device/show" in url:
@@ -698,6 +756,8 @@ class TestValidationAndResilience(unittest.TestCase):
         with patch.object(cloud_import, "_http_json", side_effect=_fake_http):
             cams = cloud_import.fetch_cloud_cameras("user@example.com", "pw")
 
+        self.assertEqual(sum("api-3.eye4.cn/login/token" in u for u in seen_urls), 1)
+        self.assertEqual(sum("api-3.eye4.cn/PC/device/show" in u for u in seen_urls), 1)
         self.assertEqual(len(cams), 1)
         self.assertEqual(cams[0].uid, "CAM0001TEST")
         self.assertEqual(cams[0].owner_password, expected_pwd)
@@ -722,6 +782,580 @@ class TestValidationAndResilience(unittest.TestCase):
                 cloud_import.fetch_cloud_cameras("user@example.com", "wrong")
 
         self.assertEqual(sum("/login/token" in u for u in calls), 1)
+
+    def test_cloud_resolve_accounts_region_resilience(self) -> None:
+        import http.client
+        import urllib.error
+
+        from okam import cloud_import
+
+        class _FakeResp:
+            def __init__(self, status: int, body: object) -> None:
+                self.status = status
+                self._raw = json.dumps(body).encode("utf-8")
+
+            def read(self) -> bytes:
+                return self._raw
+
+            def __enter__(self) -> _FakeResp:
+                return self
+
+            def __exit__(self, *exc: object) -> None:
+                return None
+
+        def _http_err(url: str, code: int) -> urllib.error.HTTPError:
+            return urllib.error.HTTPError(url, code, "err", {}, None)
+
+        # 1) Region 1 timeout -> region 2 returns userid -> resolves region 2.
+        calls1: list[str] = []
+
+        def _timeout_then_ok(req, timeout=10.0):
+            calls1.append(req.full_url)
+            if "api-1.eye4.cn/user/summary" in req.full_url:
+                raise TimeoutError("SSL handshake timed out")
+            if "api-2.eye4.cn/user/summary" in req.full_url:
+                return _FakeResp(200, {"userid": 99, "dbArea": 2})
+            raise _http_err(req.full_url, 404)
+
+        with patch("urllib.request.urlopen", side_effect=_timeout_then_ok):
+            self.assertEqual(cloud_import._resolve_accounts("user@example.com"), [("99", 2)])
+        self.assertIn("https://api-2.eye4.cn/user/summary", calls1)
+
+        # 2) Region 1 DNS/URLError -> later region returns userid -> resolves.
+        calls2: list[str] = []
+
+        def _dns_then_ok(req, timeout=10.0):
+            calls2.append(req.full_url)
+            if "api-1.eye4.cn/user/summary" in req.full_url:
+                raise urllib.error.URLError("Name or service not known")
+            if "api-2.eye4.cn/user/summary" in req.full_url:
+                raise _http_err(req.full_url, 404)
+            if "api-3.eye4.cn/user/summary" in req.full_url:
+                return _FakeResp(200, {"userid": 77, "dbArea": 3})
+            raise _http_err(req.full_url, 404)
+
+        with patch("urllib.request.urlopen", side_effect=_dns_then_ok):
+            self.assertEqual(cloud_import._resolve_accounts("user@example.com"), [("77", 3)])
+        self.assertIn("https://api-3.eye4.cn/user/summary", calls2)
+
+        expected_urls = {f"https://api-{a}.eye4.cn/user/summary" for a in cloud_import._API_AREAS}
+
+        # 3) All regions timeout/DNS -> OkamCloudError (not OkamCloudUserNotFound).
+        calls3: list[str] = []
+
+        def _all_transport_fail(req, timeout=10.0):
+            calls3.append(req.full_url)
+            if "api-5.eye4.cn" in req.full_url:
+                raise urllib.error.URLError("NXDOMAIN")
+            raise TimeoutError("timed out")
+
+        with patch("urllib.request.urlopen", side_effect=_all_transport_fail):
+            with self.assertRaises(cloud_import.OkamCloudError) as ctx:
+                cloud_import._resolve_accounts("user@example.com")
+        self.assertNotIsInstance(ctx.exception, cloud_import.OkamCloudUserNotFound)
+        self.assertIn("api-1:", str(ctx.exception))
+        self.assertIn("timed out", str(ctx.exception))
+        self.assertIn("api-5:", str(ctx.exception))
+        self.assertEqual(set(calls3), expected_urls)
+
+        # 4) All regions 404 -> OkamCloudUserNotFound unchanged.
+        calls4: list[str] = []
+
+        def _all_404(req, timeout=10.0):
+            calls4.append(req.full_url)
+            raise _http_err(req.full_url, 404)
+
+        with patch("urllib.request.urlopen", side_effect=_all_404):
+            with self.assertRaises(cloud_import.OkamCloudUserNotFound):
+                cloud_import._resolve_accounts("missing@example.com")
+        self.assertEqual(set(calls4), expected_urls)
+
+        # 5) One region 500 -> later region returns userid -> resolves.
+        calls5: list[str] = []
+
+        def _500_then_ok(req, timeout=10.0):
+            calls5.append(req.full_url)
+            if "api-1.eye4.cn/user/summary" in req.full_url:
+                raise _http_err(req.full_url, 500)
+            if "api-2.eye4.cn/user/summary" in req.full_url:
+                return _FakeResp(200, {"userid": 55, "dbArea": 4})
+            raise _http_err(req.full_url, 404)
+
+        with patch("urllib.request.urlopen", side_effect=_500_then_ok):
+            self.assertEqual(cloud_import._resolve_accounts("user@example.com"), [("55", 4)])
+        self.assertIn("https://api-2.eye4.cn/user/summary", calls5)
+
+        # 6) Unexpected statuses only (no 404 / usable absent response) -> OkamCloudError.
+        calls6: list[str] = []
+
+        def _all_500(req, timeout=10.0):
+            calls6.append(req.full_url)
+            raise _http_err(req.full_url, 500)
+
+        with patch("urllib.request.urlopen", side_effect=_all_500):
+            with self.assertRaises(cloud_import.OkamCloudError) as ctx_500:
+                cloud_import._resolve_accounts("user@example.com")
+        self.assertNotIsInstance(ctx_500.exception, cloud_import.OkamCloudUserNotFound)
+        self.assertEqual(set(calls6), expected_urls)
+
+        # 7) Regions 1-4 return 404 and api-5 is NXDOMAIN -> OkamCloudUserNotFound.
+        calls7: list[str] = []
+
+        def _404_then_nxdomain(req, timeout=10.0):
+            calls7.append(req.full_url)
+            if "api-5.eye4.cn" in req.full_url:
+                raise urllib.error.URLError("NXDOMAIN")
+            raise _http_err(req.full_url, 404)
+
+        with patch("urllib.request.urlopen", side_effect=_404_then_nxdomain):
+            with self.assertRaises(cloud_import.OkamCloudUserNotFound):
+                cloud_import._resolve_accounts("missing@example.com")
+        self.assertEqual(set(calls7), expected_urls)
+
+        # 8) http.client.HTTPException (e.g. BadStatusLine) is caught and skipped.
+        calls8: list[str] = []
+
+        def _bad_status_then_ok(req, timeout=10.0):
+            calls8.append(req.full_url)
+            if "api-1.eye4.cn/user/summary" in req.full_url:
+                raise http.client.BadStatusLine("garbage")
+            if "api-2.eye4.cn/user/summary" in req.full_url:
+                return _FakeResp(200, {"userid": 88, "dbArea": 2})
+            raise _http_err(req.full_url, 404)
+
+        with patch("urllib.request.urlopen", side_effect=_bad_status_then_ok):
+            self.assertEqual(cloud_import._resolve_accounts("user@example.com"), [("88", 2)])
+        self.assertIn("https://api-2.eye4.cn/user/summary", calls8)
+
+        # 9) Non-dict 200 across all regions -> OkamCloudError (not absent);
+        #    200 empty dict without userid -> absent (OkamCloudUserNotFound);
+        #    debug logs never include the account identifier.
+        secret_acct = "private-user@example.com"
+        with (
+            self.assertLogs(cloud_import._LOGGER.name, level="DEBUG") as cm,
+            patch("urllib.request.urlopen", return_value=_FakeResp(200, ["not", "a", "dict"])),
+        ):
+            with self.assertRaises(cloud_import.OkamCloudError) as ctx_nondict:
+                cloud_import._resolve_accounts(secret_acct)
+        self.assertNotIsInstance(ctx_nondict.exception, cloud_import.OkamCloudUserNotFound)
+        self.assertIn("non-object JSON body", str(ctx_nondict.exception))
+        self.assertFalse(any(secret_acct in line for line in cm.output))
+
+        with patch("urllib.request.urlopen", return_value=_FakeResp(200, {})):
+            with self.assertRaises(cloud_import.OkamCloudUserNotFound):
+                cloud_import._resolve_accounts(secret_acct)
+
+        # 10) dbArea null falls back to probed area; invalid dbArea skipped without crashing.
+        def _dbarea_edge_cases(req, timeout=10.0):
+            if "api-1.eye4.cn/user/summary" in req.full_url:
+                return _FakeResp(200, {"userid": 10, "dbArea": "bad"})
+            if "api-2.eye4.cn/user/summary" in req.full_url:
+                return _FakeResp(200, {"userid": 20, "dbArea": None})
+            raise _http_err(req.full_url, 404)
+
+        with patch("urllib.request.urlopen", side_effect=_dbarea_edge_cases):
+            self.assertEqual(cloud_import._resolve_accounts("user@example.com"), [("20", 2)])
+
+    def test_cloud_resolve_accounts_concurrent_collect_all(self) -> None:
+        import threading
+        import time
+        import urllib.error
+
+        from okam import cloud_import
+
+        class _FakeResp:
+            def __init__(self, status: int, body: object) -> None:
+                self.status = status
+                self._raw = json.dumps(body).encode("utf-8")
+
+            def read(self) -> bytes:
+                return self._raw
+
+            def __enter__(self) -> _FakeResp:
+                return self
+
+            def __exit__(self, *exc: object) -> None:
+                return None
+
+        # Proof 1: all 5 regions overlap simultaneously, collect all hits,
+        # dedupe (userid, dbArea), and return deterministic ascending dbArea order.
+        barrier = threading.Barrier(len(cloud_import._API_AREAS), timeout=5.0)
+        lock = threading.Lock()
+        active = 0
+        peak = 0
+
+        def _barrier_probe(req, timeout=10.0):
+            nonlocal active, peak
+            with lock:
+                active += 1
+                peak = max(peak, active)
+            try:
+                barrier.wait()
+                if "api-4.eye4.cn/user/summary" in req.full_url:
+                    return _FakeResp(200, {"userid": 44, "dbArea": 4})
+                if "api-1.eye4.cn/user/summary" in req.full_url:
+                    # Duplicate of api-4 hit; must dedupe cleanly.
+                    return _FakeResp(200, {"userid": 44, "dbArea": 4})
+                if "api-2.eye4.cn/user/summary" in req.full_url:
+                    return _FakeResp(200, {"userid": 22, "dbArea": 2})
+                raise urllib.error.HTTPError(req.full_url, 404, "not found", {}, None)
+            finally:
+                with lock:
+                    active -= 1
+
+        with patch("urllib.request.urlopen", side_effect=_barrier_probe):
+            hits = cloud_import._resolve_accounts("user@example.com")
+        self.assertEqual(peak, len(cloud_import._API_AREAS))
+        self.assertEqual(hits, [("22", 2), ("44", 4)])
+
+        # Proof 2: token phase does NOT start until ALL summary futures complete,
+        # and a slow region still contributes its hit alongside a faster region.
+        summary_done_lock = threading.Lock()
+        summary_finished = 0
+        summary_count_at_first_token: list[int] = []
+        token_hosts: list[str] = []
+        summary_barrier = threading.Barrier(len(cloud_import._API_AREAS), timeout=5.0)
+
+        def _collect_all_then_token(req, timeout=10.0):
+            nonlocal summary_finished
+            url = req.full_url
+            if "/user/summary" in url:
+                summary_barrier.wait()
+                try:
+                    if "api-1.eye4.cn" in url:
+                        # Slower than api-3, must still be awaited and collected.
+                        time.sleep(0.05)
+                        return _FakeResp(200, {"userid": 11, "dbArea": 1})
+                    if "api-3.eye4.cn" in url:
+                        return _FakeResp(200, {"userid": 33, "dbArea": 3})
+                    raise urllib.error.HTTPError(url, 404, "not found", {}, None)
+                finally:
+                    with summary_done_lock:
+                        summary_finished += 1
+            if "/login/token" in url:
+                with summary_done_lock:
+                    if not summary_count_at_first_token:
+                        summary_count_at_first_token.append(summary_finished)
+                token_hosts.append(url.split("/")[2])
+                if "api-1.eye4.cn" in url:
+                    return _FakeResp(200, {"token": "tok_1"})
+                if "api-3.eye4.cn" in url:
+                    return _FakeResp(200, {"token": "tok_3"})
+            if "/PC/device/show" in url:
+                if "api-1.eye4.cn" in url:
+                    return _FakeResp(200, [{"uid": "CAM1", "password": "p1"}])
+                if "api-3.eye4.cn" in url:
+                    return _FakeResp(200, [{"uid": "CAM3", "password": "p3"}])
+            raise AssertionError(f"unexpected url: {url}")
+
+        with patch("urllib.request.urlopen", side_effect=_collect_all_then_token):
+            cams = cloud_import.fetch_cloud_cameras("user@example.com", "pw")
+
+        self.assertEqual(summary_count_at_first_token, [len(cloud_import._API_AREAS)])
+        self.assertEqual(token_hosts, ["api-1.eye4.cn", "api-3.eye4.cn"])
+        self.assertEqual([(c.uid, c.user_id, c.login_token) for c in cams], [
+            ("CAM1", "11", "tok_1"),
+            ("CAM3", "33", "tok_3"),
+        ])
+
+    def test_cloud_multi_region_aggregation(self) -> None:
+        import urllib.error
+        import urllib.parse
+
+        from okam import cloud_import
+
+        class _FakeResp:
+            def __init__(self, status: int, body: object) -> None:
+                self.status = status
+                self._raw = json.dumps(body).encode("utf-8")
+
+            def read(self) -> bytes:
+                return self._raw
+
+            def __enter__(self) -> _FakeResp:
+                return self
+
+            def __exit__(self, *exc: object) -> None:
+                return None
+
+        def _dispatch(routes):
+            calls: list[str] = []
+
+            def _urlopen(req, timeout=10.0):
+                url = req.full_url
+                calls.append(url)
+                parsed = urllib.parse.urlparse(url)
+                handler = routes.get((parsed.netloc, parsed.path))
+                if handler is None:
+                    raise urllib.error.HTTPError(url, 404, "not found", {}, None)
+                res = handler(url)
+                if isinstance(res, Exception):
+                    raise res
+                status, body = res
+                if status >= 400:
+                    raise urllib.error.HTTPError(url, status, "err", {}, None)
+                return _FakeResp(status, body)
+
+            return calls, _urlopen
+
+        # 1) Two hits, different userid/dbArea (plus duplicate summary hit), both token-ok.
+        #    - Deterministic ascending dbArea order (api-2 before api-4).
+        #    - Token called once per hit region.
+        #    - Same (uid.strip(), user_id) deduped keeping first; same uid with different
+        #      user_id both preserved with their own user_id/login_token.
+        routes_both_ok = {
+            ("api-1.eye4.cn", "/user/summary"): lambda u: (200, {"userid": 400, "dbArea": 4}),
+            ("api-2.eye4.cn", "/user/summary"): lambda u: (200, {"userid": 200, "dbArea": 2}),
+            ("api-4.eye4.cn", "/user/summary"): lambda u: (200, {"userid": 400, "dbArea": 4}),
+            ("api-2.eye4.cn", "/login/token"): lambda u: (200, {"token": "tok_2"}),
+            ("api-4.eye4.cn", "/login/token"): lambda u: (200, {"token": "tok_4"}),
+            ("api-2.eye4.cn", "/PC/device/show"): lambda u: (200, [
+                {"uid": " CAM_A ", "nickname": "A2", "password": "pw_a2"},
+                {"uid": "CAM_A", "nickname": "A2_dup", "password": "pw_a2_dup"},
+                {"uid": "CAM_SHARED", "nickname": "S2", "password": "pw_s2"},
+            ]),
+            ("api-4.eye4.cn", "/PC/device/show"): lambda u: (200, [
+                {"uid": "CAM_SHARED", "nickname": "S4", "password": "pw_s4"},
+                {"uid": "CAM_B", "nickname": "B4", "password": "pw_b4"},
+            ]),
+        }
+        calls, fake = _dispatch(routes_both_ok)
+        with patch("urllib.request.urlopen", side_effect=fake):
+            cams = cloud_import.fetch_cloud_cameras("user@example.com", "shared-pw")
+        self.assertEqual(
+            [(c.uid, c.nickname, c.user_id, c.login_token, c.owner_password) for c in cams],
+            [
+                ("CAM_A", "A2", "200", "tok_2", "pw_a2"),
+                ("CAM_SHARED", "S2", "200", "tok_2", "pw_s2"),
+                ("CAM_SHARED", "S4", "400", "tok_4", "pw_s4"),
+                ("CAM_B", "B4", "400", "tok_4", "pw_b4"),
+            ],
+        )
+        self.assertEqual(sum("api-2.eye4.cn/login/token" in u for u in calls), 1)
+        self.assertEqual(sum("api-4.eye4.cn/login/token" in u for u in calls), 1)
+
+        # 2) Same (uid, user_id) across two dbAreas keeps lowest dbArea record.
+        routes_same_uid_user = {
+            ("api-2.eye4.cn", "/user/summary"): lambda u: (200, {"userid": 900, "dbArea": 2}),
+            ("api-4.eye4.cn", "/user/summary"): lambda u: (200, {"userid": 900, "dbArea": 4}),
+            ("api-2.eye4.cn", "/login/token"): lambda u: (200, {"token": "tok_low"}),
+            ("api-4.eye4.cn", "/login/token"): lambda u: (200, {"token": "tok_high"}),
+            ("api-2.eye4.cn", "/PC/device/show"): lambda u: (200, [
+                {"uid": "CAM_X", "nickname": "Low", "password": "pw_low"},
+            ]),
+            ("api-4.eye4.cn", "/PC/device/show"): lambda u: (200, [
+                {"uid": " CAM_X ", "nickname": "High", "password": "pw_high"},
+            ]),
+        }
+        calls, fake = _dispatch(routes_same_uid_user)
+        with patch("urllib.request.urlopen", side_effect=fake):
+            cams = cloud_import.fetch_cloud_cameras("user@example.com", "pw")
+        self.assertEqual(
+            [(c.uid, c.nickname, c.user_id, c.login_token) for c in cams],
+            [("CAM_X", "Low", "900", "tok_low")],
+        )
+
+        # 3) One hit 401 + other hit ok -> ok records only, no raise, no secrets in logs.
+        secret_acct = "secret-multi@example.com"
+        secret_pw = "SuperSecretMultiPw!"
+        routes_partial_401 = {
+            ("api-2.eye4.cn", "/user/summary"): lambda u: (200, {"userid": 200, "dbArea": 2}),
+            ("api-4.eye4.cn", "/user/summary"): lambda u: (200, {"userid": 400, "dbArea": 4}),
+            ("api-2.eye4.cn", "/login/token"): lambda u: (401, {}),
+            ("api-4.eye4.cn", "/login/token"): lambda u: (200, {"token": "tok_4"}),
+            ("api-4.eye4.cn", "/PC/device/show"): lambda u: (200, [
+                {"uid": "CAM_OK", "nickname": "OK", "password": "pw_ok"},
+            ]),
+        }
+        calls, fake = _dispatch(routes_partial_401)
+        with (
+            self.assertLogs(cloud_import._LOGGER.name, level="DEBUG") as cm,
+            patch("urllib.request.urlopen", side_effect=fake),
+        ):
+            cams = cloud_import.fetch_cloud_cameras(secret_acct, secret_pw)
+        self.assertEqual([(c.uid, c.user_id, c.login_token) for c in cams], [
+            ("CAM_OK", "400", "tok_4"),
+        ])
+        self.assertEqual(sum("api-2.eye4.cn/login/token" in u for u in calls), 1)
+        self.assertEqual(sum("api-4.eye4.cn/login/token" in u for u in calls), 1)
+        self.assertFalse(any(secret_acct in line or secret_pw in line for line in cm.output))
+        field_logs = [line for line in cm.output if "device record fields" in line]
+        self.assertEqual(len(field_logs), 1)
+        self.assertIn("api-4.eye4.cn", field_logs[0])
+        self.assertIn("['nickname', 'password', 'uid']", field_logs[0])
+        self.assertNotIn("CAM_OK", field_logs[0])
+        self.assertNotIn("pw_ok", field_logs[0])
+
+        # 4) All hits 401 -> OkamCloudAuthError, token called once per region.
+        routes_all_401 = {
+            ("api-2.eye4.cn", "/user/summary"): lambda u: (200, {"userid": 200, "dbArea": 2}),
+            ("api-4.eye4.cn", "/user/summary"): lambda u: (200, {"userid": 400, "dbArea": 4}),
+            ("api-2.eye4.cn", "/login/token"): lambda u: (401, {}),
+            ("api-4.eye4.cn", "/login/token"): lambda u: (401, {}),
+        }
+        calls, fake = _dispatch(routes_all_401)
+        with patch("urllib.request.urlopen", side_effect=fake):
+            with self.assertRaises(cloud_import.OkamCloudAuthError):
+                cloud_import.fetch_cloud_cameras("user@example.com", "wrong")
+        self.assertEqual(sum("api-2.eye4.cn/login/token" in u for u in calls), 1)
+        self.assertEqual(sum("api-4.eye4.cn/login/token" in u for u in calls), 1)
+
+        # 5) Hit transport fail on token + other hit ok -> ok records only.
+        routes_transport_token = {
+            ("api-2.eye4.cn", "/user/summary"): lambda u: (200, {"userid": 200, "dbArea": 2}),
+            ("api-4.eye4.cn", "/user/summary"): lambda u: (200, {"userid": 400, "dbArea": 4}),
+            ("api-2.eye4.cn", "/login/token"): lambda u: TimeoutError("timed out"),
+            ("api-4.eye4.cn", "/login/token"): lambda u: (200, {"token": "tok_4"}),
+            ("api-4.eye4.cn", "/PC/device/show"): lambda u: (200, [
+                {"uid": "CAM_4", "password": "pw_4"},
+            ]),
+        }
+        calls, fake = _dispatch(routes_transport_token)
+        with patch("urllib.request.urlopen", side_effect=fake):
+            cams = cloud_import.fetch_cloud_cameras("user@example.com", "pw")
+        self.assertEqual([c.uid for c in cams], ["CAM_4"])
+
+        # 6) Hit transport fail on device/show + other hit ok -> ok records only.
+        routes_transport_dev = {
+            ("api-2.eye4.cn", "/user/summary"): lambda u: (200, {"userid": 200, "dbArea": 2}),
+            ("api-4.eye4.cn", "/user/summary"): lambda u: (200, {"userid": 400, "dbArea": 4}),
+            ("api-2.eye4.cn", "/login/token"): lambda u: (200, {"token": "tok_2"}),
+            ("api-2.eye4.cn", "/PC/device/show"): lambda u: urllib.error.URLError("reset"),
+            ("api-4.eye4.cn", "/login/token"): lambda u: (200, {"token": "tok_4"}),
+            ("api-4.eye4.cn", "/PC/device/show"): lambda u: (200, [
+                {"uid": "CAM_4", "password": "pw_4"},
+            ]),
+        }
+        calls, fake = _dispatch(routes_transport_dev)
+        with patch("urllib.request.urlopen", side_effect=fake):
+            cams = cloud_import.fetch_cloud_cameras("user@example.com", "pw")
+        self.assertEqual([c.uid for c in cams], ["CAM_4"])
+
+        # 7) One hit 401 + other hit succeeds with zero devices -> returns [], no raise.
+        routes_empty_ok = {
+            ("api-2.eye4.cn", "/user/summary"): lambda u: (200, {"userid": 200, "dbArea": 2}),
+            ("api-4.eye4.cn", "/user/summary"): lambda u: (200, {"userid": 400, "dbArea": 4}),
+            ("api-2.eye4.cn", "/login/token"): lambda u: (401, {}),
+            ("api-4.eye4.cn", "/login/token"): lambda u: (200, {"token": "tok_4"}),
+            ("api-4.eye4.cn", "/PC/device/show"): lambda u: (200, []),
+        }
+        calls, fake = _dispatch(routes_empty_ok)
+        with patch("urllib.request.urlopen", side_effect=fake):
+            self.assertEqual(cloud_import.fetch_cloud_cameras("user@example.com", "pw"), [])
+
+        # 8) All hits fail transport/device-list (no 401) -> aggregated OkamCloudError.
+        routes_all_hit_fail = {
+            ("api-2.eye4.cn", "/user/summary"): lambda u: (200, {"userid": 200, "dbArea": 2}),
+            ("api-4.eye4.cn", "/user/summary"): lambda u: (200, {"userid": 400, "dbArea": 4}),
+            ("api-2.eye4.cn", "/login/token"): lambda u: TimeoutError("token timeout"),
+            ("api-4.eye4.cn", "/login/token"): lambda u: (200, {"token": "tok_4"}),
+            ("api-4.eye4.cn", "/PC/device/show"): lambda u: (502, {}),
+        }
+        calls, fake = _dispatch(routes_all_hit_fail)
+        with patch("urllib.request.urlopen", side_effect=fake):
+            with self.assertRaises(cloud_import.OkamCloudError) as ctx_hits:
+                cloud_import.fetch_cloud_cameras("user@example.com", "pw")
+        self.assertNotIsInstance(ctx_hits.exception, cloud_import.OkamCloudAuthError)
+        self.assertNotIsInstance(ctx_hits.exception, cloud_import.OkamCloudUserNotFound)
+        self.assertIn("api-2:", str(ctx_hits.exception))
+        self.assertIn("api-4:", str(ctx_hits.exception))
+
+        # 9) Single hit token-ok + device/show 401 -> OkamCloudAuthError.
+        routes_dev_401 = {
+            ("api-3.eye4.cn", "/user/summary"): lambda u: (200, {"userid": 300, "dbArea": 3}),
+            ("api-3.eye4.cn", "/login/token"): lambda u: (200, {"token": "tok_3"}),
+            ("api-3.eye4.cn", "/PC/device/show"): lambda u: (401, {}),
+        }
+        calls, fake = _dispatch(routes_dev_401)
+        with patch("urllib.request.urlopen", side_effect=fake):
+            with self.assertRaises(cloud_import.OkamCloudAuthError):
+                cloud_import.fetch_cloud_cameras("user@example.com", "pw")
+
+        # 10) Zero-hit semantics preserved through fetch_cloud_cameras:
+        #     404 on 1-4 + api-5 NXDOMAIN -> OkamCloudUserNotFound.
+        routes_zero_404 = {
+            ("api-5.eye4.cn", "/user/summary"): lambda u: urllib.error.URLError("NXDOMAIN"),
+        }
+        calls, fake = _dispatch(routes_zero_404)
+        with patch("urllib.request.urlopen", side_effect=fake):
+            with self.assertRaises(cloud_import.OkamCloudUserNotFound):
+                cloud_import.fetch_cloud_cameras("missing@example.com", "pw")
+
+        #     All transport fail -> aggregated OkamCloudError retaining per-region failures.
+        routes_zero_transport = {
+            (f"api-{a}.eye4.cn", "/user/summary"): (
+                (lambda u: urllib.error.URLError("NXDOMAIN"))
+                if a == 5
+                else (lambda u: TimeoutError("timed out"))
+            )
+            for a in cloud_import._API_AREAS
+        }
+        calls, fake = _dispatch(routes_zero_transport)
+        with patch("urllib.request.urlopen", side_effect=fake):
+            with self.assertRaises(cloud_import.OkamCloudError) as ctx_zero:
+                cloud_import.fetch_cloud_cameras("user@example.com", "pw")
+        self.assertNotIsInstance(ctx_zero.exception, cloud_import.OkamCloudUserNotFound)
+        for area in cloud_import._API_AREAS:
+            self.assertIn(f"api-{area}:", str(ctx_zero.exception))
+
+        # 11) Zero-success edge cells: token 404, token 200 missing token / non-dict,
+        #     device-list 200 non-list JSON, and token-401 vs device-401 precedence
+        #     (plus verification that md5(password) and login_token never leak into logs/errors).
+        import hashlib
+
+        secret_edge_pw = "EdgeSecretPw!42"
+        secret_edge_md5 = hashlib.md5(secret_edge_pw.encode("utf-8")).hexdigest()
+        secret_edge_tok = "tok_secret_value_999"
+
+        # 11a) Single-hit token 404 -> OkamCloudError (not UserNotFound).
+        routes_tok_404 = {
+            ("api-2.eye4.cn", "/user/summary"): lambda u: (200, {"userid": 200, "dbArea": 2}),
+            ("api-2.eye4.cn", "/login/token"): lambda u: (404, {}),
+        }
+        calls, fake = _dispatch(routes_tok_404)
+        with patch("urllib.request.urlopen", side_effect=fake):
+            with self.assertRaises(cloud_import.OkamCloudError) as ctx_t404:
+                cloud_import.fetch_cloud_cameras("user@example.com", secret_edge_pw)
+        self.assertNotIsInstance(ctx_t404.exception, cloud_import.OkamCloudUserNotFound)
+        self.assertNotIsInstance(ctx_t404.exception, cloud_import.OkamCloudAuthError)
+        self.assertIn("HTTP 404", str(ctx_t404.exception))
+
+        # 11b) Multi-hit token 200 missing token + device 200 non-list -> OkamCloudError;
+        #      no password/md5/token in logs or exception.
+        routes_malformed = {
+            ("api-2.eye4.cn", "/user/summary"): lambda u: (200, {"userid": 200, "dbArea": 2}),
+            ("api-4.eye4.cn", "/user/summary"): lambda u: (200, {"userid": 400, "dbArea": 4}),
+            ("api-2.eye4.cn", "/login/token"): lambda u: (200, {}),
+            ("api-4.eye4.cn", "/login/token"): lambda u: (200, {"token": secret_edge_tok}),
+            ("api-4.eye4.cn", "/PC/device/show"): lambda u: (200, {"not": "a-list"}),
+        }
+        calls, fake = _dispatch(routes_malformed)
+        with (
+            self.assertLogs(cloud_import._LOGGER.name, level="DEBUG") as cm_edge,
+            patch("urllib.request.urlopen", side_effect=fake),
+        ):
+            with self.assertRaises(cloud_import.OkamCloudError) as ctx_mal:
+                cloud_import.fetch_cloud_cameras("user@example.com", secret_edge_pw)
+        self.assertNotIsInstance(ctx_mal.exception, cloud_import.OkamCloudAuthError)
+        self.assertIn("missing token", str(ctx_mal.exception))
+        self.assertIn("non-list JSON body", str(ctx_mal.exception))
+        for leak in (secret_edge_pw, secret_edge_md5, secret_edge_tok):
+            self.assertNotIn(leak, str(ctx_mal.exception))
+            self.assertFalse(any(leak in line for line in cm_edge.output))
+
+        # 11c) Device-list 401 on lower area + token 401 on higher area -> token-401 message wins.
+        routes_prec = {
+            ("api-2.eye4.cn", "/user/summary"): lambda u: (200, {"userid": 200, "dbArea": 2}),
+            ("api-4.eye4.cn", "/user/summary"): lambda u: (200, {"userid": 400, "dbArea": 4}),
+            ("api-2.eye4.cn", "/login/token"): lambda u: (200, {"token": secret_edge_tok}),
+            ("api-2.eye4.cn", "/PC/device/show"): lambda u: (401, {}),
+            ("api-4.eye4.cn", "/login/token"): lambda u: (401, {}),
+        }
+        calls, fake = _dispatch(routes_prec)
+        with patch("urllib.request.urlopen", side_effect=fake):
+            with self.assertRaises(cloud_import.OkamCloudAuthError) as ctx_prec:
+                cloud_import.fetch_cloud_cameras("user@example.com", secret_edge_pw)
+        self.assertIn("Invalid O-KAM account password", str(ctx_prec.exception))
 
     def test_hlp2p_parse_uid_and_beacon_roundtrip(self) -> None:
         import struct
@@ -910,6 +1544,56 @@ class TestOkamSessionReliability(unittest.TestCase):
         fake_sock.close.assert_called_once()
         self.assertIsNone(session.sock)
         self.assertIsNone(session.peer)
+
+    def test_reused_session_ignores_stale_duplicate_negative_result_frame(self) -> None:
+        from okam.session import OkamError, OkamSession, SessionConfig
+
+        creds = Credentials(host="192.0.2.10", owner_password="pw", user_id="1")
+        session = OkamSession(creds, SessionConfig(request_timeout=0.3, grace_window=0.05))
+        peer = ("192.0.2.10", 40000)
+        err_frame = self._make_data_frame(session.cipher, 0, b"var result=-1;\r\n")
+        ok_frame = self._make_data_frame(
+            session.cipher, 1, b"var result=0;\r\nvar deviceid='V-1';\r\n"
+        )
+
+        # Call 1 receives first copy of seq=0 result=-1 and raises immediately.
+        q1: list[tuple[bytes, tuple[str, int]] | Exception] = [
+            TimeoutError(),
+            (err_frame, peer),
+        ]
+
+        def _make_recv(q):
+            def _recv(_bufsize: int):
+                if q:
+                    item = q.pop(0)
+                    if isinstance(item, Exception):
+                        raise item
+                    return item
+                time.sleep(0.01)
+                raise TimeoutError()
+
+            return _recv
+
+        fake_sock = MagicMock()
+        fake_sock.recvfrom.side_effect = _make_recv(q1)
+        session.sock = fake_sock
+        session.peer = peer
+
+        with self.assertRaisesRegex(OkamError, r"result=-1"):
+            session._request_once(b"GET /get_status.cgi?a=1&", expect="deviceid", grace=0.02)
+
+        # Call 2 on the same session receives a late retransmit of seq=0 result=-1
+        # after the drain, followed by seq=1 result=0; must skip the stale error.
+        q2: list[tuple[bytes, tuple[str, int]] | Exception] = [
+            TimeoutError(),
+            (err_frame, peer),
+            (ok_frame, peer),
+        ]
+        fake_sock.recvfrom.side_effect = _make_recv(q2)
+        body = session._request_once(
+            b"GET /get_status.cgi?a=2&", expect="deviceid", grace=0.02
+        )
+        self.assertIn("deviceid='V-1'", body)
 
 
 if __name__ == "__main__":

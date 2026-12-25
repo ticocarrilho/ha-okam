@@ -1,10 +1,90 @@
 {
   "config": {
-    "flow_title": "O-KAM Camera ({host})",
+    "flow_title": "O-KAM Local ({host})",
     "step": {
       "discovery_confirm": {
         "title": "Set up discovered O-KAM camera",
         "description": "Found an O-KAM / EVERSECU camera at **{host}**. Tap Submit to check its state and set it up."
+      },
+      "fleet_discovery_confirm": {
+        "title": "Set up discovered O-KAM cameras",
+        "description": "Found **{count}** new O-KAM / EVERSECU cameras on your network.\n\n- Tap **Submit** to check which cameras are ready for bulk setup.\n- Already-configured cameras are hidden."
+      },
+      "bulk_none_unbound": {
+        "title": "No ready cameras for bulk setup",
+        "description": "None of the scanned cameras are ready for bulk local setup.\n\n- Paired with O-KAM app: **{owned_count}**\n- Did not answer: **{unreachable_count}**\n\nChoose **Import cameras from O-KAM account** for paired cameras, or go back.",
+        "data": {
+          "next_step": "Next step"
+        }
+      },
+      "bulk_select": {
+        "title": "Select cameras to set up",
+        "description": "Found **{unbound_count}** ready camera(s). Uncheck any you want to skip.{owned_note}{unreachable_note}\n\n- Selected cameras are named `Prefix 01`, `Prefix 02`, and so on.\n- Each camera is saved immediately before moving to the next.\n- Motion alerts go to Home Assistant by default (no O-KAM app is paired).",
+        "data": {
+          "cameras": "Ready cameras",
+          "name_prefix": "Name prefix",
+          "rtsp_password": "RTSP stream password",
+          "local_detection": "Motion alerts in Home Assistant",
+          "sidebar_panel": "Show O-KAM cameras sidebar panel"
+        },
+        "data_description": {
+          "rtsp_password": "Password for live video. Leave 888888 unless you want to set your own.",
+          "sidebar_panel": "Optional sidebar view for previews, quick rename, and spotlight identify. Enabled on the first added camera in this batch."
+        }
+      },
+      "bulk_progress": {
+        "title": "Setting up cameras",
+        "description": "Adopting and saving each selected camera one by one. Already-completed cameras stay saved even if you close this screen."
+      },
+      "bulk_summary": {
+        "title": "Bulk setup summary",
+        "description": "- Added: **{added_count}** (live video pending: **{rtsp_pending_count}**)\n- Already in Home Assistant: **{already_count}**\n- Could not add yet: **{failed_count}**\n\n{details}{pending_hint}\n\nTap **Submit** when done."
+      },
+      "cloud_login": {
+        "title": "Import cameras from O-KAM account",
+        "description": "Sign in to O-KAM **once** to match and import paired cameras on your network.\n\n- Your O-KAM password is **never saved**.\n- Matching is read-only; nothing changes until you confirm the checklist.\n- Leave the subnet blank if cameras are on Home Assistant's network, or on a subnet where you already added a camera (up to 3 subnets auto-scanned).\n- Fill in the subnet for a new VLAN or your first import on another network.",
+        "data": {
+          "cloud_account": "O-KAM email or username",
+          "cloud_password": "O-KAM password (used once, never saved)",
+          "subnet": "Other subnet to scan (optional)"
+        },
+        "data_description": {
+          "subnet": "Example: 192.168.20.0/24 or 192.168.20.*"
+        }
+      },
+      "cloud_match_progress": {
+        "title": "Matching cameras",
+        "description": "Scanning your network and matching paired cameras read-only. Nothing changes on any camera until you confirm the checklist."
+      },
+      "cloud_none_matched": {
+        "title": "No matching cameras found",
+        "description": "Signed in, but no cameras matched on your network.{already_note}{unmatched_cloud_note}{unmatched_hosts_note}\n\nCheck:\n- Are the cameras powered on and online?\n- Are they on another VLAN or subnet? Try again and fill in the subnet field.\n- Are they paired to a different O-KAM account or region?",
+        "data": {
+          "next_step": "Next step"
+        }
+      },
+      "cloud_select": {
+        "title": "Select cameras to import",
+        "description": "Matched **{matched_count}** camera(s). Uncheck any you want to skip.{already_note}{unmatched_cloud_note}{unmatched_hosts_note}\n\n- Cameras keep their O-KAM app nicknames.\n- Live video is enabled only for selected cameras if needed.\n- Each camera is saved immediately before moving to the next.",
+        "data": {
+          "cameras": "Matched cameras",
+          "motion_alerts": "Motion alerts",
+          "rtsp_password_override": "RTSP stream password (optional)",
+          "sidebar_panel": "Show O-KAM cameras sidebar panel"
+        },
+        "data_description": {
+          "motion_alerts": "O-KAM app keeps phone push alerts. Choosing Home Assistant replaces O-KAM phone push alerts.",
+          "rtsp_password_override": "Used when enabling live video on cameras that do not have it yet (leave blank for 888888). Cameras with live video already enabled keep their current video password.",
+          "sidebar_panel": "Optional sidebar view for previews, quick rename, and spotlight identify. Enabled on the first added camera in this batch."
+        }
+      },
+      "cloud_progress": {
+        "title": "Importing cameras",
+        "description": "Connecting to and saving each selected camera one by one. Already-completed cameras stay saved even if you close this screen."
+      },
+      "cloud_summary": {
+        "title": "Cloud import summary",
+        "description": "- Added: **{added_count}** (live video pending: **{rtsp_pending_count}**)\n- Already in Home Assistant: **{already_count}**\n- Could not add yet: **{failed_count}**\n\n{details}{pending_hint}\n\nTap **Submit** when done."
       },
       "user": {
         "title": "Add an O-KAM camera",
@@ -22,7 +102,7 @@
       },
       "adopt_unbound": {
         "title": "Set up this camera",
-        "description": "Camera at **{host}** is ready for local setup. Home Assistant will create private local credentials and enable live video automatically.",
+        "description": "Camera at **{host}** is ready for local setup.\n\n- Home Assistant creates private local credentials and enables live video automatically.\n- Motion alerts go to **Home Assistant** by default (no O-KAM app is paired).\n- You can change this anytime on the camera's device page.",
         "data": {
           "name": "Camera name",
           "rtsp_password": "RTSP stream password"
@@ -49,7 +129,7 @@
         },
         "data_description": {
           "name": "Leave blank to use the camera's name from O-KAM.",
-          "rtsp_password": "Leave blank unless you want to set a custom video password."
+          "rtsp_password": "Used when enabling live video if not already on (leave blank for 888888). Cameras with live video already enabled keep their current video password."
         }
       },
       "keep_app": {
@@ -89,19 +169,27 @@
         "description": "1. Open the O-KAM app and connect the camera to WiFi.\n2. Once it is online in the app, tap **Submit** below to scan your network and pick the camera."
       },
       "qr_experimental": {
-        "title": "Fully local WiFi setup (QR code)",
-        "description": "Enter your **2.4 GHz** WiFi details (5 GHz is not supported). Make sure the camera is in pairing mode (hold its physical reset button if it was paired before).",
+        "title": "WiFi pairing session (QR code, experimental)",
+        "description": "Set up 1 camera or a batch using one QR code (stays active for **30 minutes**).\n\n- Power on each camera in pairing mode (hold reset if paired before).\n- Enter your **2.4 GHz** WiFi details (5 GHz is not supported).\n- Hold the QR **15-25 cm** at each lens, wait for **Wireless connected**, then move to the next.\n- Open the QR link on a second screen for live counts and optional sound chimes.\n- Cameras are auto-named (`Prefix 01`, `Prefix 02`, ...); rename them later on each camera's device page.\n- Enable the **O-KAM cameras** sidebar panel below now (applies to the first added camera; disable later in **Configure** and restart Home Assistant).\n- Motion alerts go to **Home Assistant** by default (no O-KAM app is paired; changeable on each camera's device page).\n- Tap **Submit** when done; the session also auto-stops after **30 minutes**.\n- WiFi password stays in memory only while building the QR (never saved).",
         "data": {
           "wifi_ssid": "2.4 GHz WiFi name (SSID)",
-          "wifi_password": "WiFi password (leave blank for open WiFi)"
+          "wifi_password": "WiFi password (leave blank for open WiFi)",
+          "name_prefix": "Name prefix",
+          "rtsp_password": "RTSP stream password",
+          "sidebar_panel": "Show O-KAM cameras sidebar panel"
+        },
+        "data_description": {
+          "rtsp_password": "Password for live video. Leave 888888 unless you want to set your own.",
+          "sidebar_panel": "Optional sidebar view for previews, quick rename, and spotlight identify. Enabled on the first added camera in this session (disable later in Configure and restart Home Assistant)."
         }
       },
       "qr_show": {
-        "title": "Show this QR code to the camera",
-        "description": "![WiFi QR code]({qr_image})\n\n1. Turn screen brightness up and hold the QR 15-25 cm in front of the lens.\n2. Wait for the chime and **Wireless connected**, then wait ~15 seconds.\n3. Tap **Submit** below.\n\n*QR too small? Copy and open this link in a new browser tab:*\n```text\n{qr_url}\n```",
-        "data": {
-          "next_step": "Next step"
-        }
+        "title": "Pairing session active",
+        "description": "![WiFi QR code]({qr_image})\n\n- **Session status (when opened):** {added_count} added, {failed_count} failed · ~{minutes_left} min left (open the link below for live counts).\n- Hold the QR **15-25 cm** in front of each camera lens.\n- Wait for the chime and **Wireless connected**, then move to the next camera.\n- If you are not watching the live link, wait **~15-20 seconds** after the last camera says **Wireless connected** before tapping **Submit** so Home Assistant finishes adding it.\n- Open the link below in another tab or second screen for live updates, optional chimes, and **Stop session**.\n- Closing this dialog leaves the session running so a second screen can keep pairing; tap **Submit** here or **Stop session** on the QR page when done (otherwise it auto-stops after **30 minutes**, and starting a new QR session stops this one).\n- Warning: the QR encodes your WiFi password. Stopping invalidates the link immediately; shred any printout after setup.\n\n```text\n{qr_url}\n```"
+      },
+      "qr_summary": {
+        "title": "QR pairing summary",
+        "description": "- Added: **{added_count}** (live video pending: **{rtsp_pending_count}**)\n- Already in Home Assistant: **{already_count}**\n- Could not add yet: **{failed_count}**\n\n{details}{pending_hint}{zero_added_hint}\n\nTap **Submit** when done."
       },
       "local_motion": {
         "title": "Where should motion alerts go?",
@@ -114,7 +202,13 @@
         }
       }
     },
+    "progress": {
+      "bulk_adopting": "Adopting and saving selected cameras one by one...",
+      "cloud_matching": "Scanning your network and matching paired cameras...",
+      "cloud_importing": "Importing and saving selected cameras one by one..."
+    },
     "error": {
+      "select_at_least_one": "Select at least one camera to continue.",
       "invalid_input": "That entry is too long or contains characters the camera cannot use. Shorten it and try again.",
       "cannot_connect": "Could not reach the camera. Check that it is powered on and on the same network.",
       "camera_timeout": "The camera did not answer in time. It may be waking up or busy - check it is powered on, then try again.",
@@ -123,19 +217,23 @@
       "still_owned": "The camera is still paired to the O-KAM app. Tap Delete Device in the app, wait ~15 seconds, and try again.",
       "invalid_ssid": "Enter a valid WiFi network name.",
       "invalid_url": "Enter a full URL starting with http:// or https:// (or leave blank).",
-      "qr_not_found_yet": "Camera not found on the network yet. Wait ~15s after 'Wireless connected' and retry, or check that you used 2.4 GHz WiFi. On Docker/VLANs, pick 'Enter camera IP manually' in Next step.",
       "cloud_user_not_found": "No O-KAM account found with that email or username.",
       "cloud_auth_failed": "Wrong O-KAM password (or temporary login lock after repeated failures - wait a few minutes before retrying).",
       "cloud_connect_failed": "Could not reach the O-KAM cloud service. Check Home Assistant's internet connection and try again.",
       "cloud_camera_not_matched": "Signed in, but none of the cameras on this O-KAM account matched that IP address. Check that you picked the right camera.",
       "invalid_subnet": "Enter a valid IPv4 subnet or IP (for example 192.168.20.0/24, 192.168.20.*, or 192.168.20.50).",
       "subnet_too_large": "That subnet is too large to scan. Enter a /24 subnet or smaller (up to 254 addresses).",
-      "no_cameras_in_subnet": "No O-KAM cameras replied in that subnet. Check the address range or enter the camera's exact IP."
+      "no_cameras_in_subnet": "No O-KAM cameras replied in that subnet. Check the address range or enter the camera's exact IP.",
+      "subnet_all_configured": "All O-KAM cameras found in that subnet are already configured."
     },
     "abort": {
       "already_configured": "This camera is already configured.",
       "already_in_progress": "Setup for this camera is already in progress.",
-      "reconfigured": "Camera settings updated and reloaded."
+      "reconfigured": "Camera settings updated and reloaded.",
+      "bulk_done": "Bulk setup finished. Added: {added}. Already in Home Assistant: {already}. Could not add yet: {failed}.",
+      "cloud_import_done": "Cloud import finished. Added: {added}. Already in Home Assistant: {already}. Could not add yet: {failed}.",
+      "qr_done": "QR pairing session finished. Added: {added}. Already in Home Assistant: {already}. Could not add yet: {failed}.",
+      "invalid_input": "Camera details were invalid."
     }
   },
   "options": {
@@ -248,7 +346,7 @@
       "invalid_input": "That entry is too long or contains characters the camera cannot use. Shorten it and try again.",
       "invalid_url": "Enter a full URL starting with http:// or https:// (or leave blank).",
       "cannot_connect": "Could not reach the camera to update the RTSP password. Check that it is online and try again.",
-      "local_detection_owner_only": "Local motion detection requires Full Local mode (not available in Keep O-KAM App mode).",
+      "local_detection_owner_only": "Local motion detection requires Full Local or Keep app + all controls mode (unavailable in Keep app + video & PTZ no-login mode).",
       "invalid_ssid": "Enter a valid WiFi network name (1 to 32 bytes).",
       "invalid_wifi_password": "Enter 8 to 63 standard ASCII characters (no accents or emoji).",
       "wifi_scan_unavailable": "Could not load a WiFi scan list from the camera. Enter the network name manually.",

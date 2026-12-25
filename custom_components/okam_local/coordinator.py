@@ -9,6 +9,7 @@ race the poll.
 from __future__ import annotations
 
 import datetime
+import hashlib
 import logging
 import threading
 import time
@@ -29,6 +30,20 @@ from .okam.session import Credentials, OkamError, OkamSession, SessionConfig
 
 _LOGGER = logging.getLogger(__name__)
 _SESSION_IDLE_TTL = 20.0  # camera drops idle P2P sessions well before 30s
+_POLL_DEPHASE_MAX_SECONDS = 10.0
+
+
+def _poll_offset_seconds(entry: ConfigEntry | None, creds: Credentials) -> float:
+    """Return a stable, deterministic poll offset in [0.0, _POLL_DEPHASE_MAX_SECONDS).
+
+    Derived from vuid/entry_id (falling back to transport_uid or host) so a fleet
+    of cameras does not poll in lockstep while keeping intervals >= POLL_INTERVAL_SECONDS.
+    """
+    entry_id = getattr(entry, "entry_id", "") if entry is not None else ""
+    identity = str(creds.vuid or entry_id or creds.transport_uid or creds.host)
+    digest = hashlib.sha256(identity.encode("utf-8")).digest()
+    bucket = int.from_bytes(digest[:4], "big") % 1000
+    return (bucket / 1000.0) * _POLL_DEPHASE_MAX_SECONDS
 
 
 def _parse_guard_preset(raw: str | None) -> str | None:
@@ -71,12 +86,16 @@ class OkamCoordinator(DataUpdateCoordinator[OkamData]):
         entry: ConfigEntry,
         creds: Credentials,
     ) -> None:
+        self._poll_offset_seconds = _poll_offset_seconds(entry, creds)
+        self._base_update_interval = datetime.timedelta(
+            seconds=POLL_INTERVAL_SECONDS + self._poll_offset_seconds
+        )
         super().__init__(
             hass,
             _LOGGER,
             config_entry=entry,
             name=f"okam-{creds.host}",
-            update_interval=datetime.timedelta(seconds=POLL_INTERVAL_SECONDS),
+            update_interval=self._base_update_interval,
         )
         self.creds = creds
         self.client = OkamClient(creds)
@@ -98,6 +117,7 @@ class OkamCoordinator(DataUpdateCoordinator[OkamData]):
         self.go2rtc_enabled = False
         self.platforms: list = []
         self.detection_manager = None
+        self.detection_start_task = None
         self._suppress_reload_count: int = 0
 
     def update_entry_without_reload(
@@ -326,8 +346,9 @@ class OkamCoordinator(DataUpdateCoordinator[OkamData]):
         # switch flips promptly when the camera auto-stops it (~10s, vendor
         # firmware). Otherwise normal 30s cadence.
         fast = datetime.timedelta(seconds=3)
-        slow = datetime.timedelta(seconds=POLL_INTERVAL_SECONDS)
-        self.update_interval = fast if data.siren_status == "1" else slow
+        self.update_interval = (
+            fast if data.siren_status == "1" else self._base_update_interval
+        )
         _LOGGER.debug(
             "poll result for %s: light=%s whiteled=%s ircut=%s night=%s "
             "tracking=%s motion=%s siren=%s cpu=%s",

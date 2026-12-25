@@ -73,11 +73,13 @@ class OkamSession:
         self.sock: socket.socket | None = None
         self.peer: tuple[str, int] | None = None
         self._seq = -1
+        self._seen_error_rx: set[tuple[bytes, bytes]] = set()
         self._hlp2p = None
 
     # -- low level -----------------------------------------------------------
 
     def __enter__(self) -> "OkamSession":
+        self._seen_error_rx.clear()
         if self.creds.transport_uid:
             from .hlp2p import Hlp2pSession
 
@@ -122,25 +124,31 @@ class OkamSession:
             self.__exit__()
             raise
 
-    def _authenticate_eye4(self) -> None:
+    def authenticate_eye4(self, creds: Credentials | None = None) -> None:
         """Unlock DualAuthentication=2 sessions when a login_token is present."""
-        if not self.creds.login_token or not self.creds.user_id:
+        target = creds if creds is not None else self.creds
+        if not target.login_token or not target.user_id:
             return
         self.request(
             "eye4_authentication.cgi",
             [
                 ("loginuse", "admin"),
-                ("loginpas", self.creds.owner_password),
+                ("loginpas", target.owner_password),
                 ("user", "admin"),
-                ("pwd", self.creds.device_password),
-                ("userId", self.creds.user_id),
-                ("loginAccount", self.creds.user_id),
-                ("loginToken", self.creds.login_token),
+                ("pwd", target.device_password),
+                ("userId", target.user_id),
+                ("loginAccount", target.user_id),
+                ("loginToken", target.login_token),
             ],
             expect="result=",
         )
 
+    def _authenticate_eye4(self) -> None:
+        """Unlock DualAuthentication=2 sessions using the session's credentials."""
+        self.authenticate_eye4(self.creds)
+
     def __exit__(self, *exc) -> None:
+        self._seen_error_rx.clear()
         if self._hlp2p is not None:
             self._hlp2p.__exit__(*exc)
             self._hlp2p = None
@@ -254,7 +262,8 @@ class OkamSession:
                 self.peer = address
                 continue
             if ptype == b"\xf1\xd0" and plain[4:6] == b"\xd1\x00":
-                self._ack(plain[6:8])
+                seq_bytes = plain[6:8]
+                self._ack(seq_bytes)
                 body = plain[16:]
                 key = body[:32]
                 if key in seen:
@@ -262,12 +271,20 @@ class OkamSession:
                 seen.add(key)
                 text = body.decode("latin-1", "replace")
                 if "result=-2" in text or "result= -2" in text:
+                    err_key = (seq_bytes, key)
+                    if err_key in self._seen_error_rx:
+                        continue
+                    self._seen_error_rx.add(err_key)
                     raise OkamError(
                         "camera rejected request (result=-2; login_token / "
                         "eye4_authentication required)"
                     )
                 neg = re.search(r"\bresult\s*=\s*(-\d+)", text)
                 if neg:
+                    err_key = (seq_bytes, key)
+                    if err_key in self._seen_error_rx:
+                        continue
+                    self._seen_error_rx.add(err_key)
                     raise OkamError(f"camera rejected request (result={neg.group(1)})")
                 if expect in text:
                     got_result = True
@@ -290,5 +307,10 @@ class OkamSession:
         if plain[:2] in (b"\xf1\x42", b"\xf1\x43"):
             self.peer = address
         elif plain[:2] == b"\xf1\xd0" and plain[4:6] == b"\xd1\x00":
-            self._ack(plain[6:8])
+            seq_bytes = plain[6:8]
+            self._ack(seq_bytes)
+            body = plain[16:]
+            text = body.decode("latin-1", "replace")
+            if re.search(r"\bresult\s*=\s*(-\d+)", text):
+                self._seen_error_rx.add((seq_bytes, body[:32]))
         return True

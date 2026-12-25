@@ -3,6 +3,53 @@
 const DOMAIN = "okam_local";
 const PANEL_TAG = "okam-local-panel";
 const PREVIEW_REFRESH_MS = 10000;
+const PREVIEW_REFRESH_MEDIUM_MS = 20000;
+const PREVIEW_REFRESH_LARGE_MS = 30000;
+const PREVIEW_MEDIUM_FLEET_MIN = 11;
+const PREVIEW_LARGE_FLEET_MIN = 20;
+const PREVIEW_IO_ROOT_MARGIN = "200px";
+const PREVIEW_CHECK_INTERVAL_MS = 1000;
+const SPOTLIGHT_FLASH_MS = 3000;
+
+function previewRefreshIntervalMs(deviceCount) {
+  const count = Number(deviceCount) || 0;
+  if (count >= PREVIEW_LARGE_FLEET_MIN) return PREVIEW_REFRESH_LARGE_MS;
+  if (count >= PREVIEW_MEDIUM_FLEET_MIN) return PREVIEW_REFRESH_MEDIUM_MS;
+  return PREVIEW_REFRESH_MS;
+}
+
+function previewStaggerOffsetMs(entityId, intervalMs = PREVIEW_REFRESH_MS) {
+  const text = String(entityId || "");
+  let hash = 2166136261;
+  for (let i = 0; i < text.length; i += 1) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 16777619) >>> 0;
+  }
+  const mod = intervalMs > 0 ? intervalMs : PREVIEW_REFRESH_MS;
+  return hash % mod;
+}
+
+function deviceKey(dev) {
+  return dev.id || dev.name;
+}
+
+function isEntityPictureOnlyChange(prevSt, nextSt) {
+  if (!prevSt || !nextSt) return false;
+  if (prevSt.state !== nextSt.state) return false;
+  const prevAttrs = prevSt.attributes;
+  const nextAttrs = nextSt.attributes;
+  if (!prevAttrs || !nextAttrs) return false;
+  if (prevAttrs.entity_picture === nextAttrs.entity_picture) return false;
+  const keys = new Set([
+    ...Object.keys(prevAttrs),
+    ...Object.keys(nextAttrs),
+  ]);
+  for (const key of keys) {
+    if (key === "entity_picture" || key === "access_token") continue;
+    if (prevAttrs[key] !== nextAttrs[key]) return false;
+  }
+  return true;
+}
 
 function isSafeImageUrl(url) {
   return (
@@ -94,6 +141,22 @@ const ENTITY_SPECS = [
 ];
 
 const SPEC_BY_KEY = new Map(ENTITY_SPECS.map((s) => [s.key, s]));
+
+// Sensor entities rendered inside each device's collapsed Details pane.
+const DETAIL_FIELDS = [
+  ["firmware_version", "Firmware version"],
+  ["wifi_network", "WiFi network"],
+  ["wifi_rssi", "WiFi signal"],
+  ["main_bitrate", "Main stream bitrate"],
+  ["main_fps", "Main stream fps"],
+  ["sub_bitrate", "Sub stream bitrate"],
+  ["sub_fps", "Sub stream fps"],
+  ["cpu", "CPU load"],
+  ["mem", "Memory used"],
+  ["users", "Active connections"],
+];
+
+const DETAIL_KEYS = new Set(DETAIL_FIELDS.map(([key]) => key));
 
 const FALLBACK_SUFFIX_MAP = [
   ["show_timestamp_on_video", "osd"],
@@ -280,11 +343,16 @@ const STYLES = `
   }
   .preview-wrap {
     position: relative;
+    width: 100%;
+    aspect-ratio: 16 / 9;
+    max-height: 360px;
+    overflow: hidden;
     background: #000;
     border-bottom: 1px solid var(--divider-color, #e0e0e0);
   }
   .preview-img {
     width: 100%;
+    height: 100%;
     max-height: 360px;
     object-fit: cover;
     display: block;
@@ -300,6 +368,42 @@ const STYLES = `
     color: #fff;
     font-size: 0.75rem;
     font-weight: 500;
+  }
+  .identify-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    padding: 10px 12px;
+    border-bottom: 1px solid var(--divider-color, #e0e0e0);
+    background: var(--secondary-background-color, rgba(127, 127, 127, 0.04));
+  }
+  .rename-group {
+    display: flex;
+    flex: 1 1 220px;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+  .rename-input {
+    flex: 1 1 120px;
+    min-width: 0;
+    min-height: 38px;
+    padding: 6px 10px;
+    border-radius: 8px;
+    border: 1px solid var(--divider-color, #bdbdbd);
+    background: var(--card-background-color, #fff);
+    color: var(--primary-text-color, #212121);
+    font-size: 0.9rem;
+  }
+  .rename-error {
+    color: var(--error-color, #db4437);
+    font-size: 0.8rem;
+  }
+  button.flash-btn.flashing {
+    background: var(--primary-color, #03a9f4);
+    color: var(--text-primary-color, #fff);
+    border-color: var(--primary-color, #03a9f4);
   }
   .panes {
     display: grid;
@@ -475,8 +579,18 @@ class OkamLocalPanel extends HTMLElement {
     this._openDetails = new Set();
     this._registryLoaded = false;
     this._container = null;
-    this._previewTs = Date.now();
+    this._previewTsByEntity = new Map();
+    this._previewLastBasisByEntity = new Map();
+    this._detailsKeyByEntity = new Map();
+    this._visiblePreviews = new Set();
+    this._previewObserver = null;
     this._previewTimer = null;
+    this._flashTimers = new Map();
+    this._flashingEntities = new Set();
+    this._savingDeviceIds = new Set();
+    this._renameErrors = new Map();
+    this._renameDrafts = new Map();
+    this._blurFlushTimer = null;
     this._onWindowRelease = () => this._handleWindowRelease();
   }
 
@@ -489,6 +603,16 @@ class OkamLocalPanel extends HTMLElement {
     return Boolean(active && active.tagName === "SELECT");
   }
 
+  _isRenameInputFocused() {
+    const active = this.shadowRoot && this.shadowRoot.activeElement;
+    return Boolean(
+      active &&
+        active.tagName === "INPUT" &&
+        active.classList &&
+        active.classList.contains("rename-input")
+    );
+  }
+
   _trackedStatesChanged(prevStates, nextStates) {
     if (!this._hasRendered || !this._registryLoaded) return true;
     if (!prevStates || !nextStates) return true;
@@ -496,6 +620,141 @@ class OkamLocalPanel extends HTMLElement {
     if (!this._trackedEntityIds.length) return false;
     for (const eid of this._trackedEntityIds) {
       if (prevStates[eid] !== nextStates[eid]) return true;
+    }
+    return false;
+  }
+
+  _isRenderDeferred() {
+    return Boolean(
+      this._dragging ||
+        this._activePtz !== null ||
+        this._isSelectFocused() ||
+        this._isRenameInputFocused()
+    );
+  }
+
+  _requestRender() {
+    if (this._isRenderDeferred()) {
+      this._pendingRender = true;
+    } else {
+      this._render();
+    }
+  }
+
+  _isClosedDetailsEntity(entityId) {
+    const detailsKey = this._detailsKeyByEntity.get(entityId);
+    return Boolean(detailsKey && !this._openDetails.has(detailsKey));
+  }
+
+  _previewRefreshIntervalMs() {
+    return previewRefreshIntervalMs(this._devices.length);
+  }
+
+  _previewDueAt(entityId) {
+    const entry = this._previewLastBasisByEntity.get(entityId);
+    if (!entry) return 0;
+    const intervalMs = this._previewRefreshIntervalMs();
+    const offset = entry.stagger ? previewStaggerOffsetMs(entityId, intervalMs) : 0;
+    return entry.basis + intervalMs + offset;
+  }
+
+  _ensurePreviewEntry(entityId, now) {
+    if (!this._previewTsByEntity.has(entityId)) {
+      this._previewTsByEntity.set(entityId, now);
+    }
+    if (!this._previewLastBasisByEntity.has(entityId)) {
+      this._previewLastBasisByEntity.set(entityId, { basis: now, stagger: true });
+    }
+    return this._previewTsByEntity.get(entityId);
+  }
+
+  _bumpPreviewTimestamp(entityId, now, stagger = false) {
+    this._previewTsByEntity.set(entityId, now);
+    this._previewLastBasisByEntity.set(entityId, { basis: now, stagger });
+    return now;
+  }
+
+  _assignInitialPreviewSrc(img, entityId) {
+    if (!img || typeof img.getAttribute !== "function") return;
+    if (img.getAttribute("src")) return;
+    if (typeof document !== "undefined" && document.hidden) return;
+    const baseSrc = img.getAttribute("data-base-src");
+    if (!isSafeImageUrl(baseSrc)) return;
+    const now = Date.now();
+    const ts =
+      !this._previewLastBasisByEntity.has(entityId) || now >= this._previewDueAt(entityId)
+        ? this._bumpPreviewTimestamp(entityId, now, true)
+        : this._ensurePreviewEntry(entityId, now);
+    img.setAttribute("src", cacheBustedUrl(baseSrc, ts));
+  }
+
+  _isPreviewVisible(entityId) {
+    if (!this._previewObserver) return true;
+    return this._visiblePreviews.has(entityId);
+  }
+
+  _syncPreviewObservers() {
+    if (!this.shadowRoot) return;
+    const imgs = this.shadowRoot.querySelectorAll("img.preview-img");
+    if (typeof IntersectionObserver !== "function") {
+      this._previewObserver = null;
+      return;
+    }
+    if (!imgs.length) {
+      if (this._previewObserver && typeof this._previewObserver.disconnect === "function") {
+        this._previewObserver.disconnect();
+      }
+      this._visiblePreviews.clear();
+      return;
+    }
+    if (!this._previewObserver) {
+      this._previewObserver = new IntersectionObserver(
+        (entries) => {
+          for (const entry of entries) {
+            const target = entry.target;
+            const eid =
+              target && typeof target.getAttribute === "function"
+                ? target.getAttribute("data-entity-id")
+                : null;
+            if (!eid) continue;
+            if (entry.isIntersecting) {
+              this._visiblePreviews.add(eid);
+              this._assignInitialPreviewSrc(target, eid);
+            } else {
+              this._visiblePreviews.delete(eid);
+            }
+          }
+        },
+        { rootMargin: PREVIEW_IO_ROOT_MARGIN }
+      );
+    } else if (typeof this._previewObserver.disconnect === "function") {
+      this._previewObserver.disconnect();
+    }
+    const activeIds = new Set();
+    for (const img of imgs) {
+      const eid = img.getAttribute("data-entity-id");
+      if (eid) activeIds.add(eid);
+      if (typeof this._previewObserver.observe === "function") {
+        this._previewObserver.observe(img);
+      }
+    }
+    for (const eid of Array.from(this._visiblePreviews)) {
+      if (!activeIds.has(eid)) this._visiblePreviews.delete(eid);
+    }
+  }
+
+  _updatePreviewImgInPlace(entityId, freshPic, now) {
+    if (!this.shadowRoot || !isSafeImageUrl(freshPic)) return false;
+    const hidden = typeof document !== "undefined" && Boolean(document.hidden);
+    const imgs = this.shadowRoot.querySelectorAll("img.preview-img");
+    for (const img of imgs) {
+      if (img.getAttribute("data-entity-id") !== entityId) continue;
+      img.setAttribute("data-base-src", freshPic);
+      if (!hidden && this._isPreviewVisible(entityId)) {
+        const ts = this._bumpPreviewTimestamp(entityId, now, true);
+        img.setAttribute("src", cacheBustedUrl(freshPic, ts));
+      }
+      return true;
     }
     return false;
   }
@@ -510,23 +769,80 @@ class OkamLocalPanel extends HTMLElement {
       this._loadRegistries();
     }
     if (!prev || this._trackedStatesChanged(prev.states, hass ? hass.states : null)) {
-      if (prev && prev.states && hass && hass.states) {
-        for (const dev of this._devices) {
-          if (
-            dev.cameraEntityId &&
-            prev.states[dev.cameraEntityId] !== hass.states[dev.cameraEntityId]
-          ) {
-            this._previewTs = Date.now();
-            break;
+      const now = Date.now();
+      const prevStates = prev && prev.states;
+      const nextStates = hass && hass.states;
+      let canPatchInPlace = Boolean(
+        this._hasRendered && this._registryLoaded && prevStates && nextStates
+      );
+      let onlyClosedDetails = Boolean(
+        this._hasRendered && this._registryLoaded && prevStates && nextStates
+      );
+      const changedPicEntities = [];
+      if (prevStates && nextStates) {
+        const cameraIds = new Set(
+          this._devices.map((d) => d.cameraEntityId).filter(Boolean)
+        );
+        const changedIds = [];
+        for (const eid of this._trackedEntityIds) {
+          if (prevStates[eid] !== nextStates[eid]) changedIds.push(eid);
+        }
+        if (!changedIds.length) {
+          canPatchInPlace = false;
+          onlyClosedDetails = false;
+        }
+        for (const eid of changedIds) {
+          const isCam = cameraIds.has(eid);
+          const picOnly =
+            isCam && isEntityPictureOnlyChange(prevStates[eid], nextStates[eid]);
+          const isClosedDetail =
+            !isCam &&
+            Boolean(prevStates[eid] && nextStates[eid]) &&
+            this._isClosedDetailsEntity(eid);
+          if (picOnly) {
+            onlyClosedDetails = false;
+            const pic =
+              nextStates[eid] && nextStates[eid].attributes
+                ? nextStates[eid].attributes.entity_picture
+                : null;
+            changedPicEntities.push([eid, pic]);
+          } else if (isClosedDetail) {
+            canPatchInPlace = false;
+          } else {
+            canPatchInPlace = false;
+            onlyClosedDetails = false;
+            if (isCam) {
+              this._bumpPreviewTimestamp(eid, now);
+            }
           }
         }
-      }
-      this._lastStatesRef = hass ? hass.states : null;
-      if (this._dragging || this._activePtz !== null || this._isSelectFocused()) {
-        this._pendingRender = true;
       } else {
-        this._render();
+        canPatchInPlace = false;
+        onlyClosedDetails = false;
       }
+
+      this._lastStatesRef = nextStates || null;
+      if (onlyClosedDetails) {
+        return;
+      }
+      if (canPatchInPlace && changedPicEntities.length > 0) {
+        let allPatched = true;
+        for (const [eid, pic] of changedPicEntities) {
+          if (!this._updatePreviewImgInPlace(eid, pic, now)) {
+            this._bumpPreviewTimestamp(eid, now);
+            allPatched = false;
+          }
+        }
+        if (allPatched) {
+          return;
+        }
+      } else if (changedPicEntities.length > 0) {
+        for (const [eid] of changedPicEntities) {
+          this._bumpPreviewTimestamp(eid, now);
+        }
+      }
+
+      this._requestRender();
     }
   }
 
@@ -575,7 +891,7 @@ class OkamLocalPanel extends HTMLElement {
     }
     this._previewTimer = window.setInterval(
       () => this._refreshPreviewImages(),
-      PREVIEW_REFRESH_MS
+      PREVIEW_CHECK_INTERVAL_MS
     );
   }
 
@@ -584,6 +900,21 @@ class OkamLocalPanel extends HTMLElement {
       window.clearInterval(this._previewTimer);
       this._previewTimer = null;
     }
+    if (this._previewObserver && typeof this._previewObserver.disconnect === "function") {
+      this._previewObserver.disconnect();
+    }
+    this._previewObserver = null;
+    this._visiblePreviews.clear();
+    if (this._blurFlushTimer !== null) {
+      window.clearTimeout(this._blurFlushTimer);
+      this._blurFlushTimer = null;
+    }
+    for (const [entityId, entry] of this._flashTimers.entries()) {
+      window.clearTimeout(entry.timerId);
+      this._restoreSpotlightState(entityId, entry.wasOn, entry.priorBrightness);
+    }
+    this._flashTimers.clear();
+    this._flashingEntities.clear();
     window.removeEventListener("pointerup", this._onWindowRelease);
     window.removeEventListener("pointercancel", this._onWindowRelease);
     window.removeEventListener("blur", this._onWindowRelease);
@@ -591,15 +922,21 @@ class OkamLocalPanel extends HTMLElement {
     this._dragging = false;
   }
 
-  _refreshPreviewImages() {
+  _refreshPreviewImages(nowOverride) {
     if (!this.shadowRoot) return;
     if (typeof document !== "undefined" && document.hidden) return;
     const imgs = this.shadowRoot.querySelectorAll("img.preview-img");
     if (!imgs.length) return;
-    this._previewTs = Date.now();
+    const now = typeof nowOverride === "number" ? nowOverride : Date.now();
     for (const img of imgs) {
       const entityId = img.getAttribute("data-entity-id");
-      const st = entityId ? this._stateObj(entityId) : null;
+      if (!entityId) continue;
+      if (!this._isPreviewVisible(entityId)) continue;
+      this._ensurePreviewEntry(entityId, now);
+      const dueAt = this._previewDueAt(entityId);
+      const hasSrc = Boolean(img.getAttribute("src"));
+      if (hasSrc && now < dueAt) continue;
+      const st = this._stateObj(entityId);
       const freshPic =
         st && typeof st.attributes.entity_picture === "string"
           ? st.attributes.entity_picture
@@ -608,10 +945,14 @@ class OkamLocalPanel extends HTMLElement {
         ? freshPic
         : img.getAttribute("data-base-src");
       if (isSafeImageUrl(baseSrc)) {
+        const ts =
+          hasSrc || now >= dueAt
+            ? this._bumpPreviewTimestamp(entityId, now, !hasSrc)
+            : this._ensurePreviewEntry(entityId, now);
         if (freshPic && freshPic === baseSrc) {
           img.setAttribute("data-base-src", baseSrc);
         }
-        img.setAttribute("src", cacheBustedUrl(baseSrc, this._previewTs));
+        img.setAttribute("src", cacheBustedUrl(baseSrc, ts));
       }
     }
   }
@@ -627,14 +968,20 @@ class OkamLocalPanel extends HTMLElement {
 
   _updateTrackedEntityIds() {
     const ids = new Set();
+    const detailsKeyByEntity = new Map();
     for (const dev of this._devices) {
+      const detailsIdKey = `${deviceKey(dev)}:details`;
       if (dev.cameraEntityId) ids.add(dev.cameraEntityId);
-      if (dev.anyEntityId) ids.add(dev.anyEntityId);
-      for (const eid of Object.values(dev.byKey)) {
-        if (eid) ids.add(eid);
+      for (const [key, eid] of Object.entries(dev.byKey)) {
+        if (!eid) continue;
+        ids.add(eid);
+        if (DETAIL_KEYS.has(key)) {
+          detailsKeyByEntity.set(eid, detailsIdKey);
+        }
       }
     }
     this._trackedEntityIds = Array.from(ids);
+    this._detailsKeyByEntity = detailsKeyByEntity;
   }
 
   _groupRegistryEntries(devMap, entities) {
@@ -782,6 +1129,94 @@ class OkamLocalPanel extends HTMLElement {
       // eslint-disable-next-line no-console
       console.warn(`okam-local-panel: ${domain}.${service} failed`, err);
     });
+  }
+
+  _restoreSpotlightState(entityId, wasOn, priorBrightness) {
+    if (wasOn) {
+      const payload = { entity_id: entityId };
+      if (priorBrightness !== null && priorBrightness !== undefined) {
+        payload.brightness = priorBrightness;
+      }
+      this._callService("light", "turn_on", payload);
+    } else {
+      this._callService("light", "turn_off", { entity_id: entityId });
+    }
+  }
+
+  _flashSpotlight(entityId) {
+    const st = this._stateObj(entityId);
+    if (!st || st.state === "unavailable") return;
+    if (this._flashingEntities.has(entityId)) return;
+    const wasOn = st.state === "on";
+    const rawBri =
+      wasOn && st.attributes && st.attributes.brightness !== null && st.attributes.brightness !== undefined
+        ? Number(st.attributes.brightness)
+        : NaN;
+    const priorBrightness = Number.isFinite(rawBri) ? rawBri : null;
+    this._flashingEntities.add(entityId);
+    this._callService("light", wasOn ? "turn_off" : "turn_on", {
+      entity_id: entityId,
+    });
+    this._render();
+    const timerId = window.setTimeout(() => {
+      this._flashTimers.delete(entityId);
+      this._flashingEntities.delete(entityId);
+      this._restoreSpotlightState(entityId, wasOn, priorBrightness);
+      this._pendingRender = true;
+      this._flushPendingRender();
+    }, SPOTLIGHT_FLASH_MS);
+    this._flashTimers.set(entityId, { timerId, wasOn, priorBrightness });
+  }
+
+  async _saveDeviceName(deviceId, rawName) {
+    if (!deviceId || !this._hass || typeof this._hass.callWS !== "function") return;
+    const trimmed = String(rawName || "").trim();
+    if (!trimmed) {
+      this._renameErrors.set(deviceId, "Enter a camera name.");
+      this._render();
+      return;
+    }
+    const dev = this._devices.find((d) => d.id === deviceId);
+    if (dev && dev.name === trimmed) {
+      this._renameDrafts.delete(deviceId);
+      if (this._renameErrors.delete(deviceId)) {
+        this._render();
+      }
+      return;
+    }
+    if (this._savingDeviceIds.has(deviceId)) return;
+    this._savingDeviceIds.add(deviceId);
+    this._renameErrors.delete(deviceId);
+    this._render();
+    try {
+      await this._hass.callWS({
+        type: "config/device_registry/update",
+        device_id: deviceId,
+        name_by_user: trimmed,
+      });
+      this._savingDeviceIds.delete(deviceId);
+      this._renameDrafts.delete(deviceId);
+      if (dev) dev.name = trimmed;
+      if (this._loading) {
+        this._render();
+      } else {
+        await this._loadRegistries();
+      }
+    } catch (err) {
+      // eslint-disable-next-line no-console
+      console.warn("okam-local-panel: config/device_registry/update failed", err);
+      this._savingDeviceIds.delete(deviceId);
+      const isUnauthorized = Boolean(
+        err && (err.code === "unauthorized" || err.code === "forbidden")
+      );
+      this._renameErrors.set(
+        deviceId,
+        isUnauthorized
+          ? "Admin permission required to rename cameras."
+          : "Could not rename camera."
+      );
+      this._render();
+    }
   }
 
   _stateObj(entityId) {
@@ -1060,7 +1495,7 @@ class OkamLocalPanel extends HTMLElement {
     );
   }
 
-  _renderDetails(idKey, summaryText, children) {
+  _renderDetails(idKey, summaryText, children, refreshOnOpen = false) {
     const clean = children.flat().filter(Boolean);
     if (!clean.length) return null;
     const details = h(
@@ -1069,8 +1504,16 @@ class OkamLocalPanel extends HTMLElement {
         className: "sub",
         open: this._openDetails.has(idKey),
         onToggle: (ev) => {
-          if (ev.target.open) this._openDetails.add(idKey);
-          else this._openDetails.delete(idKey);
+          const isOpen = Boolean(ev.target && ev.target.open);
+          const wasOpen = this._openDetails.has(idKey);
+          if (isOpen) {
+            this._openDetails.add(idKey);
+            if (refreshOnOpen && !wasOpen) {
+              this._requestRender();
+            }
+          } else {
+            this._openDetails.delete(idKey);
+          }
         },
       },
       h("summary", { textContent: summaryText }),
@@ -1086,12 +1529,7 @@ class OkamLocalPanel extends HTMLElement {
   }
 
   _flushPendingRender() {
-    if (
-      this._pendingRender &&
-      !this._dragging &&
-      this._activePtz === null &&
-      !this._isSelectFocused()
-    ) {
+    if (this._pendingRender && !this._isRenderDeferred()) {
       this._pendingRender = false;
       this._render();
     }
@@ -1104,7 +1542,7 @@ class OkamLocalPanel extends HTMLElement {
 
   _renderDevice(dev) {
     const b = dev.byKey;
-    const devKey = dev.id || dev.name;
+    const devKey = deviceKey(dev);
 
     // 1. Image pane
     const imagePane = this._renderPane("Image", [
@@ -1243,19 +1681,7 @@ class OkamLocalPanel extends HTMLElement {
     const ptzPane = this._renderPane("PTZ", ptzItems);
 
     // 5. Details pane (collapsed)
-    const detailKeys = [
-      ["firmware_version", "Firmware version"],
-      ["wifi_network", "WiFi network"],
-      ["wifi_rssi", "WiFi signal"],
-      ["main_bitrate", "Main stream bitrate"],
-      ["main_fps", "Main stream fps"],
-      ["sub_bitrate", "Sub stream bitrate"],
-      ["sub_fps", "Sub stream fps"],
-      ["cpu", "CPU load"],
-      ["mem", "Memory used"],
-      ["users", "Active connections"],
-    ];
-    const detailRows = detailKeys
+    const detailRows = DETAIL_FIELDS
       .map(([k, label]) => {
         const st = this._stateObj(b[k]);
         if (!st) return null;
@@ -1273,7 +1699,7 @@ class OkamLocalPanel extends HTMLElement {
       ? h(
           "section",
           { className: "pane" },
-          this._renderDetails(`${devKey}:details`, "Details", detailRows)
+          this._renderDetails(`${devKey}:details`, "Details", detailRows, true)
         )
       : null;
 
@@ -1295,19 +1721,127 @@ class OkamLocalPanel extends HTMLElement {
       camState && typeof camState.attributes.entity_picture === "string"
         ? camState.attributes.entity_picture
         : null;
-    const previewBlock = isSafeImageUrl(camPic)
-      ? h(
+    let previewBlock = null;
+    if (isSafeImageUrl(camPic)) {
+      const now = Date.now();
+      const hidden = typeof document !== "undefined" && Boolean(document.hidden);
+      const eagerSrc =
+        typeof IntersectionObserver !== "function" ||
+        (!hidden && this._visiblePreviews.has(dev.cameraEntityId));
+      const ts =
+        eagerSrc &&
+        this._previewLastBasisByEntity.has(dev.cameraEntityId) &&
+        now >= this._previewDueAt(dev.cameraEntityId)
+          ? this._bumpPreviewTimestamp(dev.cameraEntityId, now, true)
+          : this._ensurePreviewEntry(dev.cameraEntityId, now);
+      const imgAttrs = {
+        className: "preview-img",
+        "data-entity-id": dev.cameraEntityId,
+        "data-base-src": camPic,
+        loading: "lazy",
+        alt: `${dev.name} preview`,
+      };
+      if (eagerSrc) {
+        imgAttrs.src = cacheBustedUrl(camPic, ts);
+      }
+      previewBlock = h(
+        "div",
+        { className: "preview-wrap" },
+        h("span", { className: "preview-label", textContent: "Preview" }),
+        h("img", imgAttrs)
+      );
+    }
+
+    const identifyItems = [];
+    const canRename = Boolean(
+      dev.id &&
+        this._hass &&
+        typeof this._hass.callWS === "function" &&
+        (!this._hass.user || this._hass.user.is_admin !== false)
+    );
+    if (canRename) {
+      const isSaving = this._savingDeviceIds.has(dev.id);
+      const renameError = this._renameErrors.get(dev.id);
+      const draftValue = this._renameDrafts.has(dev.id)
+        ? this._renameDrafts.get(dev.id)
+        : dev.name;
+      const nameInput = h("input", {
+        type: "text",
+        className: "rename-input",
+        value: draftValue,
+        maxlength: 64,
+        disabled: isSaving,
+        "aria-label": `Rename ${dev.name}`,
+        placeholder: "Camera name",
+        onInput: (ev) => {
+          if (ev.target.value === dev.name) {
+            this._renameDrafts.delete(dev.id);
+          } else {
+            this._renameDrafts.set(dev.id, ev.target.value);
+          }
+        },
+        onKeydown: (ev) => {
+          if (ev.key === "Enter") {
+            ev.preventDefault();
+            this._saveDeviceName(dev.id, nameInput.value);
+          }
+        },
+        onBlur: () => {
+          if (this._blurFlushTimer !== null) {
+            window.clearTimeout(this._blurFlushTimer);
+          }
+          // Defer flush briefly so tapping Save name while a render is pending
+          // completes click before DOM rebuild.
+          this._blurFlushTimer = window.setTimeout(() => {
+            this._blurFlushTimer = null;
+            this._flushPendingRender();
+          }, 120);
+        },
+      });
+      identifyItems.push(
+        h(
           "div",
-          { className: "preview-wrap" },
-          h("span", { className: "preview-label", textContent: "Preview" }),
-          h("img", {
-            className: "preview-img",
-            "data-entity-id": dev.cameraEntityId,
-            "data-base-src": camPic,
-            src: cacheBustedUrl(camPic, this._previewTs),
-            alt: `${dev.name} preview`,
-          })
+          { className: "rename-group" },
+          nameInput,
+          h(
+            "button",
+            {
+              type: "button",
+              className: "ctrl-btn rename-btn",
+              disabled: isSaving,
+              onMousedown: (ev) => ev.preventDefault(),
+              onClick: () => this._saveDeviceName(dev.id, nameInput.value),
+            },
+            isSaving ? "Saving..." : "Save name"
+          )
         )
+      );
+      if (renameError) {
+        identifyItems.push(
+          h("span", { className: "rename-error", textContent: renameError })
+        );
+      }
+    }
+    const spotlightId = b.spotlight;
+    const spotlightSt = spotlightId ? this._stateObj(spotlightId) : null;
+    if (spotlightSt) {
+      const spotlightUnavailable = spotlightSt.state === "unavailable";
+      const isFlashing = this._flashingEntities.has(spotlightId);
+      identifyItems.push(
+        h(
+          "button",
+          {
+            type: "button",
+            className: `ctrl-btn flash-btn${isFlashing ? " flashing" : ""}`,
+            disabled: spotlightUnavailable || isFlashing,
+            onClick: () => this._flashSpotlight(spotlightId),
+          },
+          isFlashing ? "Flashing..." : "Flash spotlight"
+        )
+      );
+    }
+    const identifyBar = identifyItems.length
+      ? h("div", { className: "identify-bar" }, identifyItems)
       : null;
 
     const panes = [imagePane, nightPane, motionPane, ptzPane, detailsPane].filter(Boolean);
@@ -1317,6 +1851,7 @@ class OkamLocalPanel extends HTMLElement {
       "article",
       { className: "camera-block" },
       header,
+      identifyBar,
       previewBlock,
       panes.length ? h("div", { className: "panes" }, panes) : null
     );
@@ -1324,14 +1859,17 @@ class OkamLocalPanel extends HTMLElement {
 
   _render() {
     if (!this._container) return;
+    this._pendingRender = false;
     this._hasRendered = true;
     this._container.replaceChildren();
     if (!this._hass) {
       this._container.appendChild(h("div", { className: "notice", textContent: "Loading Home Assistant..." }));
+      this._syncPreviewObservers();
       return;
     }
     if (this._loading && !this._devices.length) {
       this._container.appendChild(h("div", { className: "notice", textContent: "Loading cameras..." }));
+      this._syncPreviewObservers();
       return;
     }
     if (this._loadError) {
@@ -1345,9 +1883,11 @@ class OkamLocalPanel extends HTMLElement {
           textContent: "No O-KAM Local cameras found. Add one under Settings -> Devices & services.",
         })
       );
+      this._syncPreviewObservers();
       return;
     }
     this._container.append(...cards);
+    this._syncPreviewObservers();
   }
 }
 

@@ -149,6 +149,7 @@ def _load_config_flow():
     pkg_okam.__path__ = [str(_INTEGRATION_DIR)]
     pkg_okam.ensure_qr_view = MagicMock()
     pkg_okam.store_qr_svg = MagicMock(return_value="/api/okam_local/qr/test.svg")
+    pkg_okam.drop_qr_svg = MagicMock()
 
     def _load(name: str, rel: str):
         spec = importlib.util.spec_from_file_location(name, _INTEGRATION_DIR / rel)
@@ -181,6 +182,8 @@ def _load_config_flow():
         _load("custom_components.okam_local.okam.adopt", "okam/adopt.py")
         _load("custom_components.okam_local.okam.cloud_import", "okam/cloud_import.py")
         _load("custom_components.okam_local.okam.qr", "okam/qr.py")
+        _load("custom_components.okam_local.bulk_setup", "bulk_setup.py")
+        _load("custom_components.okam_local.qr_session", "qr_session.py")
         return _load("custom_components.okam_local.config_flow", "config_flow.py")
 
 

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+import hashlib
+import json
 import logging
 import time
 from pathlib import Path
@@ -28,6 +30,7 @@ from .const import (
     CONF_LOCAL_DETECTION,
     CONF_LOGIN_TOKEN,
     CONF_OWNER_PASSWORD,
+    CONF_PPP_FINGERPRINT,
     CONF_RTSP_PASSWORD,
     CONF_SIDEBAR_PANEL,
     CONF_TRANSPORT_UID,
@@ -35,13 +38,32 @@ from .const import (
     CONF_VUID,
     DEFAULT_LOCAL_DETECTION,
     DEFAULT_SIDEBAR_PANEL,
+    DISCOVERY_FLEET,
+    DISCOVERY_HLP2P_UIDS,
+    DISCOVERY_HOSTS,
+    DISCOVERY_PPP_FINGERPRINTS,
     DOMAIN,
+    FLEET_DISCOVERY_THRESHOLD,
+    FLEET_DISCOVERY_UNIQUE_ID,
 )
 from .coordinator import OkamCoordinator
 from .local_detection import LocalDetectionManager
-from .okam.discovery import discover
+from .okam.discovery import (
+    discover,
+    discover_hlp2p,
+    discover_pppp_with_fingerprints,
+    filter_unconfigured_with_fingerprints,
+    format_pppp_fingerprint_key,
+    merge_discovery_with_fingerprints,
+)
 from .okam.nvr import MAX_OSD_TEXT_LEN
 from .okam.session import Credentials
+from .qr_session import (
+    QR_SESSION_TTL_SECONDS,
+    STATE_RUNNING,
+    get_qr_session,
+    remove_qr_session,
+)
 
 PLATFORMS = [
     Platform.CAMERA,
@@ -73,10 +95,80 @@ PANEL_JS_PATH = Path(__file__).resolve().parent / "www" / "okam-local-panel.js"
 _PANEL_REGISTERED_KEY = "_okam_panel_registered"
 _PANEL_STATIC_REGISTERED_KEY = "_okam_panel_static_registered"
 _PANEL_LOCK_KEY = "_okam_panel_lock"
+_BOOT_REFRESH_CONCURRENCY = 4
+_BOOT_REFRESH_SEM_KEY = "_okam_boot_refresh_semaphore"
+_FALLBACK_BOOT_REFRESH_SEM: asyncio.Semaphore | None = None
+_BOOT_DETECTION_CONCURRENCY = 3
+_BOOT_DETECTION_SEM_KEY = "_okam_boot_detection_semaphore"
+_BOOT_DETECTION_JITTER_MAX_SECONDS = 30.0
+_FALLBACK_BOOT_DETECTION_SEM: asyncio.Semaphore | None = None
+
+
+def _get_boot_refresh_semaphore(hass: HomeAssistant) -> asyncio.Semaphore:
+    """Return a dict-safe process-wide asyncio.Semaphore(4) for first refreshes."""
+    global _FALLBACK_BOOT_REFRESH_SEM
+    hass_data = getattr(hass, "data", None)
+    if isinstance(hass_data, dict):
+        sem = hass_data.get(_BOOT_REFRESH_SEM_KEY)
+        if not isinstance(sem, asyncio.Semaphore):
+            sem = asyncio.Semaphore(_BOOT_REFRESH_CONCURRENCY)
+            hass_data[_BOOT_REFRESH_SEM_KEY] = sem
+        return sem
+    if _FALLBACK_BOOT_REFRESH_SEM is None:
+        _FALLBACK_BOOT_REFRESH_SEM = asyncio.Semaphore(_BOOT_REFRESH_CONCURRENCY)
+    return _FALLBACK_BOOT_REFRESH_SEM
+
+
+def _get_boot_detection_semaphore(hass: HomeAssistant) -> asyncio.Semaphore:
+    """Return a dict-safe asyncio.Semaphore(3) bounding boot detection starts."""
+    global _FALLBACK_BOOT_DETECTION_SEM
+    hass_data = getattr(hass, "data", None)
+    if isinstance(hass_data, dict):
+        sem = hass_data.get(_BOOT_DETECTION_SEM_KEY)
+        if not isinstance(sem, asyncio.Semaphore):
+            sem = asyncio.Semaphore(_BOOT_DETECTION_CONCURRENCY)
+            hass_data[_BOOT_DETECTION_SEM_KEY] = sem
+        return sem
+    if _FALLBACK_BOOT_DETECTION_SEM is None:
+        _FALLBACK_BOOT_DETECTION_SEM = asyncio.Semaphore(_BOOT_DETECTION_CONCURRENCY)
+    return _FALLBACK_BOOT_DETECTION_SEM
+
+
+def _boot_detection_jitter_seconds(entry: ConfigEntry, vuid: str = "") -> float:
+    """Return a deterministic stagger in [0.0, _BOOT_DETECTION_JITTER_MAX_SECONDS)."""
+    entry_id = getattr(entry, "entry_id", "")
+    data = getattr(entry, "data", None)
+    host = data.get(CONF_HOST, "") if isinstance(data, dict) else ""
+    identity = str(vuid or entry_id or host)
+    digest = hashlib.sha256(identity.encode("utf-8")).digest()
+    bucket = int.from_bytes(digest[:4], "big") % 1000
+    return (bucket / 1000.0) * _BOOT_DETECTION_JITTER_MAX_SECONDS
+
+
+def _create_entry_background_task(
+    hass: HomeAssistant, entry: ConfigEntry, coro, name: str
+) -> asyncio.Task:
+    """Schedule a background task via entry when supported, else hass background/task."""
+    entry_bg = getattr(entry, "async_create_background_task", None)
+    if callable(entry_bg):
+        return entry_bg(hass, coro, name)
+    hass_bg = getattr(hass, "async_create_background_task", None)
+    if callable(hass_bg):
+        try:
+            return hass_bg(coro, name=name)
+        except TypeError:
+            return hass_bg(coro, name)
+    hass_create = getattr(hass, "async_create_task", None)
+    if callable(hass_create):
+        try:
+            return hass_create(coro, name=name)
+        except TypeError:
+            return hass_create(coro)
+    return asyncio.create_task(coro, name=name)
 
 # Short-lived in-memory store for full-screen QR SVG pages: token -> (svg_bytes, expires_at)
 QR_STORE: dict[str, tuple[bytes, float]] = {}
-_QR_TTL_SECONDS = 1800.0
+_QR_TTL_SECONDS = QR_SESSION_TTL_SECONDS
 
 
 def _sidebar_panel_enabled(hass: HomeAssistant) -> bool:
@@ -166,9 +258,10 @@ async def _async_register_sidebar_panel_locked(
 
 
 def ensure_qr_view(hass: HomeAssistant) -> None:
-    """Register the full-screen QR HTTP view once (safe before first config entry)."""
+    """Register the full-screen QR HTTP views once (safe before first config entry)."""
     if not hass.data.get("_okam_qr_view_registered"):
         hass.http.register_view(OkamQrView())
+        hass.http.register_view(OkamQrStatusView())
         hass.data["_okam_qr_view_registered"] = True
 
 
@@ -182,6 +275,371 @@ def store_qr_svg(token: str, svg_bytes: bytes) -> str:
     return f"/api/{DOMAIN}/qr/{token}"
 
 
+def drop_qr_svg(token: str) -> None:
+    """Immediately remove a QR SVG (encoding WiFi credentials) from memory."""
+    if token:
+        QR_STORE.pop(token, None)
+
+
+_QR_SECURITY_HEADERS = {
+    "Cache-Control": "no-store",
+    "Referrer-Policy": "no-referrer",
+    "X-Content-Type-Options": "nosniff",
+}
+
+
+def _clean_qr_token(token: str) -> str:
+    return token.strip().strip("`").strip()
+
+
+_QR_STATIC_HTML = """<!doctype html><html><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>O-KAM WiFi QR Code</title>
+<style>
+*{box-sizing:border-box;}
+html,body{margin:0;padding:16px;min-height:100vh;background:#fff;display:flex;flex-direction:column;align-items:center;justify-content:center;font-family:system-ui,sans-serif;color:#111;}
+.qr{width:min(78vw,68vh,480px);height:min(78vw,68vh,480px);background:#fff;padding:12px;}
+.qr svg{width:100%;height:100%;display:block;}
+p{margin:16px 0 0;max-width:420px;font-size:15px;line-height:1.4;text-align:center;}
+</style></head><body>
+<div class="qr">__QR_SVG__</div>
+<p>Hold 15-25 cm in front of the camera lens until it chimes and says Wireless connected, then return to Home Assistant.</p>
+</body></html>"""
+
+_QR_SESSION_HTML = """<!doctype html><html><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>O-KAM WiFi Pairing Session</title>
+<style>
+*{box-sizing:border-box;}
+html,body{margin:0;padding:16px;min-height:100vh;background:#fff;display:flex;flex-direction:column;align-items:center;justify-content:flex-start;font-family:system-ui,sans-serif;color:#111;}
+.qr{width:min(74vw,52vh,440px);height:min(74vw,52vh,440px);background:#fff;padding:12px;flex-shrink:0;}
+.qr.ended{height:auto;min-height:64px;display:flex;align-items:center;justify-content:center;border:1px dashed #ccc;border-radius:10px;color:#555;font-size:14px;text-align:center;}
+.qr svg{width:100%;height:100%;display:block;}
+.hint{margin:8px 0 12px;max-width:460px;font-size:14px;line-height:1.4;text-align:center;color:#333;}
+.panel{width:min(92vw,460px);border:1px solid #d9d9d9;border-radius:10px;padding:12px 14px;background:#fafafa;}
+.top{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;}
+.badge{display:inline-block;padding:3px 9px;border-radius:999px;font-size:12px;font-weight:600;background:#e6f4ea;color:#137333;}
+.badge.stopping{background:#fef7e0;color:#b06000;}
+.badge.stopped,.badge.expired{background:#f1f3f4;color:#5f6368;}
+.timer{font-size:13px;font-variant-numeric:tabular-nums;color:#444;}
+.counts{display:flex;gap:14px;margin:10px 0;font-size:15px;font-weight:600;}
+.counts .ok{color:#137333;}
+.counts .err{color:#c5221f;}
+.actions{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0;}
+button{appearance:none;border:1px solid #ccc;border-radius:8px;padding:8px 12px;font-size:14px;font-weight:600;cursor:pointer;background:#fff;color:#111;}
+button.stop{border-color:#c5221f;background:#c5221f;color:#fff;}
+button:disabled{opacity:0.5;cursor:not-allowed;}
+.note{margin:4px 0 8px;font-size:12px;color:#555;}
+ul{list-style:none;margin:8px 0 0;padding:0;max-height:220px;overflow-y:auto;}
+li{display:flex;justify-content:space-between;gap:8px;padding:6px 0;border-top:1px solid #e6e6e6;font-size:13px;}
+li .meta{color:#555;}
+li .st-added,.st-added_rtsp_pending{color:#137333;font-weight:600;}
+li .st-failed{color:#c5221f;font-weight:600;}
+li .st-already_added{color:#5f6368;font-weight:600;}
+</style></head><body>
+<div class="qr" id="qrBox">__QR_SVG__</div>
+<p class="hint">Hold 15-25 cm in front of each camera lens until it chimes and says Wireless connected, then move to the next camera. Tap Stop session here or Submit in Home Assistant when done.</p>
+<div class="panel">
+  <div class="top">
+    <span id="stateBadge" class="badge">Pairing</span>
+    <span id="timerText" class="timer">30:00 left</span>
+  </div>
+  <div class="counts" aria-live="polite">
+    <span class="ok">Added: <span id="addedCount">0</span></span>
+    <span class="err">Failed: <span id="failedCount">0</span></span>
+  </div>
+  <div class="actions">
+    <button id="soundBtn" type="button">Enable sound alerts</button>
+    <button id="stopBtn" class="stop" type="button">Stop session</button>
+  </div>
+  <p class="note">Optional: enable sound on this screen for added/error chimes (if your browser supports audio). Warning: this QR encodes your WiFi password; shred any printout after setup.</p>
+  <ul id="resultList"></ul>
+</div>
+<script>
+(function () {
+  var statusUrl = __STATUS_URL_JSON__;
+  var pollTimer = null;
+  var pollInFlight = false;
+  var stopRequested = false;
+  var wakeLock = null;
+  var audioCtx = null;
+  var audioEnabled = false;
+  var lastAdded = null;
+  var lastFailed = null;
+  var active = true;
+
+  var qrBox = document.getElementById("qrBox");
+  var stateBadge = document.getElementById("stateBadge");
+  var timerText = document.getElementById("timerText");
+  var addedCount = document.getElementById("addedCount");
+  var failedCount = document.getElementById("failedCount");
+  var soundBtn = document.getElementById("soundBtn");
+  var stopBtn = document.getElementById("stopBtn");
+  var resultList = document.getElementById("resultList");
+
+  function hideQr(message) {
+    if (!qrBox || qrBox.classList.contains("ended")) return;
+    qrBox.textContent = message;
+    qrBox.classList.add("ended");
+  }
+
+  function formatTime(secs) {
+    var s = Math.max(0, Number(secs) || 0);
+    var m = Math.floor(s / 60);
+    var r = s % 60;
+    return String(m).padStart(2, "0") + ":" + String(r).padStart(2, "0") + " left";
+  }
+
+  function ensureAudio() {
+    try {
+      var Ctx = window.AudioContext || window.webkitAudioContext;
+      if (!Ctx) return false;
+      if (!audioCtx) audioCtx = new Ctx();
+      if (audioCtx.state === "suspended" && audioCtx.resume) {
+        audioCtx.resume().catch(function () {});
+      }
+      audioEnabled = true;
+      return true;
+    } catch (_e) {
+      return false;
+    }
+  }
+
+  function playTone(freqs, stepMs, wave) {
+    if (!audioEnabled || !audioCtx) return;
+    try {
+      var start = audioCtx.currentTime;
+      freqs.forEach(function (freq, idx) {
+        var osc = audioCtx.createOscillator();
+        var gain = audioCtx.createGain();
+        osc.type = wave || "sine";
+        osc.frequency.value = freq;
+        gain.gain.setValueAtTime(0.001, start + (idx * stepMs) / 1000);
+        gain.gain.exponentialRampToValueAtTime(0.14, start + (idx * stepMs) / 1000 + 0.02);
+        gain.gain.exponentialRampToValueAtTime(0.001, start + ((idx + 1) * stepMs) / 1000);
+        osc.connect(gain);
+        gain.connect(audioCtx.destination);
+        osc.start(start + (idx * stepMs) / 1000);
+        osc.stop(start + ((idx + 1) * stepMs) / 1000 + 0.01);
+      });
+    } catch (_e) {}
+  }
+
+  function playAddedChime() {
+    playTone([587.33, 880], 130, "sine");
+  }
+
+  function playErrorTone() {
+    playTone([220, 175], 180, "sawtooth");
+  }
+
+  function requestWakeLock() {
+    try {
+      if (!active || !navigator.wakeLock || !navigator.wakeLock.request) return;
+      if (document.visibilityState !== "visible") return;
+      if (wakeLock && !wakeLock.released) return;
+      navigator.wakeLock.request("screen").then(function (lock) {
+        if (!active) {
+          if (lock && lock.release) lock.release().catch(function () {});
+          return;
+        }
+        wakeLock = lock;
+        if (lock && lock.addEventListener) {
+          lock.addEventListener("release", function () {
+            if (wakeLock === lock) wakeLock = null;
+          });
+        }
+      }).catch(function () {});
+    } catch (_e) {}
+  }
+
+  function releaseWakeLock() {
+    try {
+      if (wakeLock && wakeLock.release) {
+        wakeLock.release().catch(function () {});
+      }
+      wakeLock = null;
+    } catch (_e) {}
+  }
+
+  function statusLabel(status) {
+    if (status === "added") return "added";
+    if (status === "added_rtsp_pending") return "added (video pending)";
+    if (status === "already_added") return "already added";
+    return "failed";
+  }
+
+  function renderResults(items) {
+    resultList.textContent = "";
+    (items || []).slice().reverse().forEach(function (item) {
+      var li = document.createElement("li");
+      var left = document.createElement("span");
+      left.textContent = (item.name || item.host || "Camera") + " ";
+      var meta = document.createElement("span");
+      meta.className = "meta";
+      meta.textContent = "(" + (item.host || "") + ")";
+      left.appendChild(meta);
+      var right = document.createElement("span");
+      var st = String(item.status || "failed");
+      right.className = "st-" + st;
+      right.textContent = item.reason ? statusLabel(st) + ": " + item.reason : statusLabel(st);
+      li.appendChild(left);
+      li.appendChild(right);
+      resultList.appendChild(li);
+    });
+  }
+
+  function stopPolling(label, cssClass, qrMessage) {
+    active = false;
+    stopRequested = true;
+    if (pollTimer !== null) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+    releaseWakeLock();
+    hideQr(qrMessage || "Pairing session ended.");
+    stopBtn.disabled = true;
+    stateBadge.textContent = label;
+    stateBadge.className = "badge " + cssClass;
+  }
+
+  function applySnapshot(data) {
+    if (!active) return;
+    var added = Number(data.added) || 0;
+    var failed = Number(data.failed) || 0;
+    if (lastAdded !== null && added > lastAdded) playAddedChime();
+    else if (lastFailed !== null && failed > lastFailed) playErrorTone();
+    lastAdded = added;
+    lastFailed = failed;
+
+    addedCount.textContent = String(added);
+    failedCount.textContent = String(failed);
+    timerText.textContent = formatTime(data.seconds_remaining);
+    renderResults(data.results);
+
+    var st = String(data.state || "running");
+    if (st === "stopping") {
+      stopRequested = true;
+      hideQr("Stopping session...");
+      stateBadge.textContent = "Stopping...";
+      stateBadge.className = "badge stopping";
+      stopBtn.disabled = true;
+    } else if (st === "stopped") {
+      stopPolling("Stopped", "stopped", "Pairing session stopped.");
+    } else if (st === "expired") {
+      stopPolling("Expired", "expired", "Pairing session expired.");
+    } else if (!stopRequested) {
+      stateBadge.textContent = "Pairing";
+      stateBadge.className = "badge";
+      stopBtn.disabled = false;
+    }
+  }
+
+  function pollStatus() {
+    if (!active || pollInFlight) return;
+    pollInFlight = true;
+    fetch(statusUrl, { cache: "no-store" })
+      .then(function (resp) {
+        if (resp.status === 404) {
+          timerText.textContent = "00:00 left";
+          stopPolling("Expired", "expired", "Pairing session expired.");
+          return null;
+        }
+        if (!resp.ok) return null;
+        return resp.json();
+      })
+      .then(function (data) {
+        pollInFlight = false;
+        if (data && active) applySnapshot(data);
+      })
+      .catch(function () {
+        pollInFlight = false;
+      });
+  }
+
+  soundBtn.addEventListener("click", function () {
+    if (ensureAudio()) {
+      soundBtn.textContent = "Sound alerts on";
+      soundBtn.disabled = true;
+      playAddedChime();
+    } else {
+      soundBtn.textContent = "Sound unavailable";
+      soundBtn.disabled = true;
+    }
+  });
+
+  function handleStopFailure() {
+    if (!active) return;
+    stopRequested = false;
+    stopBtn.disabled = false;
+    stopBtn.textContent = "Retry stop";
+    stateBadge.textContent = "Stop failed";
+    stateBadge.className = "badge stopping";
+  }
+
+  stopBtn.addEventListener("click", function () {
+    if (!active) return;
+    stopRequested = true;
+    stopBtn.disabled = true;
+    stateBadge.textContent = "Stopping...";
+    stateBadge.className = "badge stopping";
+    fetch(statusUrl, { method: "POST", cache: "no-store" })
+      .then(function (resp) {
+        if (resp.status === 404) {
+          timerText.textContent = "00:00 left";
+          stopPolling("Expired", "expired", "Pairing session expired.");
+          return null;
+        }
+        if (!resp.ok) {
+          handleStopFailure();
+          return null;
+        }
+        return resp.json();
+      })
+      .then(function (data) {
+        if (data) applySnapshot(data);
+      })
+      .catch(function () {
+        handleStopFailure();
+      });
+  });
+
+  document.addEventListener("visibilitychange", function () {
+    if (document.visibilityState === "visible" && active) {
+      requestWakeLock();
+    }
+  });
+
+  requestWakeLock();
+  pollStatus();
+  pollTimer = setInterval(pollStatus, 2000);
+})();
+</script>
+</body></html>"""
+
+
+def _render_qr_page_html(svg_text: str, status_url: str | None) -> str:
+    """Build QR page HTML using plain replacement to avoid f-string brace hazards."""
+    if not status_url:
+        return _QR_STATIC_HTML.replace("__QR_SVG__", svg_text)
+    safe_url_json = json.dumps(status_url).replace("<", "\\u003c")
+    return _QR_SESSION_HTML.replace("__QR_SVG__", svg_text).replace(
+        "__STATUS_URL_JSON__", safe_url_json
+    )
+
+
+def _active_qr_session(token: str):
+    """Return active session if neither QR_SESSIONS nor QR_STORE has expired."""
+    entry = QR_STORE.get(token)
+    if entry is not None and entry[1] < time.monotonic():
+        QR_STORE.pop(token, None)
+        remove_qr_session(token)
+        return None
+    return get_qr_session(token)
+
+
 class OkamQrView(HomeAssistantView):
     """Serve a full-screen, high-contrast QR page for easy camera scanning."""
 
@@ -190,34 +648,74 @@ class OkamQrView(HomeAssistantView):
     requires_auth = False
 
     async def get(self, request: web.Request, token: str) -> web.Response:
-        clean = token.strip().strip("`").strip()
+        clean = _clean_qr_token(token)
         entry = QR_STORE.get(clean)
         if entry is None or entry[1] < time.monotonic():
             _LOGGER.warning(
                 "QR view miss for token=%r (stored=%d)", clean, len(QR_STORE)
             )
-            QR_STORE.pop(clean, None)
-            return web.Response(status=404, text="QR code expired. Generate a new one in Home Assistant.")
+            if entry is not None:
+                QR_STORE.pop(clean, None)
+                remove_qr_session(clean)
+            return web.Response(
+                status=404,
+                text="QR code expired. Generate a new one in Home Assistant.",
+                headers=_QR_SECURITY_HEADERS,
+            )
+        session = get_qr_session(clean)
+        if session is not None and session.state != STATE_RUNNING:
+            drop_qr_svg(clean)
+            return web.Response(
+                status=404,
+                text="QR code expired. Generate a new one in Home Assistant.",
+                headers=_QR_SECURITY_HEADERS,
+            )
         svg_text = entry[0].decode("utf-8")
-        html = (
-            "<!doctype html><html><head>"
-            "<meta charset='utf-8'>"
-            "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-            "<title>O-KAM WiFi QR Code</title>"
-            "<style>"
-            "*{box-sizing:border-box;}"
-            "html,body{margin:0;padding:16px;min-height:100vh;background:#fff;"
-            "display:flex;flex-direction:column;align-items:center;justify-content:center;"
-            "font-family:system-ui,sans-serif;color:#111;}"
-            ".qr{width:min(78vw,68vh,480px);height:min(78vw,68vh,480px);background:#fff;padding:12px;}"
-            ".qr svg{width:100%;height:100%;display:block;}"
-            "p{margin:16px 0 0;max-width:420px;font-size:15px;line-height:1.4;text-align:center;}"
-            "</style></head><body>"
-            f"<div class='qr'>{svg_text}</div>"
-            "<p>Hold 15-25 cm in front of the camera lens until it chimes and says Wireless connected, then return to Home Assistant.</p>"
-            "</body></html>"
+        status_url = f"/api/{DOMAIN}/qr/{clean}/status" if session is not None else None
+        html = _render_qr_page_html(svg_text, status_url)
+        return web.Response(
+            text=html,
+            content_type="text/html",
+            headers=_QR_SECURITY_HEADERS,
         )
-        return web.Response(text=html, content_type="text/html")
+
+
+class OkamQrStatusView(HomeAssistantView):
+    """Serve coarse live status JSON and accept Stop for an active QR session."""
+
+    url = f"/api/{DOMAIN}/qr/{{token}}/status"
+    name = f"api:{DOMAIN}:qr:status"
+    requires_auth = False
+
+    async def get(self, request: web.Request, token: str) -> web.Response:
+        clean = _clean_qr_token(token)
+        session = _active_qr_session(clean)
+        if session is None:
+            return web.json_response(
+                {"error": "expired"},
+                status=404,
+                headers=_QR_SECURITY_HEADERS,
+            )
+        return web.json_response(
+            session.status_snapshot(),
+            headers=_QR_SECURITY_HEADERS,
+        )
+
+    async def post(self, request: web.Request, token: str) -> web.Response:
+        clean = _clean_qr_token(token)
+        session = _active_qr_session(clean)
+        if session is None:
+            return web.json_response(
+                {"error": "expired"},
+                status=404,
+                headers=_QR_SECURITY_HEADERS,
+            )
+        drop_qr_svg(clean)
+        session.request_stop()
+        return web.json_response(
+            session.status_snapshot(),
+            headers=_QR_SECURITY_HEADERS,
+        )
 
 ATTR_DIRECTION = "direction"
 ATTR_SPEED = "speed"
@@ -288,6 +786,189 @@ def _coordinator_for(hass: HomeAssistant, call: ServiceCall) -> OkamCoordinator:
     return coordinator
 
 
+def _configured_identities(entries) -> tuple[set[str], set[str]]:
+    """Return (configured_hosts, configured_uids) across existing & ignored entries.
+
+    PPPP fingerprints are added to ``uids`` strictly under the ``ppp:`` namespace
+    so they can never collide with genuine HLP2P transport UIDs or VUIDs.
+    """
+    hosts: set[str] = set()
+    uids: set[str] = set()
+    for entry in entries:
+        host = (entry.data.get(CONF_HOST) or "").strip()
+        if host:
+            hosts.add(host)
+        for key in (CONF_TRANSPORT_UID, CONF_VUID):
+            uid = (entry.data.get(key) or "").strip()
+            if uid:
+                uids.add(uid)
+        ppp_key = format_pppp_fingerprint_key(entry.data.get(CONF_PPP_FINGERPRINT) or "")
+        if ppp_key:
+            uids.add(ppp_key)
+        entry_uid = (getattr(entry, "unique_id", None) or "").strip()
+        if entry_uid and entry_uid != FLEET_DISCOVERY_UNIQUE_ID:
+            uids.add(entry_uid)
+            if (
+                not host
+                and getattr(entry, "source", None) == "ignore"
+                and not entry_uid.startswith("ppp:")
+            ):
+                hosts.add(entry_uid)
+    return hosts, uids
+
+
+def _configured_host_fingerprints(entries) -> dict[str, str]:
+    """Return {host: ppp_fingerprint} for entries that have a stored fingerprint."""
+    out: dict[str, str] = {}
+    for entry in entries:
+        if getattr(entry, "source", None) == "ignore":
+            continue
+        if (entry.data.get(CONF_TRANSPORT_UID) or "").strip():
+            continue
+        host = (entry.data.get(CONF_HOST) or "").strip()
+        fp = (entry.data.get(CONF_PPP_FINGERPRINT) or "").strip().lower()
+        if host and fp:
+            out[host] = fp
+    return out
+
+
+def _backfill_ppp_fingerprints(
+    hass: HomeAssistant,
+    entries,
+    ppp_fingerprints: dict[str, str],
+) -> int:
+    """Persist observed PPPP fingerprints for active entries missing one (no reload).
+
+    - Skips ignored, disabled, HLP2P, unloaded, and unhealthy entries so we
+      never poison an offline/unreachable entry with another camera's fingerprint
+      or trigger an entry reload.
+    - Backfills only when the stored fingerprint is empty (no-op when matching).
+    - When a non-empty stored fingerprint differs at the same IP, logs a warning
+      (without the fingerprint value) and leaves the stored fingerprint intact so
+      the new camera at that IP can be discovered/configured and the old camera
+      retains its DHCP deduplication identity.
+    """
+    if not ppp_fingerprints:
+        return 0
+    updated = 0
+    for entry in entries:
+        if getattr(entry, "source", None) == "ignore":
+            continue
+        if getattr(entry, "disabled_by", None) is not None:
+            continue
+        if (entry.data.get(CONF_TRANSPORT_UID) or "").strip():
+            continue
+        host = (entry.data.get(CONF_HOST) or "").strip()
+        observed = (ppp_fingerprints.get(host) or "").strip().lower()
+        if not host or not observed:
+            continue
+        stored = (entry.data.get(CONF_PPP_FINGERPRINT) or "").strip().lower()
+        if stored == observed:
+            continue
+        if stored:
+            _LOGGER.warning(
+                "PPPP discovery fingerprint at %s differs from configured entry "
+                "(another camera may now hold this IP); keeping stored fingerprint",
+                host,
+            )
+            continue
+        coordinator = getattr(entry, "runtime_data", None)
+        if coordinator is None or not callable(
+            getattr(coordinator, "update_entry_without_reload", None)
+        ):
+            continue
+        if getattr(coordinator, "last_update_success", True) is False:
+            continue
+        _LOGGER.debug(
+            "Backfilling PPPP discovery fingerprint for configured camera at %s",
+            host,
+        )
+        new_data = {**entry.data, CONF_PPP_FINGERPRINT: observed}
+        coordinator.update_entry_without_reload(data=new_data)
+        updated += 1
+    return updated
+
+
+def _safe_discover_pppp(timeout: float = 2.0) -> list[str]:
+    try:
+        return discover(timeout)
+    except OSError as err:
+        _LOGGER.debug("LAN PPPP discovery scan failed: %s", err)
+        return []
+
+
+def _safe_discover_pppp_with_fingerprints(
+    timeout: float = 2.0,
+) -> tuple[list[str], dict[str, str]]:
+    try:
+        return discover_pppp_with_fingerprints(timeout)
+    except OSError as err:
+        _LOGGER.debug("LAN PPPP discovery scan failed: %s", err)
+        return [], {}
+
+
+def _safe_discover_hlp2p(timeout: float = 2.0) -> dict[str, str]:
+    try:
+        return discover_hlp2p(timeout)
+    except OSError as err:
+        _LOGGER.debug("LAN HLP2P discovery scan failed: %s", err)
+        return {}
+
+
+async def _async_discover_cameras(hass: HomeAssistant, _now=None) -> None:
+    """Run PPPP + HLP2P discovery, filter configured entries, and collapse floods."""
+    (pppp_hosts, pppp_fps), hlp2p_uids = await asyncio.gather(
+        hass.async_add_executor_job(_safe_discover_pppp_with_fingerprints, 2.0),
+        hass.async_add_executor_job(_safe_discover_hlp2p, 2.0),
+    )
+    merged_hosts, merged_uids, merged_fps = merge_discovery_with_fingerprints(
+        pppp_hosts, hlp2p_uids, pppp_fps
+    )
+    entries = list(hass.config_entries.async_entries(DOMAIN))
+    configured_hosts, configured_uids = _configured_identities(entries)
+    configured_host_fps = _configured_host_fingerprints(entries)
+    unknown_hosts, unknown_uids, unknown_fps = filter_unconfigured_with_fingerprints(
+        merged_hosts,
+        merged_uids,
+        configured_hosts,
+        configured_uids,
+        ppp_fingerprints=merged_fps,
+        configured_host_fps=configured_host_fps,
+    )
+    _backfill_ppp_fingerprints(hass, entries, merged_fps)
+    if not unknown_hosts:
+        return
+    if len(unknown_hosts) >= FLEET_DISCOVERY_THRESHOLD:
+        fleet_data = {
+            DISCOVERY_FLEET: True,
+            DISCOVERY_HOSTS: unknown_hosts,
+            DISCOVERY_HLP2P_UIDS: unknown_uids,
+        }
+        if unknown_fps:
+            fleet_data[DISCOVERY_PPP_FINGERPRINTS] = unknown_fps
+        discovery_flow.async_create_flow(
+            hass,
+            DOMAIN,
+            context={"source": SOURCE_INTEGRATION_DISCOVERY},
+            data=fleet_data,
+        )
+        return
+    for host in unknown_hosts:
+        uid = unknown_uids.get(host, "")
+        fp = "" if uid else unknown_fps.get(host, "")
+        flow_data = {CONF_HOST: host}
+        if uid:
+            flow_data[CONF_TRANSPORT_UID] = uid
+        elif fp:
+            flow_data[CONF_PPP_FINGERPRINT] = fp
+        discovery_flow.async_create_flow(
+            hass,
+            DOMAIN,
+            context={"source": SOURCE_INTEGRATION_DISCOVERY},
+            data=flow_data,
+        )
+
+
 async def async_setup(hass: HomeAssistant, config: dict) -> bool:
     """Register the O-KAM services."""
 
@@ -315,7 +996,7 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
         coordinator = _coordinator_for(hass, call)
         if coordinator.is_coexist:
             raise HomeAssistantError(
-                "Presets require Full Local mode (not available in Keep O-KAM App mode)."
+                "Presets require Full Local or Keep app + all controls mode (unavailable in Keep app + video & PTZ no-login mode)."
             )
         action = "goto" if call.service == "preset_goto" else "set"
         preset = call.data[ATTR_PRESET]
@@ -326,7 +1007,7 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
         coordinator = _coordinator_for(hass, call)
         if coordinator.is_coexist:
             raise HomeAssistantError(
-                "Patrol requires Full Local mode (not available in Keep O-KAM App mode)."
+                "Patrol requires Full Local or Keep app + all controls mode (unavailable in Keep app + video & PTZ no-login mode)."
             )
         axis = call.data[ATTR_AXIS]
         enable = call.data[ATTR_ENABLE]
@@ -337,7 +1018,7 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
         coordinator = _coordinator_for(hass, call)
         if coordinator.is_coexist:
             raise HomeAssistantError(
-                "Center/calibrate requires Full Local mode (not available in Keep O-KAM App mode)."
+                "Center/calibrate requires Full Local or Keep app + all controls mode (unavailable in Keep app + video & PTZ no-login mode)."
             )
         await coordinator.async_command(lambda client, session: client.ptz_center(session))
 
@@ -376,29 +1057,12 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
         DOMAIN, "set_osd", handle_set_osd, schema=SET_OSD_SCHEMA
     )
 
-    async def _async_discover_cameras(_now=None) -> None:
-        try:
-            found = await hass.async_add_executor_job(discover, 2.0)
-        except OSError as err:
-            _LOGGER.debug("LAN discovery scan failed: %s", err)
-            return
-        configured = {
-            entry.data.get(CONF_HOST)
-            for entry in hass.config_entries.async_entries(DOMAIN)
-        }
-        for host in found:
-            if host in configured:
-                continue
-            discovery_flow.async_create_flow(
-                hass,
-                DOMAIN,
-                context={"source": SOURCE_INTEGRATION_DISCOVERY},
-                data={CONF_HOST: host},
-            )
+    async def _run_discovery(_now=None) -> None:
+        await _async_discover_cameras(hass, _now)
 
-    hass.async_create_task(_async_discover_cameras())
+    hass.async_create_task(_run_discovery())
     async_track_time_interval(
-        hass, _async_discover_cameras, datetime.timedelta(minutes=15)
+        hass, _run_discovery, datetime.timedelta(minutes=15)
     )
     return True
 
@@ -438,7 +1102,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         transport_uid=entry.data.get(CONF_TRANSPORT_UID, ""),
     )
     coordinator = OkamCoordinator(hass, entry, creds)
-    await coordinator.async_config_entry_first_refresh()
+    async with _get_boot_refresh_semaphore(hass):
+        await coordinator.async_config_entry_first_refresh()
 
     entry.runtime_data = coordinator
     entry.async_on_unload(entry.add_update_listener(_async_update_listener))
@@ -506,7 +1171,52 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     await hass.config_entries.async_forward_entry_setups(entry, platforms)
     if coordinator.detection_manager is not None:
         if local_detection_enabled:
-            await coordinator.detection_manager.async_start()
+            mgr = coordinator.detection_manager
+            if hasattr(mgr, "mark_starting"):
+                mgr.mark_starting()
+            jitter = _boot_detection_jitter_seconds(entry, creds.vuid)
+
+            def _should_start() -> bool:
+                stopped = getattr(mgr, "is_stopped", getattr(mgr, "_stopped", False))
+                return (
+                    coordinator.detection_manager is mgr
+                    and not stopped
+                    and bool(
+                        entry.options.get(
+                            CONF_LOCAL_DETECTION, DEFAULT_LOCAL_DETECTION
+                        )
+                    )
+                )
+
+            async def _async_start_detection_bg() -> None:
+                try:
+                    if jitter > 0:
+                        await asyncio.sleep(jitter)
+                    if not _should_start():
+                        return
+                    async with _get_boot_detection_semaphore(hass):
+                        if not _should_start():
+                            return
+                        await mgr.async_start()
+                except asyncio.CancelledError:
+                    return
+                finally:
+                    if coordinator.detection_start_task is asyncio.current_task():
+                        coordinator.detection_start_task = None
+
+            start_task = _create_entry_background_task(
+                hass,
+                entry,
+                _async_start_detection_bg(),
+                name=f"okam_boot_detection_{entry.entry_id}",
+            )
+            coordinator.detection_start_task = start_task
+
+            def _cancel_detection_start() -> None:
+                if not start_task.done():
+                    start_task.cancel()
+
+            entry.async_on_unload(_cancel_detection_start)
         elif has_persisted_detection:
             await coordinator.detection_manager.async_uninstall()
     return True
@@ -522,6 +1232,15 @@ async def _async_update_listener(hass: HomeAssistant, entry: ConfigEntry) -> Non
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     coordinator: OkamCoordinator = entry.runtime_data
+    start_task = getattr(coordinator, "detection_start_task", None)
+    if start_task is not None:
+        coordinator.detection_start_task = None
+        if not start_task.done():
+            start_task.cancel()
+        try:
+            await start_task
+        except asyncio.CancelledError:
+            pass
     if coordinator.detection_manager is not None:
         await coordinator.detection_manager.async_stop()
         coordinator.detection_manager = None

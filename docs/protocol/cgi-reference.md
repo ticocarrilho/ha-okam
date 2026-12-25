@@ -14,6 +14,23 @@ code are distributed. Everything below was verified live against real devices un
   from an ephemeral port (17445/31822/21681... - any port works as peer). Frames are XOR-ciphered
   with the static `vstarcam2019` key + substitution table (documented by Brown Fine Security, MIT;
   implementation in `custom_components/okam_local/okam/cipher.py`).
+  - **Discovery `f1 41` fingerprint (live-verified 2026-12-24 on `ZH161.8.53.31`, single PPPP camera):**
+    the decrypted `f1 41` reply is 24 bytes: 4-byte header `f1 41 00 14` (`0x14` = 20 payload bytes),
+    followed by a 4-byte ASCII vendor tag (`VSTJ` on the tested unit), zero padding, a
+    device-specific middle field (binary bytes plus ASCII tail), and trailing zeros. The 20-byte
+    post-header payload was byte-identical across 11 replies and after a full reboot, and does not
+    plainly contain the camera's `vuid` text. The 4-byte vendor tag is present in the reply but is
+    deliberately **not** part of the stored fingerprint: the integration fingerprints only the bytes
+    after header + vendor tag (`sha256(plain[8:]).hexdigest()[:32]`, 32 lowercase hex chars
+    / 128 bits regardless of reply length `16..40` bytes; raw payload bytes are never stored and
+    the stored fingerprint is redacted in diagnostics), as
+    the vendor tag may vary by vendor or production batch. Directed unicast UDP `32108` from a routed
+    subnet returned the `f1 41` reply (broadcast discovery does not cross subnets, and ephemeral-port
+    replies can still be dropped by stateful NAT/firewalls). A tested `HLP2P` camera did not answer
+    the `PPPP` probe. **Assumed (not live-verified across multiple units):** uniqueness of the
+    trailing bytes across distinct PPPP cameras is assumed because only one PPPP camera is
+    available; any relationship to the vendor cloud UID is unverified. Do not treat the fingerprint
+    as a transport UID or cloud UID.
 - **P2P control channel (newer `HLP2P` / V4, live-verified 2026-12-16 on `10.201.120.54`)**: UDP.
   - **Discovery**: cameras broadcast a 17-byte `0x03` LAN beacon on UDP `65530` every 5 s, and also
     answer an active `0x00` discovery probe on UDP `65530` (both LAN broadcast and unicast across
@@ -39,6 +56,7 @@ code are distributed. Everything below was verified live against real devices un
 - **QR WiFi provisioning (live-verified 2026-12-15 on `ZH161.8.53.31`)**:
   In add-mode (factory-reset or unpaired, requires `/system/param/vuid.ini`), `parseQrcodeWifiInfoCjson` parses a plain JSON string (no base64/XOR; all values must be JSON strings):
   - **Cloud-free "Old App" format (`type=1`, `flag=0xf`)**: `{"BS":"","RS":"<SSID>","P":"<PASSWORD>","U":"<user_id>"}` - keeps `area=0` (offset `3986`), which **skips** the vendor cloud AppBind call and the 120-second `BindTimeoutCheckPth` WiFi-wipe timer. Camera chimes, says "Wireless connected", and stays unbound on the LAN ready for local adoption.
+  - **Multi-camera payload reuse (live-verified 2026-12-24):** showing one cloud-free `"RS"` QR payload (reusing the same `"U"` value) to multiple cameras connected each camera to WiFi without the app; end-to-end Home Assistant multi-camera QR pairing sessions remain experimental and unverified on a multi-camera HA setup.
   - **"New App" format (`type=2`, `flag=0xf`)**: `{"BS":"","S":"<SSID>","P":"<PASSWORD>","U":"<user_id>","A":"3"}` - sets `area=3`, triggers cloud AppBind report + 120-second `BindTimeoutCheckPth` countdown that wipes WiFi/password if the vendor cloud does not finish binding.
   - `BS` accepts 12 hex chars (formatted to `aa:bb:cc:dd:ee:ff`) or `""` (empty string still sets the required `0x1` bit).
 - **ONVIF / RTSP unlock (`set_users.cgi` `DualAuthentication` / `ExUserSwitch` gate, live-verified 2026-12-14 on `ZH161.8.53.31`)**:

@@ -195,6 +195,16 @@ class LocalDetectionManager:
         return self.state.is_detected
 
     @property
+    def is_stopped(self) -> bool:
+        return self._stopped
+
+    def mark_starting(self) -> None:
+        """Mark detection status as starting while a background boot start is pending."""
+        if not self._stopped and self.state.status == "disabled":
+            self.state.status = "starting"
+            self._notify()
+
+    @property
     def last_image_bytes(self) -> bytes | None:
         return self._last_image_bytes
 
@@ -332,60 +342,65 @@ class LocalDetectionManager:
                 return
 
             self.state.status = "starting"
+            self._notify()
             token = self._get_or_create_token()
             try:
-                endpoint = await async_register_event_endpoint(
-                    self.hass,
-                    entry_id=self.entry.entry_id,
-                    token=token,
-                    sidecar_port=self.event_port,
-                    expected_host=self.coordinator.creds.host,
-                    strict_peer=self.strict_peer,
-                    on_event=self.handle_event,
+                try:
+                    endpoint = await async_register_event_endpoint(
+                        self.hass,
+                        entry_id=self.entry.entry_id,
+                        token=token,
+                        sidecar_port=self.event_port,
+                        expected_host=self.coordinator.creds.host,
+                        strict_peer=self.strict_peer,
+                        on_event=self.handle_event,
+                    )
+                except OSError as err:
+                    self.state.status = "error_sidecar_bind"
+                    _LOGGER.error(
+                        "Failed to bind plain-HTTP event sidecar on port %d: %s",
+                        self.event_port,
+                        err,
+                    )
+                    self._notify()
+                    return
+
+                self._endpoint = endpoint
+                try:
+                    push_url = self._build_current_url(token, endpoint.port)
+                except (OSError, ValueError) as err:
+                    self.state.status = "error_url_too_long"
+                    _LOGGER.error("Local motion detection disabled: %s", err)
+                    await self._unregister_endpoint()
+                    self._notify()
+                    return
+
+                bus = getattr(self.hass, "bus", None)
+                if bus is not None and self._stop_unsub is None:
+                    async def _async_on_ha_stop(_event: Any) -> None:
+                        self._stop_unsub = None
+                        await self.async_stop()
+
+                    self._stop_unsub = bus.async_listen_once(
+                        EVENT_HOMEASSISTANT_STOP, _async_on_ha_stop
+                    )
+
+                await self._async_initial_setup(push_url)
+
+                if self._stopped or self.state.status in (
+                    "error_empty_push_server",
+                    "error_url_too_long",
+                ):
+                    return
+
+                self._prev_available = bool(self.coordinator.last_update_success)
+                self._health_task = self.hass.async_create_background_task(
+                    self._async_health_loop(),
+                    name=f"okam_local_detection_{self.entry.entry_id}",
                 )
-            except OSError as err:
-                self.state.status = "error_sidecar_bind"
-                _LOGGER.error(
-                    "Failed to bind plain-HTTP event sidecar on port %d: %s",
-                    self.event_port,
-                    err,
-                )
-                self._notify()
-                return
-
-            self._endpoint = endpoint
-            try:
-                push_url = self._build_current_url(token, endpoint.port)
-            except (OSError, ValueError) as err:
-                self.state.status = "error_url_too_long"
-                _LOGGER.error("Local motion detection disabled: %s", err)
-                await self._unregister_endpoint()
-                self._notify()
-                return
-
-            bus = getattr(self.hass, "bus", None)
-            if bus is not None and self._stop_unsub is None:
-                async def _async_on_ha_stop(_event: Any) -> None:
-                    self._stop_unsub = None
-                    await self.async_stop()
-
-                self._stop_unsub = bus.async_listen_once(
-                    EVENT_HOMEASSISTANT_STOP, _async_on_ha_stop
-                )
-
-            await self._async_initial_setup(push_url)
-
-            if self._stopped or self.state.status in (
-                "error_empty_push_server",
-                "error_url_too_long",
-            ):
-                return
-
-            self._prev_available = bool(self.coordinator.last_update_success)
-            self._health_task = self.hass.async_create_background_task(
-                self._async_health_loop(),
-                name=f"okam_local_detection_{self.entry.entry_id}",
-            )
+            except asyncio.CancelledError:
+                await self._async_stop_locked()
+                raise
 
     async def _unregister_endpoint(self) -> None:
         if self._endpoint is not None:

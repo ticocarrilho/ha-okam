@@ -13,10 +13,19 @@ On an owner-mode camera device page you get:
 
 ## Enable it
 
-You can route motion alerts to Home Assistant in either of two ways:
+Default routing depends on how you add the camera (all owner-mode setups can switch **Motion alerts** anytime under **Configuration** on the camera's device page without reloading):
 
-- On the camera's device page in Home Assistant, set **Motion alerts** under **Configuration** to **Home Assistant**. Changes apply immediately without reloading the camera.
-- During the initial setup wizard, choose **Home Assistant** or **O-KAM app** on the **Where should motion alerts go?** step (owner-login setups only; defaults to **O-KAM app** for Keep App cloud-import setups and **Home Assistant** for local setups).
+| Setup path | Asked during setup? | Default destination | Session memory |
+|---|---|---|---|
+| **Full Local** — single 1-click adoption (Ethernet or after app *Delete Device*) | No (applied immediately after credential rotation) | **Home Assistant** | Not used |
+| **Full Local** — QR pairing session | No (applied to all cameras paired in the session) | **Home Assistant** | Not used |
+| **Full Local** — Bulk local adoption | Yes (**Motion alerts in Home Assistant** checkbox) | **Home Assistant** (checked) | Not used |
+| **Keep app + all controls** — single 1-time login | Yes (**Where should motion alerts go?** step) | **O-KAM app** | Always defaults to **O-KAM app** (ignores and never overwrites session memory) |
+| **Keep app + all controls** — Import cameras from O-KAM account | Yes (**Motion alerts** selector on checklist) | **O-KAM app** | Always defaults to **O-KAM app** |
+| **Manual credentials (advanced)** (owner mode) | Yes (**Where should motion alerts go?** step) | **Home Assistant** | Remembers your last manual-setup choice during the current HA session |
+| **Keep app + video & PTZ (no login)** | Not available (owner mode only) | — | — |
+
+For setup walkthroughs, see the [Setup guide](setup-guide.md).
 
 Your phone will stop getting O-KAM push alerts while **Motion alerts** is set to **Home Assistant**.
 
@@ -43,6 +52,7 @@ The hold time is configurable from 10 to 600 seconds using **Motion hold time** 
 
 ## Technical notes
 
+- On Home Assistant startup, cameras with **Motion alerts** set to **Home Assistant** start local detection in a staggered background task (deterministic 0-30 second delay, up to 3 cameras at a time), briefly reporting `status: starting` on the `Motion` sensor until setup finishes.
 - The local alert redirect is stored in camera RAM, so it is cleared when the camera reboots. Home Assistant checks it automatically and restores it if missing. Failed setup or repair attempts retry after 60 seconds, then 5, 15, and 60 minutes. A repair warning appears after 3 consecutive failures.
 - Setup, repair, and removal run in brief, automatically closed maintenance sessions on the camera.
 - On plain-HTTP Home Assistant, camera events arrive on the normal Home Assistant port (8123). If Home Assistant uses HTTPS, the camera cannot use TLS, so Home Assistant opens a plain-HTTP listener on port 3002 by default. You can change that port under **Configure -> Advanced**.

@@ -123,6 +123,7 @@ def _make_ha_stubs() -> dict[str, types.ModuleType]:
     const_mod.CONF_HOST = "host"
     const_mod.CONF_LOGIN_TOKEN = "login_token"
     const_mod.CONF_OWNER_PASSWORD = "owner_password"
+    const_mod.CONF_PPP_FINGERPRINT = "ppp_fingerprint"
     const_mod.CONF_TRANSPORT_UID = "transport_uid"
     const_mod.CONF_USER_ID = "user_id"
     const_mod.CONF_VUID = "vuid"
@@ -880,7 +881,15 @@ class TestImageAndAiControls(unittest.IsolatedAsyncioTestCase):
 
     async def test_diagnostics_includes_wifi_ssid_and_redacts_secrets(self) -> None:
         self.assertNotIn("wifi_ssid", self.diag_mod.TO_REDACT)
-        for key in ("ssid", "wifi_wpa_psk", "wpa_psk", "owner_password", "login_token", "WebPwd"):
+        for key in (
+            "ssid",
+            "wifi_wpa_psk",
+            "wpa_psk",
+            "owner_password",
+            "login_token",
+            "WebPwd",
+            "ppp_fingerprint",
+        ):
             self.assertIn(key, self.diag_mod.TO_REDACT)
 
         data = self.coord_mod.OkamData(
@@ -902,7 +911,12 @@ class TestImageAndAiControls(unittest.IsolatedAsyncioTestCase):
             detection_manager=None,
         )
         entry = SimpleNamespace(
-            data={"host": "198.51.100.10", "owner_password": "pw", "login_token": "tok"},
+            data={
+                "host": "198.51.100.10",
+                "owner_password": "pw",
+                "login_token": "tok",
+                "ppp_fingerprint": "00000102030405064141413100000000",
+            },
             options={},
             runtime_data=coord,
         )
@@ -915,6 +929,7 @@ class TestImageAndAiControls(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(diag["camera_params"]["WebPwd"], "**REDACTED**")
         self.assertEqual(diag["entry"]["data"]["owner_password"], "**REDACTED**")
         self.assertEqual(diag["entry"]["data"]["login_token"], "**REDACTED**")
+        self.assertEqual(diag["entry"]["data"]["ppp_fingerprint"], "**REDACTED**")
 
         # Ethernet-only camera with no SSID degrades to None cleanly
         data.wifi_ssid = None
@@ -970,6 +985,24 @@ def _load_init_module():
     local_det_mod.LocalDetectionManager = object
     disc_mod = types.ModuleType("custom_components.okam_local.okam.discovery")
     disc_mod.discover = MagicMock()
+    disc_mod.discover_pppp_with_fingerprints = MagicMock(return_value=([], {}))
+    disc_mod.discover_hlp2p = MagicMock(return_value={})
+    disc_mod.format_pppp_fingerprint_key = lambda fp: f"ppp:{fp.strip().lower()}" if (fp or "").strip() else ""
+    disc_mod.merge_discovery = lambda p, h: (sorted(set(p) | set(h)), dict(h))
+    disc_mod.merge_discovery_with_fingerprints = lambda p, h, f=None: (
+        sorted(set(p) | set(h) | set(f or {})),
+        dict(h),
+        dict(f or {}),
+    )
+    disc_mod.filter_unconfigured_cameras = lambda hs, us, ch, cu: (
+        [h for h in hs if h not in ch and us.get(h, "") not in cu],
+        {h: u for h, u in us.items() if h not in ch and u not in cu},
+    )
+    disc_mod.filter_unconfigured_with_fingerprints = lambda hs, us, ch, cu, ppp_fingerprints=None, configured_host_fps=None: (
+        [h for h in hs if h not in ch and us.get(h, "") not in cu],
+        {h: u for h, u in us.items() if h not in ch and u not in cu},
+        dict(ppp_fingerprints or {}),
+    )
     nvr_mod = types.ModuleType("custom_components.okam_local.okam.nvr")
     nvr_mod.MAX_OSD_TEXT_LEN = 32
     session_mod = types.ModuleType("custom_components.okam_local.okam.session")
@@ -978,6 +1011,13 @@ def _load_init_module():
     const_mod.CONF_NAME = "name"
     const_mod.DOMAIN = "okam_local"
     const_mod.MANUFACTURER = "O-KAM"
+    const_mod.FLEET_DISCOVERY_THRESHOLD = 4
+    const_mod.FLEET_DISCOVERY_UNIQUE_ID = "fleet_discovery"
+    const_mod.DISCOVERY_FLEET = "fleet"
+    const_mod.DISCOVERY_HOSTS = "hosts"
+    const_mod.DISCOVERY_HLP2P_UIDS = "hlp2p_uids"
+    const_mod.DISCOVERY_PPP_FINGERPRINTS = "ppp_fingerprints"
+    const_mod.CONF_PPP_FINGERPRINT = "ppp_fingerprint"
 
     stubs.update(
         {

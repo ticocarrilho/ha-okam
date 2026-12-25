@@ -2137,19 +2137,31 @@ class TestDevicePageControlsAndReloadSuppression(unittest.IsolatedAsyncioTestCas
         self.assertEqual(sel.current_option, "O-KAM app")
         with self.assertRaises(RuntimeError):
             await sel.async_select_option("invalid destination")
+        pending_on = asyncio.create_task(asyncio.sleep(30))
+        coord.detection_start_task = pending_on
         await sel.async_select_option("Home Assistant")
         self.assertTrue(entry.options["local_detection"])
         self.assertEqual(sel.current_option, "Home Assistant")
         self.assertTrue(coord.consume_suppress_reload())
+        self.assertTrue(pending_on.cancelled() or pending_on.cancelling() > 0)
+        self.assertIsNone(coord.detection_start_task)
         mgr.async_start.assert_awaited_once()
         self.assertEqual(coord.async_update_listeners.call_count, 1)
+        with self.assertRaises(asyncio.CancelledError):
+            await pending_on
 
+        pending_off = asyncio.create_task(asyncio.sleep(30))
+        coord.detection_start_task = pending_off
         await sel.async_select_option("O-KAM app")
         self.assertFalse(entry.options["local_detection"])
         self.assertEqual(sel.current_option, "O-KAM app")
         self.assertTrue(coord.consume_suppress_reload())
+        self.assertTrue(pending_off.cancelled() or pending_off.cancelling() > 0)
+        self.assertIsNone(coord.detection_start_task)
         mgr.async_uninstall.assert_awaited_once()
         self.assertEqual(coord.async_update_listeners.call_count, 2)
+        with self.assertRaises(asyncio.CancelledError):
+            await pending_off
 
         # Night vision select (3-state param=14)
         commands_called: list[int] = []
@@ -2326,6 +2338,7 @@ class TestConfigFlowQrAndOptions(unittest.IsolatedAsyncioTestCase):
         pkg_okam.__path__ = [str(_INTEGRATION_DIR)]
         pkg_okam.ensure_qr_view = MagicMock()
         pkg_okam.store_qr_svg = MagicMock(return_value="/api/okam_local/qr/test.svg")
+        pkg_okam.drop_qr_svg = MagicMock()
 
         def _load(name: str, rel: str):
             spec = importlib.util.spec_from_file_location(name, _INTEGRATION_DIR / rel)
@@ -2358,35 +2371,88 @@ class TestConfigFlowQrAndOptions(unittest.IsolatedAsyncioTestCase):
             _load("custom_components.okam_local.okam.adopt", "okam/adopt.py")
             _load("custom_components.okam_local.okam.cloud_import", "okam/cloud_import.py")
             _load("custom_components.okam_local.okam.qr", "okam/qr.py")
+            _load("custom_components.okam_local.bulk_setup", "bulk_setup.py")
+            _load("custom_components.okam_local.qr_session", "qr_session.py")
             cf_mod = _load("custom_components.okam_local.config_flow", "config_flow.py")
         return cf_mod
 
     async def test_qr_show_unpacks_probe_tuple_and_saves_tuid(self) -> None:
         cf_mod = self._load_config_flow()
         flow = cf_mod.OkamConfigFlow()
+        adopted_tuids: list[str] = []
+        created_payloads: list[dict] = []
+        adopted_done = asyncio.Event()
 
         async def _exec(fn, *args):
             return fn(*args)
 
+        async def _flow_init(_domain, *, context, data):
+            created_payloads.append(dict(data))
+            return {"type": "create_entry"}
+
         flow.hass = types.SimpleNamespace(
             async_add_executor_job=_exec,
+            async_create_task=asyncio.create_task,
+            config_entries=types.SimpleNamespace(
+                flow=types.SimpleNamespace(async_init=_flow_init)
+            ),
         )
         flow._async_current_entries = lambda: []
+        flow._qr_token = "tok-ld-1"
+        flow._qr_name_prefix = "Hall"
+        flow._qr_rtsp_password = "888888"
+
+        def _fake_adopt(host, user_id, name, area, rtsp_pwd, cfg, tuid):
+            adopted_tuids.append(tuid)
+            adopted_done.set()
+            from okam.adopt import AdoptionResult
+            from okam.session import Credentials
+
+            return AdoptionResult(
+                credentials=Credentials(
+                    host=host,
+                    owner_password="pw",
+                    user_id=user_id,
+                    login_token="tok",
+                    device_password="888888",
+                    vuid="VUID-20",
+                    transport_uid=tuid,
+                ),
+                rtsp_unlocked=True,
+            )
+
+        async def _stop_after_first(_sec):
+            if flow._qr_session is not None:
+                flow._qr_session.request_stop()
+
+        flow._qr_sleep_fn = _stop_after_first
 
         with (
-            patch.object(cf_mod, "_safe_discover", return_value=["198.51.100.20"]),
+            patch.object(
+                cf_mod,
+                "_safe_discover_pppp_with_fingerprints",
+                return_value=(["198.51.100.20"], {}),
+            ),
+            patch.object(cf_mod, "_safe_discover_hlp2p", return_value={}),
             patch.object(
                 cf_mod,
                 "_probe_factory_state",
                 return_value=("unbound", "HLP2P-TUID-TEST"),
             ),
+            patch.object(cf_mod.okam_adopt, "adopt", side_effect=_fake_adopt),
         ):
-            res = await flow.async_step_qr_show({"next_step": "continue"})
+            res_show = await flow.async_step_qr_show()
+            self.assertEqual(res_show["type"], "form")
+            self.assertEqual(res_show["step_id"], "qr_show")
+            await asyncio.wait_for(adopted_done.wait(), timeout=2.0)
+            res_summary = await flow.async_step_qr_show({})
 
-        self.assertEqual(res["type"], "form")
-        self.assertEqual(res["step_id"], "adopt_unbound")
-        self.assertEqual(flow._selected_host, "198.51.100.20")
-        self.assertEqual(flow._hlp2p_uids["198.51.100.20"], "HLP2P-TUID-TEST")
+        self.assertEqual(res_summary["type"], "form")
+        self.assertEqual(res_summary["step_id"], "qr_summary")
+        self.assertEqual(adopted_tuids, ["HLP2P-TUID-TEST"])
+        self.assertEqual(len(created_payloads), 1)
+        self.assertEqual(created_payloads[0]["transport_uid"], "HLP2P-TUID-TEST")
+        self.assertEqual(created_payloads[0]["name"], "Hall 01")
 
     async def test_options_flow_advanced_section_and_preserves_motion_options(self) -> None:
         cf_mod = self._load_config_flow()
@@ -2728,6 +2794,152 @@ class TestLastMotionImageEntity(unittest.IsolatedAsyncioTestCase):
             hass, types.SimpleNamespace(runtime_data=coord, entry_id="coex-1"), added.extend
         )
         self.assertEqual(added, [])
+
+    async def test_async_start_cancelled_cleans_up_endpoint_and_restarts_cleanly(
+        self,
+    ) -> None:
+        _, ld_mod, _ = self._load_image_module()
+        hass = _FakeHass()
+        entry = _FakeEntry(
+            entry_id="cancel-1",
+            data={"host": "198.51.100.77", "owner_password": "pw", "user_id": "1"},
+            options={"local_detection": True},
+        )
+        coord = _FakeCoordinator(_FakeClient())
+        mgr = ld_mod.LocalDetectionManager(
+            hass, entry, coord, source_ip_fn=lambda _h: "198.51.100.2"
+        )
+        entered_setup = asyncio.Event()
+        release_setup = asyncio.Event()
+        unreg_calls = 0
+
+        class _FakeEndpoint:
+            port = 18080
+
+            async def async_unregister(self) -> None:
+                nonlocal unreg_calls
+                unreg_calls += 1
+
+        async def _blocking_setup(_url: str) -> None:
+            entered_setup.set()
+            await release_setup.wait()
+
+        with (
+            patch.object(
+                ld_mod,
+                "async_register_event_endpoint",
+                unittest.mock.AsyncMock(return_value=_FakeEndpoint()),
+            ),
+            patch.object(mgr, "_async_initial_setup", side_effect=_blocking_setup),
+        ):
+            task = asyncio.create_task(mgr.async_start())
+            await asyncio.wait_for(entered_setup.wait(), timeout=2.0)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+
+        self.assertEqual(unreg_calls, 1)
+        self.assertIsNone(mgr._endpoint)
+        self.assertIsNone(mgr._health_task)
+
+        # Subsequent manual async_start() succeeds cleanly.
+        release_setup.set()
+        with (
+            patch.object(
+                ld_mod,
+                "async_register_event_endpoint",
+                unittest.mock.AsyncMock(return_value=_FakeEndpoint()),
+            ),
+            patch.object(mgr, "_async_initial_setup", unittest.mock.AsyncMock()),
+        ):
+            await mgr.async_start()
+        self.assertIsNotNone(mgr._endpoint)
+        self.assertIsNotNone(mgr._health_task)
+        await mgr.async_stop()
+
+    async def test_acquire_sidecar_serializes_concurrent_starts_and_cleans_on_cancel(
+        self,
+    ) -> None:
+        ev_mod, _ld_mod, _img_mod = self._load_image_module()
+        hass = _FakeHass()
+        dispatcher = ev_mod.get_event_dispatcher(hass)
+
+        starts = 0
+        cleanups = 0
+        in_start = asyncio.Event()
+        release_start = asyncio.Event()
+
+        class _FakeRunner:
+            def __init__(self, _app, access_log=None) -> None:
+                pass
+
+            async def setup(self) -> None:
+                return None
+
+            async def cleanup(self) -> None:
+                nonlocal cleanups
+                cleanups += 1
+
+        class _FakeSite:
+            def __init__(self, _runner, host, port) -> None:
+                self.port = port
+
+            async def start(self) -> None:
+                nonlocal starts
+                starts += 1
+                if starts > 1:
+                    raise OSError("Address already in use")
+                in_start.set()
+                await release_start.wait()
+
+        class _FakeApp:
+            def __init__(self, **_kwargs) -> None:
+                self.router = types.SimpleNamespace(add_post=lambda *_a, **_kw: None)
+
+        with (
+            patch.object(ev_mod.web, "Application", _FakeApp),
+            patch.object(ev_mod.web, "AppRunner", _FakeRunner),
+            patch.object(ev_mod.web, "TCPSite", _FakeSite),
+        ):
+            t1 = asyncio.create_task(ev_mod._acquire_sidecar(hass, dispatcher, 3002, "e1"))
+            await asyncio.wait_for(in_start.wait(), timeout=2.0)
+            t2 = asyncio.create_task(ev_mod._acquire_sidecar(hass, dispatcher, 3002, "e2"))
+            t3 = asyncio.create_task(ev_mod._acquire_sidecar(hass, dispatcher, 3002, "e3"))
+            await asyncio.sleep(0)
+            release_start.set()
+            await asyncio.gather(t1, t2, t3)
+
+        self.assertEqual(starts, 1)
+        self.assertEqual(cleanups, 0)
+        self.assertEqual(hass.data[ev_mod._DATA_SIDECARS][3002].refs, {"e1", "e2", "e3"})
+
+        await ev_mod._release_sidecar(hass, 3002, "e1")
+        await ev_mod._release_sidecar(hass, 3002, "e2")
+        self.assertEqual(cleanups, 0)
+        await ev_mod._release_sidecar(hass, 3002, "e3")
+        self.assertEqual(cleanups, 1)
+        self.assertNotIn(3002, hass.data[ev_mod._DATA_SIDECARS])
+
+        # Cancellation mid-site.start() must clean up runner instead of leaking socket.
+        starts = 0
+        cleanups = 0
+        in_start.clear()
+        release_start.clear()
+        with (
+            patch.object(ev_mod.web, "Application", _FakeApp),
+            patch.object(ev_mod.web, "AppRunner", _FakeRunner),
+            patch.object(ev_mod.web, "TCPSite", _FakeSite),
+        ):
+            t_cancel = asyncio.create_task(
+                ev_mod._acquire_sidecar(hass, dispatcher, 3003, "e-cancel")
+            )
+            await asyncio.wait_for(in_start.wait(), timeout=2.0)
+            t_cancel.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await t_cancel
+
+        self.assertEqual(cleanups, 1)
+        self.assertNotIn(3003, hass.data[ev_mod._DATA_SIDECARS])
 
 
 if __name__ == "__main__":

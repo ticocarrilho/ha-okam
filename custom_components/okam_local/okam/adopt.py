@@ -110,20 +110,20 @@ def adopt(
         transport_uid=transport_uid,
     )
     # Verify with the new credentials, harvest vuid, and unlock RTSP + ONVIF.
-    # Credentials are already rotated on the camera above, so if RTSP/ONVIF
-    # unlock hits a transient WiFi blip we still return the new credentials
-    # (rtsp_unlocked=False) instead of discarding them and locking the user out.
+    # Credentials are already rotated on the camera above, so if post-rotation
+    # verification or RTSP/ONVIF unlock hits a transient blip we still return
+    # the new credentials (with rtsp_unlocked=False, and empty vuid if
+    # get_status failed) instead of discarding them and locking the user out.
     rtsp_unlocked = False
-    with OkamSession(creds, config) as session:
-        client = OkamClient(creds)
-        vars_ = client.get_status(session).raw
-        if vars_.get("result") != "0":
-            raise RuntimeError(f"adoption verification failed: {vars_}")
-        creds.vuid = vars_.get("realdeviceid", "") or vars_.get("deviceid", "")
-        try:
-            # unlock local RTSP (10554/10555) and ONVIF (10080) without rebooting
-            client.enable_rtsp_onvif(session, rtsp_password=rtsp_password)
-            rtsp_unlocked = True
-        except OkamError:
-            rtsp_unlocked = False
+    try:
+        with OkamSession(creds, config) as session:
+            client = OkamClient(creds)
+            vars_ = client.get_status(session).raw
+            if vars_.get("result") == "0":
+                creds.vuid = vars_.get("realdeviceid", "") or vars_.get("deviceid", "")
+                # unlock local RTSP (10554/10555) and ONVIF (10080) without rebooting
+                client.enable_rtsp_onvif(session, rtsp_password=rtsp_password)
+                rtsp_unlocked = True
+    except (OkamError, OSError):
+        rtsp_unlocked = False
     return AdoptionResult(credentials=creds, rtsp_unlocked=rtsp_unlocked)

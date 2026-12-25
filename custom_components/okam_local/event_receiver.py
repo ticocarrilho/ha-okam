@@ -49,6 +49,7 @@ _STREAM_CHUNK_BYTES = 64 * 1024
 _DATA_DISPATCHER = f"{DOMAIN}_event_dispatcher"
 _DATA_VIEW_REGISTERED = f"{DOMAIN}_event_view_registered"
 _DATA_SIDECARS = f"{DOMAIN}_event_sidecars"
+_DATA_SIDECAR_LOCK = f"{DOMAIN}_event_sidecar_lock"
 
 EventCallback = Callable[[ParsedEvent], None]
 
@@ -290,44 +291,54 @@ def _ensure_event_view(hass: HomeAssistant, dispatcher: EventDispatcher) -> None
         hass.data[_DATA_VIEW_REGISTERED] = True
 
 
+def _get_sidecar_lock(hass: HomeAssistant) -> asyncio.Lock:
+    lock = hass.data.get(_DATA_SIDECAR_LOCK)
+    if not isinstance(lock, asyncio.Lock):
+        lock = asyncio.Lock()
+        hass.data[_DATA_SIDECAR_LOCK] = lock
+    return lock
+
+
 async def _acquire_sidecar(
     hass: HomeAssistant, dispatcher: EventDispatcher, port: int, entry_id: str
 ) -> None:
-    sidecars: dict[int, _SidecarEntry] = hass.data.setdefault(_DATA_SIDECARS, {})
-    existing = sidecars.get(port)
-    if existing is not None:
-        existing.refs.add(entry_id)
-        return
+    async with _get_sidecar_lock(hass):
+        sidecars: dict[int, _SidecarEntry] = hass.data.setdefault(_DATA_SIDECARS, {})
+        existing = sidecars.get(port)
+        if existing is not None:
+            existing.refs.add(entry_id)
+            return
 
-    app = web.Application(client_max_size=EVENT_MAX_BODY_BYTES)
+        app = web.Application(client_max_size=EVENT_MAX_BODY_BYTES)
 
-    async def _post(request: web.Request) -> web.Response:
-        return await dispatcher.handle_request(request, request.match_info["token"])
+        async def _post(request: web.Request) -> web.Response:
+            return await dispatcher.handle_request(request, request.match_info["token"])
 
-    app.router.add_post(EVENT_ROUTE_TEMPLATE, _post)
-    runner = web.AppRunner(app, access_log=None)
-    await runner.setup()
-    site = web.TCPSite(runner, host="0.0.0.0", port=port)
-    try:
-        await site.start()
-    except Exception:
-        await runner.cleanup()
-        raise
-    sidecars[port] = _SidecarEntry(runner=runner, site=site, refs={entry_id})
-    _LOGGER.info("Started plain-HTTP sidecar event receiver on port %d", port)
+        app.router.add_post(EVENT_ROUTE_TEMPLATE, _post)
+        runner = web.AppRunner(app, access_log=None)
+        try:
+            await runner.setup()
+            site = web.TCPSite(runner, host="0.0.0.0", port=port)
+            await site.start()
+        except BaseException:
+            await runner.cleanup()
+            raise
+        sidecars[port] = _SidecarEntry(runner=runner, site=site, refs={entry_id})
+        _LOGGER.info("Started plain-HTTP sidecar event receiver on port %d", port)
 
 
 async def _release_sidecar(hass: HomeAssistant, port: int, entry_id: str) -> None:
-    sidecars: dict[int, _SidecarEntry] = hass.data.get(_DATA_SIDECARS, {})
-    existing = sidecars.get(port)
-    if existing is None:
-        return
-    existing.refs.discard(entry_id)
-    if existing.refs:
-        return
-    sidecars.pop(port, None)
-    await existing.runner.cleanup()
-    _LOGGER.info("Stopped plain-HTTP sidecar event receiver on port %d", port)
+    async with _get_sidecar_lock(hass):
+        sidecars: dict[int, _SidecarEntry] = hass.data.get(_DATA_SIDECARS, {})
+        existing = sidecars.get(port)
+        if existing is None:
+            return
+        existing.refs.discard(entry_id)
+        if existing.refs:
+            return
+        sidecars.pop(port, None)
+        await existing.runner.cleanup()
+        _LOGGER.info("Stopped plain-HTTP sidecar event receiver on port %d", port)
 
 
 @dataclass

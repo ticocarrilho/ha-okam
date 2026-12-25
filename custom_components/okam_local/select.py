@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 from homeassistant.components.select import SelectEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
@@ -332,6 +334,15 @@ class OkamMotionAlertsSelect(OkamEntity, SelectEntity):
         await self.coordinator.async_update_options_without_reload(
             {CONF_LOCAL_DETECTION: enable}
         )
+        pending = getattr(self.coordinator, "detection_start_task", None)
+        if hasattr(self.coordinator, "detection_start_task"):
+            self.coordinator.detection_start_task = None
+        if pending is not None and not pending.done():
+            pending.cancel()
+            try:
+                await pending
+            except asyncio.CancelledError:
+                pass
         mgr = self.coordinator.detection_manager
         if mgr is not None:
             if enable:
