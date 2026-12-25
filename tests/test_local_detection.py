@@ -2430,8 +2430,8 @@ class TestConfigFlowQrAndOptions(unittest.IsolatedAsyncioTestCase):
         with (
             patch.object(
                 cf_mod,
-                "_safe_discover_pppp_with_fingerprints",
-                return_value=(["198.51.100.20"], {}),
+                "_safe_discover_pppp_with_details",
+                return_value=(["198.51.100.20"], {}, {}),
             ),
             patch.object(cf_mod, "_safe_discover_hlp2p", return_value={}),
             patch.object(

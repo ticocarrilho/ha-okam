@@ -9,7 +9,7 @@ Reference / errata. Static comparisons and community cross-refs, unverified on o
 - Which factory-reset handler address is correct: `0x43b624` vs `0x4159d0` assignments?
 - Is the CGI endpoint count 102 or 77?
 - Does the detection/push chain behave identically live on `10.201.120.54` (static-equivalent only)?
-- Strobe LED (`alarmLed`) on current units, and `BMW1` battery-camera behavior?
+- Strobe LED (`alarmLed`) on current units, and `BMW1` / `BW4-Plus` battery-camera behavior (including multi-key CS2 probing, `F1 42` -> `F1 43` readiness ack, and whether all eight `DAS-` `HLP2P` clusters share identical UDP `65530` wire framing/encryption beyond `10.201.120.54`)?
 
 > **ERRATUM - dispatch-table anchors (do NOT change either doc's claim until binary-verified):** In the main 102-entry CGI dispatch table (`.data` @ `0x85f140`, stride 44), `0x43b624` is the `set_formatsd.cgi` table slot and `0x4159d0` is `restore_factory.cgi` (`CgiRestoreFactory`); verify before updating `AGENTS.md` rule 9. This conflicts with [../cgi-reference.md](../cgi-reference.md) and `AGENTS.md` rule 9, which say `0x43b624` = P2P `restore_factory.cgi` (keeps WiFi) and `0x4159d0` = HTTP `cgicontrol.c` handler (wipes WiFi). Keep flagged prominently until binary-verified; do not silently change either doc.
 
@@ -72,6 +72,38 @@ Not separately re-analyzed on `10.201.120.54` (verify live): `TimingPlanProc` bi
     firmware (dead code on mains-powered `ZH161`).
   - Deep-sleep wake on battery cameras cannot be done locally (requires vendor cloud
     `liteos-master.eye4.cn`), so local-only operation requires keeping the camera powered/awake.
+- **Battery `BW4-Plus` (`20.121.102.41`, static analysis only — NOT live-verified):**
+  - Platform: MIPS32r2 LE Linux (Ingenic T23Z, uClibc, `vp_project` main app).
+  - **Dual P2P stacks & multi-key CS2 cipher (selected by cloud; NOT live-verified on BW4-Plus):** both classic `PPPP` (`cs2p2p`, UDP `32108`) and `HLP2P`
+    (`hl_p2p`, UDP `65530`/`65531` + LAN TCP `65528`) are compiled in. The `cs2p2p` XOR-table cipher algorithm is identical to older builds (`okam/cipher.py`), but O-KAM Pro 3.0.43 and BW4-Plus `20.121.102.41` ship **five** distinct CS2 cluster keys (`vstarcam2018`, `vstarcam2019`, `vstarcam2021`, `veepai2023`, `veepai2024`, plus dynamic keys via unauthenticated `POST https://authentication.eye4.cn/getInitstring`) and **eight** `DAS-` `HLP2P` clusters (with virtual UIDs resolved via unauthenticated `GET https://vuid.eye4.cn?vuid=<uid>`). `cs2p2p_Run_recv_LanSearch` silently drops `F1 30` probes encrypted with the wrong key. Both listener threads call `https://vuid-<area>.eye4.cn` and require HTTP `200` (`type=1` starts `PPPP`, `type=2` starts `HLP2P`) before initializing P2P. If a unit is assigned `HLP2P`, UDP `32108` is never bound. Client-side five-key probing in `discovery.py`/`OkamSession` and `vuid.eye4.cn`+`getInitstring` enrichment are implemented within existing timeout budgets, but remain **unverified live** on BW4-Plus or any non-`vstarcam2019` unit; whether all eight `DAS-` clusters share identical `HLP2P` UDP `65530` wire framing and encryption beyond the live-verified `10.201.120.54` build is also **unresolved / unverified live**.
+  - **Readiness handshake note:** `cs2p2p` follows the standard `F1 42` (`P2pRdy`) / `F1 43` (`P2pRdyAck`) state machine; `OkamSession` now acknowledges received `F1 42` frames with encrypted `F1 43 00 00` (unverified live on BW4-Plus).
+  - **Ephemeral `PPPP` listen socket:** even under `type=1`, `cs2p2p_Run_recv_LanSearch` only binds
+    UDP `32108` during each 60 s `cs2p2p_PPPP_Listen_Do` window and closes it on every return
+    (session accepted, timeout, error, or break).
+  - **No local RTSP / ONVIF / NVR / external httpd:** no `libOnvif.so`, no `httpd`/`boa`, no
+    `10554`/`10555`/`10080`/`9001`/`554` listeners; `get_params.cgi` hardcodes
+    `onvif_support_enable=0`, and `"need achieve onvif param parse"` is unreferenced. `vp_session_web`
+    is an internal socket (port `81`/`8081` or config). 86 CGIs total (81 in dispatch table + 5
+    inline in `vp_cgi_parse`, incl. `snapshot.cgi`, `livestream.cgi`, `audiostream.cgi`; omits
+    `get_rtsp.cgi`, `get_onvif.cgi`, `set_onvif.cgi`, `get_misc.cgi`, `get_alarmlog.cgi`,
+    `get_log.cgi`).
+  - **Auth / `DualAuthentication` / `ExUser`:** `support_Plaintext_Pwd` is hardcoded `0` in
+    `get_status.cgi`. Struct field `+0x1d8` is `ExUserSwitch` (written by `set_users.cgi` when
+    `pwd_change_realtime` is sent; read by `get_status.cgi` to emit `DualAuthentication=0` or `2` +
+    `ExUserSwitch=1`). `vp_cgi_check_user_and_pass` accepts only `admin` + Owner password (no
+    `ExUser` code `254` login path). `eye4_authentication.cgi` checks Owner password directly.
+  - **Wake & MQTT roles:** TCP `32320` (`liteos-master(-<area>).eye4.cn`) uses 4-byte BE length
+    prefix + JSON + sorted-key HMAC-SHA1 Base64 signatures (same framing/signing scheme as the
+    Android app's wakeup client, with distinct device-role vs client-role keys). After
+    `getNodeInfo` (saved to `VP_EYE4_NODE`) and `register`, `wakeup_key`, `token`,
+    `heartRate_sleep`, and `heartRate_activation` are offloaded to the AIC8800 WiFi SoC
+    (`vp_lpc_keepalive`) so the main CPU can sleep; wake triggers a 40 s active window (or 3 s
+    sleep delay after all P2P sessions close). `mqtt-gateway-lowpower(-1..4).eye4.cn` is the
+    separate cloud control/binding/shadow/LPC MQTT broker. `cmd=2106` (`lowPower`) is active.
+  - **Next live test (issue #2):** probe `HLP2P` (`UDP 65530` beacon/unicast + check TCP `65528`),
+    retry `PPPP` (`32108`) across a fresh wake window (0–60 s) rather than only during active live
+    view, check TCP `81`/`554`/`8081`/`9001`/`10080`/`10554`/`10555`/`65528`, and confirm which
+    P2P stack is assigned on wake.
 
 ### Device logs & debug artifacts (firmware analysis)
 
@@ -90,4 +122,4 @@ Not separately re-analyzed on `10.201.120.54` (verify live): `TimingPlanProc` bi
 - Binary-verify the `0x43b624` / `0x4159d0` dispatch slots and the 102 vs 77 endpoint count, then update [../cgi-reference.md](../cgi-reference.md) and `AGENTS.md` rule 9 in the same change.
 - Run the second-firmware live detection/push proof on `10.201.120.54` (test plan in [alarms-and-recording.md](alarms-and-recording.md)).
 - Live-check `alarmLed` strobe on a unit that has one; identify a capability flag before exposing any entity.
-- `BMW1` battery notes remain community cross-refs until a battery unit is available for live testing.
+- `BMW1` and `BW4-Plus` (`20.121.102.41`) battery notes remain static/community cross-refs until live-verified on real battery hardware (pending reporter diagnostics for `BW4-Plus` stack assignment, five-key CS2 probing / `F1 42` -> `F1 43` readiness ack, wake-window UDP `32108` timing, and `DAS-` `HLP2P` cluster genericity).

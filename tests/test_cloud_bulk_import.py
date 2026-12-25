@@ -399,8 +399,8 @@ class TestCloudBulkMatchingAndZeroGuidance(unittest.IsolatedAsyncioTestCase):
             patch.object(cf_mod, "fetch_cloud_cameras", return_value=cams) as mock_fetch,
             patch.object(
                 cf_mod,
-                "_safe_discover_pppp_with_fingerprints",
-                return_value=(["198.51.100.15", "198.51.100.10", "198.51.100.12"], {}),
+                "_safe_discover_pppp_with_details",
+                return_value=(["198.51.100.15", "198.51.100.10", "198.51.100.12"], {}, {}),
             ),
             patch.object(
                 cf_mod,
@@ -413,10 +413,11 @@ class TestCloudBulkMatchingAndZeroGuidance(unittest.IsolatedAsyncioTestCase):
             ),
             patch.object(
                 cf_mod,
-                "_safe_discover_subnet_with_fingerprints",
+                "_safe_discover_subnet_with_details",
                 return_value=(
                     ["198.51.100.14"],
                     {"198.51.100.14": "TUID-OTHER14"},
+                    {},
                     {},
                 ),
             ) as mock_sub,
@@ -495,7 +496,7 @@ class TestCloudBulkMatchingAndZeroGuidance(unittest.IsolatedAsyncioTestCase):
         cams = [CloudCameraRecord("UID-1", "Front", "pw-1", "u1", "tok1")]
         with (
             patch.object(cf_mod, "fetch_cloud_cameras", return_value=cams),
-            patch.object(cf_mod, "_safe_discover_pppp_with_fingerprints", return_value=([], {})),
+            patch.object(cf_mod, "_safe_discover_pppp_with_details", return_value=([], {}, {})),
             patch.object(cf_mod, "_safe_discover_hlp2p", return_value={}),
         ):
             login_res = await flow.async_step_cloud_login(
@@ -511,7 +512,7 @@ class TestCloudBulkMatchingAndZeroGuidance(unittest.IsolatedAsyncioTestCase):
         manual = await flow.async_step_cloud_none_matched({"next_step": "manual"})
         self.assertEqual(manual["step_id"], "manual")
         with (
-            patch.object(cf_mod, "_safe_discover_pppp_with_fingerprints", return_value=([], {})),
+            patch.object(cf_mod, "_safe_discover_pppp_with_details", return_value=([], {}, {})),
             patch.object(cf_mod, "_safe_discover_hlp2p", return_value={}),
         ):
             user = await flow.async_step_cloud_none_matched({"next_step": "user"})
@@ -949,8 +950,8 @@ class TestCloudBulkReviewEdgeCases(unittest.IsolatedAsyncioTestCase):
             patch.object(cf_mod, "fetch_cloud_cameras", return_value=cams),
             patch.object(
                 cf_mod,
-                "_safe_discover_pppp_with_fingerprints",
-                return_value=(["198.51.100.60", "198.51.100.63", "198.51.100.69"], {}),
+                "_safe_discover_pppp_with_details",
+                return_value=(["198.51.100.60", "198.51.100.63", "198.51.100.69"], {}, {}),
             ),
             patch.object(cf_mod, "_safe_discover_hlp2p", return_value={}),
             patch.object(cf_mod, "local_primary_subnet", return_value="198.51.100.0/24"),
@@ -1017,8 +1018,8 @@ class TestCloudBulkReviewEdgeCases(unittest.IsolatedAsyncioTestCase):
             patch.object(cf_mod, "fetch_cloud_cameras", return_value=cams),
             patch.object(
                 cf_mod,
-                "_safe_discover_pppp_with_fingerprints",
-                return_value=(["198.51.100.71", "198.51.100.72", "198.51.100.73"], {}),
+                "_safe_discover_pppp_with_details",
+                return_value=(["198.51.100.71", "198.51.100.72", "198.51.100.73"], {}, {}),
             ),
             patch.object(cf_mod, "_safe_discover_hlp2p", return_value={}),
             patch.object(cf_mod, "probe_hlp2p", return_value=""),
@@ -1201,14 +1202,14 @@ class TestCloudBulkReviewEdgeCases(unittest.IsolatedAsyncioTestCase):
         async def _blocking_discover(*_args, **_kwargs):
             started.set()
             await asyncio.sleep(30)
-            return [], {}, {}
+            return [], {}, {}, {}
 
         secret_rec = CloudCameraRecord("UID-99", "Secret Cam", "SUPER-SECRET-PW", "u1", "tok-99")
         with (
             patch.object(cf_mod, "fetch_cloud_cameras", return_value=[secret_rec]) as mock_fetch,
             patch.object(
                 cf_mod,
-                "_async_discover_merged_with_fingerprints",
+                "_async_discover_merged_with_details",
                 side_effect=_blocking_discover,
             ),
         ):
@@ -1237,7 +1238,7 @@ class TestCloudBulkReviewEdgeCases(unittest.IsolatedAsyncioTestCase):
         # Zero cloud records returned -> completes immediately without hanging.
         with (
             patch.object(cf_mod, "fetch_cloud_cameras", return_value=[]),
-            patch.object(cf_mod, "_safe_discover_pppp_with_fingerprints", return_value=([], {})),
+            patch.object(cf_mod, "_safe_discover_pppp_with_details", return_value=([], {}, {})),
             patch.object(cf_mod, "_safe_discover_hlp2p", return_value={}),
         ):
             empty_login = await flow.async_step_cloud_login(
@@ -1698,7 +1699,7 @@ class TestCloudMatcherEfficiency(unittest.IsolatedAsyncioTestCase):
         flow.context = {}
         with (
             patch.object(cf_mod, "fetch_cloud_cameras", return_value=cams),
-            patch.object(cf_mod, "_safe_discover_pppp_with_fingerprints", return_value=([], {})),
+            patch.object(cf_mod, "_safe_discover_pppp_with_details", return_value=([], {}, {})),
             patch.object(cf_mod, "_safe_discover_hlp2p", return_value={}),
         ):
             login_res = await flow.async_step_cloud_login(
@@ -1823,22 +1824,23 @@ class TestCloudLearnedSubnetAutoScan(unittest.IsolatedAsyncioTestCase):
                     ["198.18.30.11", "198.18.30.21", "198.18.30.42"],
                     {},
                     {"198.18.30.21": "b" * 32, "198.18.30.42": "a" * 32},
+                    {},
                 )
-            return [], {}, {}
+            return [], {}, {}, {}
 
         with (
             patch.object(cf_mod, "fetch_cloud_cameras", return_value=cams),
             # HA broadcast on 198.51.100.0/24 only sees already-configured host (with broadcast fp).
             patch.object(
                 cf_mod,
-                "_safe_discover_pppp_with_fingerprints",
-                return_value=(["198.18.30.21"], {"198.18.30.21": "c" * 32}),
+                "_safe_discover_pppp_with_details",
+                return_value=(["198.18.30.21"], {"198.18.30.21": "c" * 32}, {}),
             ),
             patch.object(cf_mod, "_safe_discover_hlp2p", return_value={}),
             patch.object(cf_mod, "local_primary_subnet", return_value="198.51.100.0/24"),
             patch.object(
                 cf_mod,
-                "_safe_discover_subnet_with_fingerprints",
+                "_safe_discover_subnet_with_details",
                 side_effect=_fake_subnet_scan,
             ),
             patch.object(cf_mod, "probe_hlp2p", return_value=""),
@@ -1883,20 +1885,20 @@ class TestCloudLearnedSubnetAutoScan(unittest.IsolatedAsyncioTestCase):
 
         def _fake_subnet_scan(cidr: str, timeout: float = 1.5):
             subnet_calls.append(cidr)
-            return [], {}, {}
+            return [], {}, {}, {}
 
         with (
             patch.object(cf_mod, "fetch_cloud_cameras", return_value=cams),
             patch.object(
                 cf_mod,
-                "_safe_discover_pppp_with_fingerprints",
-                return_value=(["198.51.100.99"], {}),
+                "_safe_discover_pppp_with_details",
+                return_value=(["198.51.100.99"], {}, {}),
             ),
             patch.object(cf_mod, "_safe_discover_hlp2p", return_value={}),
             patch.object(cf_mod, "local_primary_subnet", return_value="198.51.100.0/24"),
             patch.object(
                 cf_mod,
-                "_safe_discover_subnet_with_fingerprints",
+                "_safe_discover_subnet_with_details",
                 side_effect=_fake_subnet_scan,
             ),
             patch.object(cf_mod, "probe_hlp2p", return_value=""),
@@ -1944,11 +1946,11 @@ class TestCloudLearnedSubnetAutoScan(unittest.IsolatedAsyncioTestCase):
         with (
             patch.object(cf_mod, "fetch_cloud_cameras", return_value=cams) as mock_fetch,
             patch.object(
-                cf_mod, "_safe_discover_pppp_with_fingerprints", return_value=([], {})
+                cf_mod, "_safe_discover_pppp_with_details", return_value=([], {}, {})
             ) as mock_pppp,
             patch.object(cf_mod, "_safe_discover_hlp2p", return_value={}) as mock_hlp2p,
             patch.object(cf_mod, "local_primary_subnet") as mock_primary,
-            patch.object(cf_mod, "_safe_discover_subnet_with_fingerprints") as mock_sub,
+            patch.object(cf_mod, "_safe_discover_subnet_with_details") as mock_sub,
         ):
             login_res = await flow.async_step_cloud_login(
                 {"cloud_account": "user@example.com", "cloud_password": "pw", "subnet": ""}

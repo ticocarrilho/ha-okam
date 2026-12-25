@@ -6,8 +6,15 @@ import hashlib
 import ipaddress
 import select
 import socket
+from collections.abc import Sequence
 
-from .cipher import P2PCipher
+from .cipher import (
+    DEFAULT_P2P_KEY,
+    KNOWN_PPP_KEYS,
+    P2PCipher,
+    build_pppp_key_order,
+    match_pppp_discovery_reply,
+)
 
 P2P_PORT = 32108
 MAX_SUBNET_ADDRESSES = 256
@@ -49,6 +56,75 @@ def format_pppp_fingerprint_key(fingerprint: str) -> str:
     return f"{PPP_FINGERPRINT_PREFIX}{fp}"
 
 
+def _build_key_ciphers(keys: Sequence[str] = KNOWN_PPP_KEYS) -> list[tuple[str, P2PCipher]]:
+    """Build ordered `(key_name, cipher)` pairs with DEFAULT_P2P_KEY first."""
+    if tuple(keys) == KNOWN_PPP_KEYS:
+        ordered = build_pppp_key_order(DEFAULT_P2P_KEY, KNOWN_PPP_KEYS)
+    else:
+        seen: set[str] = set()
+        items: list[str] = []
+        for raw in keys:
+            name = (raw or "").strip()
+            if name and name not in seen:
+                seen.add(name)
+                items.append(name)
+        if not items:
+            ordered = (DEFAULT_P2P_KEY,)
+        elif DEFAULT_P2P_KEY in items:
+            ordered = (DEFAULT_P2P_KEY, *(k for k in items if k != DEFAULT_P2P_KEY))
+        else:
+            ordered = tuple(items)
+    return [(name, P2PCipher(name)) for name in ordered]
+
+
+def discover_pppp_with_details(
+    timeout: float = 2.0,
+    keys: Sequence[str] = KNOWN_PPP_KEYS,
+) -> tuple[list[str], dict[str, str], dict[str, str]]:
+    """Return `(sorted_hosts, ppp_fingerprints, ppp_keys)` for PPPP discovery replies.
+
+    Broadcasts ``f1 30 00 00`` under every key in `keys` interleaved within the
+    single `timeout` deadline, decrypts replies against all candidate keys
+    (preferring strict CS2 length match and `DEFAULT_P2P_KEY`), and records the
+    matching key name per host in `ppp_keys` alongside `ppp_fingerprints`.
+    """
+    import time
+
+    candidates = _build_key_ciphers(keys)
+    probes = [cipher.encrypt(b"\xf1\x30\x00\x00") for _, cipher in candidates]
+    found: set[str] = set()
+    fingerprints: dict[str, str] = {}
+    ppp_keys: dict[str, str] = {}
+    deadline = time.monotonic() + timeout
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        sock.settimeout(0.25)
+        last_send = 0.0
+        while time.monotonic() < deadline:
+            now = time.monotonic()
+            if now - last_send >= 0.5:
+                for probe in probes:
+                    sock.sendto(probe, ("255.255.255.255", P2P_PORT))
+                last_send = now
+            try:
+                packet, address = sock.recvfrom(2048)
+            except TimeoutError:
+                continue
+            matched = match_pppp_discovery_reply(packet, candidates)
+            if matched is None:
+                continue
+            matched_key, _cipher, plain = matched
+            host = address[0]
+            found.add(host)
+            if host not in ppp_keys:
+                ppp_keys[host] = matched_key
+            if host not in fingerprints:
+                fp = extract_pppp_fingerprint(plain)
+                if fp:
+                    fingerprints[host] = fp
+    return sorted(found), fingerprints, ppp_keys
+
+
 def discover_pppp_with_fingerprints(
     timeout: float = 2.0,
 ) -> tuple[list[str], dict[str, str]]:
@@ -60,37 +136,8 @@ def discover_pppp_with_fingerprints(
     are never stored). If a host sends multiple differing replies during one
     scan, the first-seen fingerprint is kept.
     """
-    import time
-
-    cipher = P2PCipher()
-    found: set[str] = set()
-    fingerprints: dict[str, str] = {}
-    deadline = time.monotonic() + timeout
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-        sock.settimeout(0.25)
-        last_send = 0.0
-        while time.monotonic() < deadline:
-            now = time.monotonic()
-            if now - last_send >= 0.5:
-                sock.sendto(
-                    cipher.encrypt(b"\xf1\x30\x00\x00"),
-                    ("255.255.255.255", P2P_PORT),
-                )
-                last_send = now
-            try:
-                packet, address = sock.recvfrom(2048)
-            except TimeoutError:
-                continue
-            plain = cipher.decrypt(packet)
-            if plain[:2] in (b"\xf1\x41", b"\xf1\x42", b"\xf1\x43"):
-                host = address[0]
-                found.add(host)
-                if host not in fingerprints:
-                    fp = extract_pppp_fingerprint(plain)
-                    if fp:
-                        fingerprints[host] = fp
-    return sorted(found), fingerprints
+    hosts, fingerprints, _ppp_keys = discover_pppp_with_details(timeout)
+    return hosts, fingerprints
 
 
 def discover(timeout: float = 2.0) -> list[str]:
@@ -265,27 +312,30 @@ def parse_subnet_cidr(raw: str) -> ipaddress.IPv4Network:
     return net
 
 
-def discover_subnet_with_fingerprints(
-    cidr: str, timeout: float = 1.5
-) -> tuple[list[str], dict[str, str], dict[str, str]]:
+def discover_subnet_with_details(
+    cidr: str,
+    timeout: float = 1.5,
+    keys: Sequence[str] = KNOWN_PPP_KEYS,
+) -> tuple[list[str], dict[str, str], dict[str, str], dict[str, str]]:
     """Unicast-probe an IPv4 subnet (up to /24) for PPPP (32108) and HLP2P (65530).
 
-    Returns `(sorted_all_hosts, hlp2p_uids_by_host, ppp_fingerprints_by_host)`.
-    If a host sends multiple differing PPPP ``f1 41`` replies during one scan,
-    the first-seen fingerprint is kept.
+    Probes every host under all PPPP keys in `keys` interleaved within the
+    single `timeout` deadline and returns
+    `(sorted_all_hosts, hlp2p_uids_by_host, ppp_fingerprints_by_host, ppp_keys_by_host)`.
     """
     import time
 
     from .hlp2p import HLP2P_PORT, build_discovery_probe, decode_discovery_reply
 
     net = parse_subnet_cidr(cidr)
-    cipher = P2PCipher()
-    pppp_probe = cipher.encrypt(b"\xf1\x30\x00\x00")
+    candidates = _build_key_ciphers(keys)
+    pppp_probes = [cipher.encrypt(b"\xf1\x30\x00\x00") for _, cipher in candidates]
     hlp2p_probe = build_discovery_probe()
     hosts = [str(ip) for ip in net.hosts()] or [str(net.network_address)]
 
     pppp_found: set[str] = set()
     ppp_fingerprints: dict[str, str] = {}
+    ppp_keys: dict[str, str] = {}
     hlp2p_found: dict[str, str] = {}
 
     with (
@@ -295,10 +345,11 @@ def discover_subnet_with_fingerprints(
         pppp_sock.setblocking(False)
         hlp2p_sock.setblocking(False)
         for ip in hosts:
-            try:
-                pppp_sock.sendto(pppp_probe, (ip, P2P_PORT))
-            except OSError:
-                pass
+            for probe in pppp_probes:
+                try:
+                    pppp_sock.sendto(probe, (ip, P2P_PORT))
+                except OSError:
+                    pass
             try:
                 hlp2p_sock.sendto(hlp2p_probe, (ip, HLP2P_PORT))
             except OSError:
@@ -318,10 +369,13 @@ def discover_subnet_with_fingerprints(
                 except OSError:
                     continue
                 if sock is pppp_sock:
-                    plain = cipher.decrypt(packet)
-                    if plain[:2] in (b"\xf1\x41", b"\xf1\x42", b"\xf1\x43"):
+                    matched = match_pppp_discovery_reply(packet, candidates)
+                    if matched is not None:
+                        matched_key, _cipher, plain = matched
                         host = address[0]
                         pppp_found.add(host)
+                        if host not in ppp_keys:
+                            ppp_keys[host] = matched_key
                         if host not in ppp_fingerprints:
                             fp = extract_pppp_fingerprint(plain)
                             if fp:
@@ -332,6 +386,21 @@ def discover_subnet_with_fingerprints(
                         hlp2p_found[address[0]] = uid
 
     all_hosts = sorted(pppp_found | set(hlp2p_found))
+    return all_hosts, hlp2p_found, ppp_fingerprints, ppp_keys
+
+
+def discover_subnet_with_fingerprints(
+    cidr: str, timeout: float = 1.5
+) -> tuple[list[str], dict[str, str], dict[str, str]]:
+    """Unicast-probe an IPv4 subnet (up to /24) for PPPP (32108) and HLP2P (65530).
+
+    Returns `(sorted_all_hosts, hlp2p_uids_by_host, ppp_fingerprints_by_host)`.
+    If a host sends multiple differing PPPP ``f1 41`` replies during one scan,
+    the first-seen fingerprint is kept.
+    """
+    all_hosts, hlp2p_found, ppp_fingerprints, _ppp_keys = discover_subnet_with_details(
+        cidr, timeout=timeout
+    )
     return all_hosts, hlp2p_found, ppp_fingerprints
 
 

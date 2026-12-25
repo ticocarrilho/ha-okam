@@ -65,6 +65,43 @@ owner_password = AES_128_CBC_decrypt(
 
 - If `security` is empty (or fails hex/AES/UTF-8 decryption), fall back to the record's `password` field; records with no usable `owner_password` or empty `uid` are skipped.
 
+### 4. Unauthenticated transport classification (`vuid.eye4.cn` + `getInitstring`)
+
+> **Status:** Implementation behavior; **pending live BW4 verification** (not promoted to `cgi-reference.md`). Whether all `DAS-` clusters share identical `HLP2P` UDP `65530` wire framing and encryption beyond the live-verified `10.201.120.54` unit is also unresolved / unverified live.
+
+After `/PC/device/show` succeeds and records are aggregated, `fetch_cloud_cameras()` enriches records using two unauthenticated Eye4 endpoints (no account password or token is sent; all failures are non-fatal and fall back to existing discovery behavior / default key `vstarcam2019`):
+
+1. **Virtual UID resolution** (only when `uid` matches `^[A-Za-z]+\d{7,}.*[A-Za-z]$`):
+   ```http
+   GET https://vuid.eye4.cn?vuid=<uid>
+   Accept: application/json
+   ```
+   Reads `{"uid": "<transport_uid>"}` when `200` and valid; otherwise keeps the original `uid`.
+2. **Initstring transport classification** (using the first 4 characters `prefix4` of the resolved UID, which must be alphanumeric):
+   ```http
+   POST https://authentication.eye4.cn/getInitstring
+   Content-Type: application/json; charset=utf-8
+   Accept: application/json
+
+   {"uid":["<prefix4>"]}
+   ```
+   Expects a JSON list `[initstring, ...]`. `classify_initstring()` inspects only the format/suffix (never logging the full UID, raw initstring, or encoded IPs):
+   - Starts with `DAS-` -> `hlp2p` (stores `transport_uid` when it matches the `HLP2P` UID pattern; leaves `p2p_key` empty; genericity across all `DAS-` clusters beyond the tested `10.201.120.54` build is unverified live).
+   - `<uppercase_alpha_prefix>:<key>` (non-URL, at least 8 uppercase ASCII letters before the last `:`, ASCII key matching `[A-Za-z0-9._-]{1,64}` with at least one letter) -> `cs2` (stores the suffix after the last `:` as `p2p_key`; leaves `transport_uid` empty).
+   - Contains `-$$` -> `ilnk` (leaves both fields empty).
+   - Empty, malformed, HTTP error, timeout, or unrecognized -> `unknown` (leaves both fields empty; session/discovery defaults to `vstarcam2019`).
+
+Enrichment is bounded within one `fetch_cloud_cameras()` call:
+
+- Both `getInitstring` (by `prefix4`) and `vuid.eye4.cn` (by raw virtual UID) use single-flight deduplication and per-fetch caching across concurrent workers; transport/timeout/parse failures (`OkamCloudError`) mark the host dead rather than caching a negative result.
+- Per-request timeout for both `vuid.eye4.cn` and `authentication.eye4.cn` is capped at `min(timeout, 3.0)` seconds (region summary, token, and device-list calls keep the caller's `timeout`).
+- Concurrency is capped at `max_workers=4` with a shared wall-clock budget (default `7.0` seconds from enrichment start, configurable via `enrichment_budget`). On expiry, unfinished records keep defaults (`p2p_key=""` / `transport_uid=""`) and the executor shuts down without waiting (`wait=False, cancel_futures=True`).
+- The first transport/timeout/parse failure (`OkamCloudError`) for an enrichment host (`vuid.eye4.cn` or `authentication.eye4.cn`) marks that host dead for the remainder of that fetch so subsequent calls to it are skipped immediately (debug log only).
+
+The manual single-IP setup step (`async_step_manual`) also accepts an optional `device_uid` field; when a single IP (not a subnet) and a non-blank valid-length `device_uid` are supplied, it calls `resolve_cloud_transport(device_uid, timeout=min(3.0, ...))` non-fatally before probing. Blank UIDs, subnet entries, and invalid/failed lookups make no blocking change to the offline manual path.
+
+Debug logs emit only `prefix4`, transport class, and CS2 key name (never full UIDs, encoded server lists, or IP addresses). Non-default CS2 `p2p_key` values are persisted as non-secret cluster key names in config entry data (`p2p_key`); absent `p2p_key` defaults to `vstarcam2019`.
+
 ### Response & error semantics
 
 | Step | Response / condition | Per-region handling | Aggregate outcome (`fetch_cloud_cameras`) |
@@ -75,11 +112,12 @@ owner_password = AES_128_CBC_decrypt(
 | 2. `/login/token` | `200` JSON dict with non-empty `token` | Proceeds to `/PC/device/show` for this hit | — |
 | 2. `/login/token` | `401` | Marks `token_auth_error=True`, never retried, continues | Ignored if `>=1` other region succeeds; if 0 succeed -> `OkamCloudAuthError` (takes precedence over device-list `401`) |
 | 2. `/login/token` | **`404`**, other non-`200`, transport/timeout/JSON error, non-dict, or missing `token` | Logged at debug, recorded in `region_errors`, continues (does **not** raise `OkamCloudUserNotFound`) | Ignored if `>=1` other region succeeds; if 0 succeed and no `401` -> `OkamCloudError` |
-| 3. `/PC/device/show` | `200` JSON list (including empty `[]`) | Marks `succeeded=True`, appends records deduped by `(uid.strip(), user_id)` (lowest `dbArea` wins) | Returns aggregated records (ignoring any failed hits) |
+| 3. `/PC/device/show` | `200` JSON list (including empty `[]`) | Marks `succeeded=True`, appends records deduped by `(uid.strip(), user_id)` (lowest `dbArea` wins) | Returns aggregated records (enriched via step 4, ignoring any failed hits) |
 | 3. `/PC/device/show` | `401` | Marks `device_auth_error=True`, continues | Ignored if `>=1` other region succeeds; if 0 succeed (and no token `401`) -> `OkamCloudAuthError` |
 | 3. `/PC/device/show` | Transport/timeout/JSON error, non-`200` (other than `401`), or non-list body | Logged at debug, recorded in `region_errors`, continues | Ignored if `>=1` other region succeeds; if 0 succeed and no `401` -> `OkamCloudError` |
+| 4. `vuid.eye4.cn` + `getInitstring` | Transport/timeout/parse error (`OkamCloudError`), non-`200`, malformed/unrecognized payload, or `7.0` s budget expiry | Non-fatal; `3.0` s/req cap, dead-host skip on `OkamCloudError` (not cached), single-flight cache for HTTP responses | Never fails `fetch_cloud_cameras`; unfinished or unrecognized records keep `p2p_key=""` and `transport_uid=""` |
 
 ## Local verification (post-import)
 
-- **Single-camera import (`keep_app_cloud`):** Home Assistant matches the imported camera record against the selected LAN IP by opening a local `OkamSession` (`Owner` privilege `255`), calling `get_status.cgi`, and reading `WebPwd` from `get_params.cgi`. If `ExUserSwitch != 1`, it calls `enable_rtsp_onvif()` (using the optional RTSP password input, else detected `WebPwd`, else `888888`); if `ExUserSwitch == 1`, it preserves the camera's existing `WebPwd`.
-- **Bulk account import (`cloud_login` / `cloud_match_progress` / `cloud_select`):** Matching is strictly **read-only** first across LAN discovery (`PPPP` + `HLP2P`), any user-entered subnet, and—when non-ignored configured cameras already exist—up to 3 `/24` subnets derived from those entries (ranked by unique plausible IPv4 host count descending with ascending numeric tie-break, skipping Home Assistant's primary `/24` and any duplicate user-entered `/24`, and scanned concurrently with a 1.5 s cap; zero-entry first imports perform no learned-subnet scan). Identity merges follow first-seen precedence (LAN broadcast -> user-entered subnet -> ranked learned subnets). Home Assistant prioritizes direct `HLP2P` `transport_uid` matches (probing `HLP2P` unicast if missing) and falls back to read-only `get_status.cgi` + `get_params.cgi` checks across unclaimed account records for remaining hosts, never calling `enable_rtsp_onvif()` or any `set_*` CGI until the user confirms the checklist. Client-side matching efficiency guards (implementation behavior; multi-camera `PPPP` probe reuse is not yet live-verified): dynamic claimed-UID pruning skips already-claimed records across concurrent hosts, transport-unreachable errors (never auth rejections) cache dead transports per host, `HLP2P` uses per-candidate authenticated sessions, and `PPPP` reuses one unauthenticated probe session per host with deferred `eye4_authentication.cgi` on match (falling back to dedicated authenticated sessions on `result=-2`). Authentication (`get_status.cgi` `result=0`) remains ground truth. After confirmation, only selected cameras with `ExUserSwitch != 1` call `enable_rtsp_onvif()` (using the optional RTSP override, else detected `WebPwd`, else `888888`); cameras with `ExUserSwitch == 1` preserve their existing `WebPwd`. Staged cloud credentials are cleared from flow memory when the flow finishes, fails, or cancels.
+- **Single-camera import (`keep_app_cloud`):** Home Assistant matches the imported camera record against the selected LAN IP by prioritizing records matching any discovered `HLP2P` `transport_uid` (checking both `uid` and cloud-resolved `transport_uid`), trying cloud-resolved `transport_uid` if no LAN `HLP2P` reply was seen, and falling back to classic `PPPP` (using the record's `p2p_key` or discovered key). It opens a local `OkamSession` (`Owner` privilege `255`), calls `get_status.cgi`, and reads `WebPwd` from `get_params.cgi`. If `ExUserSwitch != 1`, it calls `enable_rtsp_onvif()` (using the optional RTSP password input, else detected `WebPwd`, else `888888`); if `ExUserSwitch == 1`, it preserves the camera's existing `WebPwd`.
+- **Bulk account import (`cloud_login` / `cloud_match_progress` / `cloud_select`):** Matching is strictly **read-only** first across LAN discovery (`PPPP` + `HLP2P`), any user-entered subnet, and—when non-ignored configured cameras already exist—up to 3 `/24` subnets derived from those entries (ranked by unique plausible IPv4 host count descending with ascending numeric tie-break, skipping Home Assistant's primary `/24` and any duplicate user-entered `/24`, and scanned concurrently with a 1.5 s cap; zero-entry first imports perform no learned-subnet scan). Identity merges follow first-seen precedence (LAN broadcast -> user-entered subnet -> ranked learned subnets). Home Assistant prioritizes direct `HLP2P` `transport_uid` matches (matching either `uid` or cloud-resolved `transport_uid`, probing `HLP2P` unicast if missing) and falls back to read-only `get_status.cgi` + `get_params.cgi` checks across unclaimed account records for remaining hosts, never calling `enable_rtsp_onvif()` or any `set_*` CGI until the user confirms the checklist. Client-side matching efficiency guards (implementation behavior; multi-camera `PPPP` probe reuse is not yet live-verified): dynamic claimed-UID pruning skips already-claimed records across concurrent hosts, transport-unreachable errors (never auth rejections) cache dead transports per host, `HLP2P` uses per-candidate authenticated sessions, and `PPPP` reuses one unauthenticated probe session per host with deferred `eye4_authentication.cgi` on match (falling back to dedicated authenticated sessions on `result=-2` while preserving any discovered `p2p_key`). Authentication (`get_status.cgi` `result=0`) remains ground truth. After confirmation, only selected cameras with `ExUserSwitch != 1` call `enable_rtsp_onvif()` (using the optional RTSP override, else detected `WebPwd`, else `888888`); cameras with `ExUserSwitch == 1` preserve their existing `WebPwd`. Staged cloud credentials are cleared from flow memory when the flow finishes, fails, or cancels.

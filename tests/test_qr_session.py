@@ -861,7 +861,7 @@ class TestQrViewsAndWizard(unittest.IsolatedAsyncioTestCase):
         with (
             patch.object(self.cf_mod, "build_wifi_qr_payload", side_effect=_fake_payload),
             patch.object(self.cf_mod, "_render_qr_svgs", return_value=("data:x", b"<svg/>")),
-            patch.object(self.cf_mod, "_safe_discover_pppp_with_fingerprints", return_value=([], {})),
+            patch.object(self.cf_mod, "_safe_discover_pppp_with_details", return_value=([], {}, {})),
             patch.object(self.cf_mod, "_safe_discover_hlp2p", return_value={}),
         ):
             res_show = await flow.async_step_qr_experimental(
@@ -966,7 +966,7 @@ class TestQrViewsAndWizard(unittest.IsolatedAsyncioTestCase):
         with (
             patch.object(self.cf_mod, "build_wifi_qr_payload", return_value="{}"),
             patch.object(self.cf_mod, "_render_qr_svgs", return_value=("data:x", b"<svg/>")),
-            patch.object(self.cf_mod, "_safe_discover_pppp_with_fingerprints", return_value=([], {})),
+            patch.object(self.cf_mod, "_safe_discover_pppp_with_details", return_value=([], {}, {})),
             patch.object(self.cf_mod, "_safe_discover_hlp2p", return_value={}),
         ):
             await flow1.async_step_qr_experimental(

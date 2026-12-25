@@ -986,6 +986,7 @@ def _load_init_module():
     disc_mod = types.ModuleType("custom_components.okam_local.okam.discovery")
     disc_mod.discover = MagicMock()
     disc_mod.discover_pppp_with_fingerprints = MagicMock(return_value=([], {}))
+    disc_mod.discover_pppp_with_details = MagicMock(return_value=([], {}, {}))
     disc_mod.discover_hlp2p = MagicMock(return_value={})
     disc_mod.format_pppp_fingerprint_key = lambda fp: f"ppp:{fp.strip().lower()}" if (fp or "").strip() else ""
     disc_mod.merge_discovery = lambda p, h: (sorted(set(p) | set(h)), dict(h))
@@ -1005,6 +1006,9 @@ def _load_init_module():
     )
     nvr_mod = types.ModuleType("custom_components.okam_local.okam.nvr")
     nvr_mod.MAX_OSD_TEXT_LEN = 32
+    cipher_mod = types.ModuleType("custom_components.okam_local.okam.cipher")
+    cipher_mod.DEFAULT_P2P_KEY = "vstarcam2019"
+    cipher_mod.normalize_p2p_key = lambda k: (k or "").strip() or "vstarcam2019"
     session_mod = types.ModuleType("custom_components.okam_local.okam.session")
     session_mod.Credentials = object
     const_mod = stubs["custom_components.okam_local.const"]
@@ -1017,7 +1021,9 @@ def _load_init_module():
     const_mod.DISCOVERY_HOSTS = "hosts"
     const_mod.DISCOVERY_HLP2P_UIDS = "hlp2p_uids"
     const_mod.DISCOVERY_PPP_FINGERPRINTS = "ppp_fingerprints"
+    const_mod.DISCOVERY_PPP_KEYS = "ppp_keys"
     const_mod.CONF_PPP_FINGERPRINT = "ppp_fingerprint"
+    const_mod.CONF_P2P_KEY = "p2p_key"
 
     stubs.update(
         {
@@ -1030,6 +1036,7 @@ def _load_init_module():
             "homeassistant.helpers.discovery_flow": ha_df,
             "homeassistant.helpers.entity_registry": ha_er,
             "custom_components.okam_local.local_detection": local_det_mod,
+            "custom_components.okam_local.okam.cipher": cipher_mod,
             "custom_components.okam_local.okam.discovery": disc_mod,
             "custom_components.okam_local.okam.nvr": nvr_mod,
             "custom_components.okam_local.okam.session": session_mod,

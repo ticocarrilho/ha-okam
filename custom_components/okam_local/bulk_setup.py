@@ -25,6 +25,7 @@ from .const import (
     CONF_LOGIN_TOKEN,
     CONF_NAME,
     CONF_OWNER_PASSWORD,
+    CONF_P2P_KEY,
     CONF_PPP_FINGERPRINT,
     CONF_RTSP_PASSWORD,
     CONF_SIDEBAR_PANEL,
@@ -34,6 +35,7 @@ from .const import (
     DEFAULT_DEVICE_PASSWORD,
     DOMAIN,
 )
+from .okam.cipher import DEFAULT_P2P_KEY, normalize_p2p_key
 from .okam.discovery import format_pppp_fingerprint_key
 from .okam.session import Credentials
 
@@ -173,6 +175,9 @@ class BulkCameraPayload:
         }
         if fp:
             data[CONF_PPP_FINGERPRINT] = fp
+        p2p_key = normalize_p2p_key(self.credentials.p2p_key)
+        if not (self.credentials.transport_uid or "").strip() and p2p_key != DEFAULT_P2P_KEY:
+            data[CONF_P2P_KEY] = p2p_key
         return data
 
 

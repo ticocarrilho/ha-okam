@@ -453,8 +453,8 @@ class TestBackgroundDiscovery(unittest.IsolatedAsyncioTestCase):
         with (
             patch.object(
                 init_mod,
-                "discover_pppp_with_fingerprints",
-                return_value=(["198.51.100.10", "198.51.100.20"], {}),
+                "discover_pppp_with_details",
+                return_value=(["198.51.100.10", "198.51.100.20"], {}, {}),
             ),
             patch.object(
                 init_mod,
@@ -491,8 +491,8 @@ class TestBackgroundDiscovery(unittest.IsolatedAsyncioTestCase):
         with (
             patch.object(
                 init_mod,
-                "discover_pppp_with_fingerprints",
-                return_value=(["198.51.100.1", "198.51.100.10", "198.51.100.11"], {}),
+                "discover_pppp_with_details",
+                return_value=(["198.51.100.1", "198.51.100.10", "198.51.100.11"], {}, {}),
             ),
             patch.object(
                 init_mod,
@@ -510,7 +510,7 @@ class TestBackgroundDiscovery(unittest.IsolatedAsyncioTestCase):
         with (
             patch.object(
                 init_mod,
-                "discover_pppp_with_fingerprints",
+                "discover_pppp_with_details",
                 return_value=(
                     [
                         "198.51.100.1",
@@ -518,6 +518,7 @@ class TestBackgroundDiscovery(unittest.IsolatedAsyncioTestCase):
                         "198.51.100.11",
                         "198.51.100.12",
                     ],
+                    {},
                     {},
                 ),
             ),
@@ -551,7 +552,7 @@ class TestBackgroundDiscovery(unittest.IsolatedAsyncioTestCase):
         with (
             patch.object(
                 init_mod,
-                "discover_pppp_with_fingerprints",
+                "discover_pppp_with_details",
                 side_effect=OSError("no pppp"),
             ),
             patch.object(
@@ -582,8 +583,8 @@ class TestBackgroundDiscovery(unittest.IsolatedAsyncioTestCase):
         with (
             patch.object(
                 init_mod,
-                "discover_pppp_with_fingerprints",
-                return_value=(["198.51.100.10", "198.51.100.11", "198.51.100.40"], {}),
+                "discover_pppp_with_details",
+                return_value=(["198.51.100.10", "198.51.100.11", "198.51.100.40"], {}, {}),
             ),
             patch.object(
                 init_mod,
@@ -795,8 +796,8 @@ class TestConfigFlowPhase1(unittest.IsolatedAsyncioTestCase):
         with (
             patch.object(
                 cf_mod,
-                "_safe_discover_pppp_with_fingerprints",
-                return_value=(["198.51.100.10"], {}),
+                "_safe_discover_pppp_with_details",
+                return_value=(["198.51.100.10"], {}, {}),
             ),
             patch.object(
                 cf_mod,
@@ -829,8 +830,8 @@ class TestConfigFlowPhase1(unittest.IsolatedAsyncioTestCase):
         with (
             patch.object(
                 cf_mod,
-                "_safe_discover_pppp_with_fingerprints",
-                return_value=(["198.51.100.10", "198.51.100.20"], {}),
+                "_safe_discover_pppp_with_details",
+                return_value=(["198.51.100.10", "198.51.100.20"], {}, {}),
             ),
             patch.object(
                 cf_mod,
@@ -860,10 +861,11 @@ class TestConfigFlowPhase1(unittest.IsolatedAsyncioTestCase):
         )
         with patch.object(
             cf_mod,
-            "_safe_discover_subnet_with_fingerprints",
+            "_safe_discover_subnet_with_details",
             return_value=(
                 ["192.168.20.10", "192.168.20.11", "192.168.20.12"],
                 {"192.168.20.11": "VPTN-CFG", "192.168.20.12": "VPTN-NEW"},
+                {},
                 {},
             ),
         ):
@@ -879,8 +881,8 @@ class TestConfigFlowPhase1(unittest.IsolatedAsyncioTestCase):
         # Subnet containing ONLY configured cameras returns subnet_all_configured
         with patch.object(
             cf_mod,
-            "_safe_discover_subnet_with_fingerprints",
-            return_value=(["192.168.20.10"], {}, {}),
+            "_safe_discover_subnet_with_details",
+            return_value=(["192.168.20.10"], {}, {}, {}),
         ):
             res2 = await flow.async_step_manual({"host": "192.168.20.0/24"})
         self.assertEqual(res2["type"], "form")
@@ -973,8 +975,8 @@ class TestConfigFlowPhase1(unittest.IsolatedAsyncioTestCase):
         # Save manual target + rtsp password via adopt_unbound + motion_alerts via local_motion
         with patch.object(
             cf_mod,
-            "_safe_discover_subnet_with_fingerprints",
-            return_value=(["192.168.20.15"], {}, {}),
+            "_safe_discover_subnet_with_details",
+            return_value=(["192.168.20.15"], {}, {}, {}),
         ):
             await flow1.async_step_manual({"host": "192.168.20.0/24"})
 

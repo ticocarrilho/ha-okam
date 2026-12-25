@@ -376,7 +376,7 @@ class TestIntegrationPlumbingAndPersistence(unittest.IsolatedAsyncioTestCase):
         with (
             patch.object(
                 init_mod,
-                "discover_pppp_with_fingerprints",
+                "discover_pppp_with_details",
                 return_value=(
                     [
                         "198.51.100.10",
@@ -394,6 +394,7 @@ class TestIntegrationPlumbingAndPersistence(unittest.IsolatedAsyncioTestCase):
                         "198.51.100.14": FP_SYNTH_B,
                         "198.51.100.15": FP_SYNTH_B,
                     },
+                    {},
                 ),
             ),
             patch.object(init_mod, "discover_hlp2p", return_value={}),
@@ -415,8 +416,8 @@ class TestIntegrationPlumbingAndPersistence(unittest.IsolatedAsyncioTestCase):
         with (
             patch.object(
                 init_mod,
-                "discover_pppp_with_fingerprints",
-                return_value=(["198.51.100.10"], {"198.51.100.10": FP_SYNTH_B}),
+                "discover_pppp_with_details",
+                return_value=(["198.51.100.10"], {"198.51.100.10": FP_SYNTH_B}, {}),
             ),
             patch.object(init_mod, "discover_hlp2p", return_value={}),
             self.assertLogs(init_mod._LOGGER, level="WARNING") as logs,
@@ -462,10 +463,11 @@ class TestIntegrationPlumbingAndPersistence(unittest.IsolatedAsyncioTestCase):
         with (
             patch.object(
                 init_mod,
-                "discover_pppp_with_fingerprints",
+                "discover_pppp_with_details",
                 return_value=(
                     ["198.51.100.10", "198.51.100.99"],
                     {"198.51.100.10": FP_SYNTH_B, "198.51.100.99": FP_SYNTH_A},
+                    {},
                 ),
             ),
             patch.object(init_mod, "discover_hlp2p", return_value={}),
@@ -836,8 +838,8 @@ class TestIntegrationPlumbingAndPersistence(unittest.IsolatedAsyncioTestCase):
         with (
             patch.object(
                 cf_mod,
-                "_safe_discover_pppp_with_fingerprints",
-                return_value=(["198.51.100.10"], {"198.51.100.10": FP_SYNTH_A}),
+                "_safe_discover_pppp_with_details",
+                return_value=(["198.51.100.10"], {"198.51.100.10": FP_SYNTH_A}, {}),
             ),
             patch.object(cf_mod, "_safe_discover_hlp2p", return_value={}),
         ):

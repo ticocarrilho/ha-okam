@@ -97,7 +97,11 @@
         "title": "Enter camera IP or scan subnet",
         "description": "Enter a single camera IP (for example `192.168.1.50`), or a `/24` subnet to scan another VLAN (for example `192.168.20.0/24` or `192.168.20.*`).",
         "data": {
-          "host": "Camera IP or subnet"
+          "host": "Camera IP or subnet",
+          "device_uid": "Device ID (optional, for newer cameras)"
+        },
+        "data_description": {
+          "device_uid": "Leave blank normally. Helps if setup times out on newer models (printed on the camera label or in the app's device info)."
         }
       },
       "adopt_unbound": {

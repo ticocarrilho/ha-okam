@@ -63,6 +63,7 @@ from .const import (
     CONF_LOGIN_TOKEN,
     CONF_NAME,
     CONF_OWNER_PASSWORD,
+    CONF_P2P_KEY,
     CONF_PPP_FINGERPRINT,
     CONF_RTSP_PASSWORD,
     CONF_SIDEBAR_PANEL,
@@ -81,16 +82,19 @@ from .const import (
     DISCOVERY_HLP2P_UIDS,
     DISCOVERY_HOSTS,
     DISCOVERY_PPP_FINGERPRINTS,
+    DISCOVERY_PPP_KEYS,
     DOMAIN,
     FLEET_DISCOVERY_UNIQUE_ID,
 )
 from .okam import adopt as okam_adopt
+from .okam.cipher import DEFAULT_P2P_KEY, normalize_p2p_key
 from .okam.cloud_import import (
     CloudCameraRecord,
     OkamCloudAuthError,
     OkamCloudError,
     OkamCloudUserNotFound,
     fetch_cloud_cameras,
+    resolve_cloud_transport,
 )
 from .okam.commands import (
     WIFI_AUTHTYPE_OPEN,
@@ -102,8 +106,10 @@ from .okam.commands import (
 from .okam.discovery import (
     discover,
     discover_hlp2p,
+    discover_pppp_with_details,
     discover_pppp_with_fingerprints,
     discover_subnet,
+    discover_subnet_with_details,
     discover_subnet_with_fingerprints,
     filter_unconfigured_cameras,
     filter_unconfigured_with_fingerprints,
@@ -144,6 +150,7 @@ DEFAULT_BULK_NAME_PREFIX = "Camera"
 MAX_BULK_PREFIX_CHARS = MAX_NAME_CHARS - 6  # reserve room for " 01" .. " 999"
 BULK_ADOPT_STAGGER_SECONDS = DEFAULT_BULK_STAGGER_SECONDS
 MAX_LEARNED_SUBNETS = 3  # bound extra concurrent unicast scans (~1.5 s) in cloud matching
+_MANUAL_TRANSPORT_RESOLVE_TIMEOUT = 3.0
 
 
 def _limited_text(max_chars: int, *, optional: bool = False) -> Any:
@@ -200,6 +207,16 @@ def _is_valid_ppp_fingerprint(value: str) -> bool:
     if not value:
         return True
     return len(value) == 32 and all(ch in "0123456789abcdef" for ch in value)
+
+
+def _is_valid_p2p_key(value: str) -> bool:
+    """True when empty (default key) or a plausible ASCII CS2/PPPP key name."""
+    if not value:
+        return True
+    return bool(
+        re.fullmatch(r"[A-Za-z0-9._-]{1,64}", value)
+        and any(ch.isalpha() for ch in value)
+    )
 
 
 def _configured_identities(entries: Any) -> tuple[set[str], set[str]]:
@@ -425,6 +442,25 @@ async def _async_discover_merged_with_fingerprints(
     return merge_discovery_with_fingerprints(pppp_hosts, hlp2p_uids, pppp_fps)
 
 
+async def _async_discover_merged_with_details(
+    hass: Any, pppp_timeout: float = 2.0, hlp2p_timeout: float = 1.5
+) -> tuple[list[str], dict[str, str], dict[str, str], dict[str, str]]:
+    """Run PPPP + HLP2P discovery concurrently returning hosts, UIDs, FPs, and PPPP keys."""
+    (pppp_hosts, pppp_fps, pppp_keys), hlp2p_uids = await asyncio.gather(
+        hass.async_add_executor_job(_safe_discover_pppp_with_details, pppp_timeout),
+        hass.async_add_executor_job(_safe_discover_hlp2p, hlp2p_timeout),
+    )
+    merged_hosts, merged_uids, merged_fps = merge_discovery_with_fingerprints(
+        pppp_hosts, hlp2p_uids, pppp_fps
+    )
+    merged_keys = {
+        host: pppp_keys[host]
+        for host in merged_hosts
+        if host not in merged_uids and pppp_keys.get(host)
+    }
+    return merged_hosts, merged_uids, merged_fps, merged_keys
+
+
 def _safe_discover(timeout: float = 2.0) -> list[str]:
     """Run LAN discovery without letting network OSErrors crash the wizard."""
     try:
@@ -445,6 +481,17 @@ def _safe_discover_pppp_with_fingerprints(
         return [], {}
 
 
+def _safe_discover_pppp_with_details(
+    timeout: float = 2.0,
+) -> tuple[list[str], dict[str, str], dict[str, str]]:
+    """Run PPPP LAN discovery returning `(hosts, ppp_fingerprints, ppp_keys)` safely."""
+    try:
+        return discover_pppp_with_details(timeout)
+    except OSError as err:
+        _LOGGER.debug("LAN discovery failed: %s", err)
+        return [], {}, {}
+
+
 def _safe_discover_hlp2p(timeout: float = 2.0) -> dict[str, str]:
     """Run active HLP2P (UDP 65530) LAN discovery without crashing on OSError."""
     try:
@@ -452,6 +499,19 @@ def _safe_discover_hlp2p(timeout: float = 2.0) -> dict[str, str]:
     except OSError as err:
         _LOGGER.debug("HLP2P LAN discovery failed: %s", err)
         return {}
+
+
+def _safe_resolve_cloud_transport(
+    device_uid: str, timeout: float = _MANUAL_TRANSPORT_RESOLVE_TIMEOUT
+) -> tuple[str, str, str]:
+    """Resolve optional manual Device ID non-fatally (never logs the full UID)."""
+    try:
+        return resolve_cloud_transport(device_uid, timeout=min(3.0, timeout))
+    except (OkamError, OSError, ValueError) as err:
+        _LOGGER.debug(
+            "Manual Device ID transport resolve failed: %s", type(err).__name__
+        )
+        return "unknown", "", ""
 
 
 def _safe_discover_subnet(
@@ -474,6 +534,17 @@ def _safe_discover_subnet_with_fingerprints(
     except OSError as err:
         _LOGGER.debug("Subnet discovery failed for %s: %s", cidr, err)
         return [], {}, {}
+
+
+def _safe_discover_subnet_with_details(
+    cidr: str, timeout: float = 1.5
+) -> tuple[list[str], dict[str, str], dict[str, str], dict[str, str]]:
+    """Scan a user-entered IPv4 subnet returning `(hosts, hlp2p_uids, ppp_fps, ppp_keys)`."""
+    try:
+        return discover_subnet_with_details(cidr, timeout=timeout)
+    except OSError as err:
+        _LOGGER.debug("Subnet discovery failed for %s: %s", cidr, err)
+        return [], {}, {}, {}
 
 
 def _is_subnet_input(raw: str) -> bool:
@@ -528,9 +599,13 @@ def _is_auth_rejection(err: Exception) -> bool:
     return bool(re.search(r"\bresult\s*=\s*-\d+", msg))
 
 
-def _probe_factory_state(host: str, transport_uid: str = "") -> tuple[str, str]:
-    """Silently classify a camera: ('unbound'|'owned'|'unreachable'|'timeout', transport_uid)."""
-    factory = okam_adopt.factory_credentials(host)
+def _probe_factory_state_with_key(
+    host: str,
+    transport_uid: str = "",
+    p2p_key: str = DEFAULT_P2P_KEY,
+) -> tuple[str, str, str]:
+    """Classify a camera: ('unbound'|'owned'|'unreachable'|'timeout', transport_uid, p2p_key)."""
+    factory = okam_adopt.factory_credentials(host, p2p_key=p2p_key)
     factory.transport_uid = transport_uid
     params = [
         ("loginuse", "admin"),
@@ -540,36 +615,48 @@ def _probe_factory_state(host: str, transport_uid: str = "") -> tuple[str, str]:
         ("userId", factory.user_id),
     ]
 
-    def _run_probe(creds: Credentials, disc_timeout: float) -> str:
+    latched_key = normalize_p2p_key(p2p_key)
+
+    def _run_probe(creds: Credentials, disc_timeout: float) -> tuple[str, str]:
+        nonlocal latched_key
         with OkamSession(creds, SessionConfig(discovery_timeout=disc_timeout)) as session:
-            return session.request("get_status.cgi", params)
+            latched_key = normalize_p2p_key(getattr(session, "p2p_key", creds.p2p_key))
+            return session.request("get_status.cgi", params), latched_key
 
     try:
-        body = _run_probe(factory, 2.0)
+        body, found_key = _run_probe(factory, 2.0)
     except OkamError as err:
         if _is_auth_rejection(err):
-            return "owned", transport_uid
+            return "owned", transport_uid, "" if transport_uid else latched_key
         # If classic PPPP (32108) did not answer, try HLP2P (V4 / UDP 65530) unicast probe
         if not transport_uid:
             detected_tuid = probe_hlp2p(host, timeout=1.5)
             if detected_tuid:
                 factory.transport_uid = detected_tuid
                 try:
-                    body = _run_probe(factory, 2.5)
+                    body, _found_key = _run_probe(factory, 2.5)
                 except OkamError as err2:
                     if _is_auth_rejection(err2):
-                        return "owned", detected_tuid
-                    return "owned", detected_tuid
+                        return "owned", detected_tuid, ""
+                    return "owned", detected_tuid, ""
                 if "result= 0" in body or "result=0" in body:
-                    return "unbound", detected_tuid
-                return "owned", detected_tuid
+                    return "unbound", detected_tuid, ""
+                return "owned", detected_tuid, ""
         text = str(err).lower()
         if "no discovery response" in text or "timed out" in text or "timeout" in text:
-            return "timeout", ""
-        return "unreachable", ""
+            return "timeout", "", ""
+        return "unreachable", "", ""
     if "result= 0" in body or "result=0" in body:
-        return "unbound", transport_uid
-    return "owned", transport_uid
+        return "unbound", transport_uid, "" if transport_uid else found_key
+    return "owned", transport_uid, "" if transport_uid else found_key
+
+
+def _probe_factory_state(host: str, transport_uid: str = "") -> tuple[str, str]:
+    """Silently classify a camera: ('unbound'|'owned'|'unreachable'|'timeout', transport_uid)."""
+    state, detected_tuid, _detected_key = _probe_factory_state_with_key(
+        host, transport_uid
+    )
+    return state, detected_tuid
 
 
 def _is_transport_unreachable_error(err: Exception) -> bool:
@@ -668,6 +755,7 @@ class _StagedCloudCamera:
     live_vuid: str = ""
     detected_rtsp_password: str = field(default="", repr=False)
     ppp_fingerprint: str = ""
+    p2p_key: str = ""
 
 
 def _dedupe_unmatched_cloud_nicknames(
@@ -700,6 +788,14 @@ def _uid_matches_transport_uid(cloud_uid: str, transport_uid: str) -> bool:
     return c_parsed is not None and c_parsed == t_parsed
 
 
+def _record_matches_transport_uid(cam: CloudCameraRecord, transport_uid: str) -> bool:
+    """True when a cloud record's UID or resolved transport_uid matches transport_uid."""
+    return _uid_matches_transport_uid(cam.uid, transport_uid) or (
+        bool(cam.transport_uid)
+        and _uid_matches_transport_uid(cam.transport_uid, transport_uid)
+    )
+
+
 def _prioritize_cloud_candidates(
     candidates: list[CloudCameraRecord],
     transport_uid: str,
@@ -711,8 +807,8 @@ def _prioritize_cloud_candidates(
     tuid = (transport_uid or "").strip()
     if not tuid:
         return list(candidates)
-    direct = [c for c in candidates if _uid_matches_transport_uid(c.uid, tuid)]
-    others = [c for c in candidates if not _uid_matches_transport_uid(c.uid, tuid)]
+    direct = [c for c in candidates if _record_matches_transport_uid(c, tuid)]
+    others = [c for c in candidates if not _record_matches_transport_uid(c, tuid)]
     return direct + others
 
 
@@ -720,6 +816,7 @@ def _cloud_candidate_creds(
     host: str,
     cam: CloudCameraRecord,
     transport_uid: str,
+    p2p_key: str = "",
 ) -> Credentials:
     """Build per-candidate Credentials for read-only cloud matching."""
     return Credentials(
@@ -730,10 +827,15 @@ def _cloud_candidate_creds(
         device_password=DEFAULT_DEVICE_PASSWORD,
         vuid=cam.uid,
         transport_uid=transport_uid,
+        p2p_key=normalize_p2p_key(cam.p2p_key or p2p_key),
     )
 
 
-def _open_cloud_probe_session(host: str, transport_uid: str = "") -> OkamSession:
+def _open_cloud_probe_session(
+    host: str,
+    transport_uid: str = "",
+    p2p_key: str = DEFAULT_P2P_KEY,
+) -> OkamSession:
     """Open an unauthenticated probe OkamSession (skips eye4_authentication at open)."""
     creds = Credentials(
         host=host,
@@ -743,6 +845,7 @@ def _open_cloud_probe_session(host: str, transport_uid: str = "") -> OkamSession
         device_password=DEFAULT_DEVICE_PASSWORD,
         vuid="",
         transport_uid=transport_uid,
+        p2p_key=normalize_p2p_key(p2p_key),
     )
     session = OkamSession(
         creds,
@@ -762,7 +865,8 @@ def _probe_cloud_candidate_on_session(
     Per-candidate credentials are sent via OkamClient._base(); eye4_authentication.cgi
     and get_params.cgi are deferred until get_status returns result==0.
     """
-    creds = _cloud_candidate_creds(host, cam, transport_uid)
+    session_key = normalize_p2p_key(getattr(session, "p2p_key", DEFAULT_P2P_KEY))
+    creds = _cloud_candidate_creds(host, cam, transport_uid, p2p_key=session_key)
     client = OkamClient(creds)
     harvested = _read_status_and_webpwd(
         client, session, cam.uid, authenticate_creds=creds
@@ -780,6 +884,7 @@ def _probe_cloud_candidate_on_session(
         transport_uid=transport_uid,
         live_vuid=live_vuid,
         detected_rtsp_password=detected_rtsp,
+        p2p_key="" if transport_uid else session_key,
     )
 
 
@@ -787,9 +892,10 @@ def _try_cloud_candidate_readonly_or_raise(
     host: str,
     cam: CloudCameraRecord,
     transport_uid: str,
+    p2p_key: str = "",
 ) -> _StagedCloudCamera | None:
     """Authenticate one cloud record on a dedicated session; propagate transport errors."""
-    creds = _cloud_candidate_creds(host, cam, transport_uid)
+    creds = _cloud_candidate_creds(host, cam, transport_uid, p2p_key=p2p_key)
     client = OkamClient(creds)
     with OkamSession(
         creds,
@@ -799,6 +905,7 @@ def _try_cloud_candidate_readonly_or_raise(
         if harvested is None:
             return None
         _status_vars, live_vuid, detected_rtsp = harvested
+        session_key = normalize_p2p_key(getattr(session, "p2p_key", creds.p2p_key))
         return _StagedCloudCamera(
             host=host,
             nickname=_sanitize_cloud_nickname(cam.nickname, cam.uid),
@@ -809,6 +916,7 @@ def _try_cloud_candidate_readonly_or_raise(
             transport_uid=transport_uid,
             live_vuid=live_vuid,
             detected_rtsp_password=detected_rtsp,
+            p2p_key="" if transport_uid else session_key,
         )
 
 
@@ -816,10 +924,13 @@ def _try_cloud_candidate_readonly(
     host: str,
     cam: CloudCameraRecord,
     transport_uid: str,
+    p2p_key: str = "",
 ) -> _StagedCloudCamera | None:
     """Authenticate one cloud record against one LAN host without mutation."""
     try:
-        return _try_cloud_candidate_readonly_or_raise(host, cam, transport_uid)
+        return _try_cloud_candidate_readonly_or_raise(
+            host, cam, transport_uid, p2p_key=p2p_key
+        )
     except (OkamError, OSError):
         return None
 
@@ -841,6 +952,7 @@ async def _async_match_cloud_cameras(
     max_concurrency: int = DEFAULT_CLASSIFY_CONCURRENCY,
     progress_cb: Callable[[int, int], None] | None = None,
     ppp_fingerprints: dict[str, str] | None = None,
+    ppp_keys: dict[str, str] | None = None,
 ) -> tuple[
     list[_StagedCloudCamera],
     list[str],
@@ -927,6 +1039,7 @@ async def _async_match_cloud_cameras(
         if "" in dead:
             return None
         tried = tried_pairs.setdefault(host, set())
+        host_p2p_key = (ppp_keys or {}).get(host, "")
         session: OkamSession | None = None
         use_dedicated = False
 
@@ -952,9 +1065,18 @@ async def _async_match_cloud_cameras(
                     continue
                 if use_dedicated:
                     try:
-                        hit = await hass.async_add_executor_job(
-                            _try_cloud_candidate_readonly_or_raise, host, cam, ""
-                        )
+                        if host_p2p_key and host_p2p_key != DEFAULT_P2P_KEY:
+                            hit = await hass.async_add_executor_job(
+                                _try_cloud_candidate_readonly_or_raise,
+                                host,
+                                cam,
+                                "",
+                                host_p2p_key,
+                            )
+                        else:
+                            hit = await hass.async_add_executor_job(
+                                _try_cloud_candidate_readonly_or_raise, host, cam, ""
+                            )
                     except (OkamError, OSError) as err:
                         if _is_transport_unreachable_error(err):
                             dead.add("")
@@ -964,9 +1086,17 @@ async def _async_match_cloud_cameras(
                 else:
                     if session is None:
                         try:
-                            session = await hass.async_add_executor_job(
-                                _open_cloud_probe_session, host, ""
-                            )
+                            if host_p2p_key and host_p2p_key != DEFAULT_P2P_KEY:
+                                session = await hass.async_add_executor_job(
+                                    _open_cloud_probe_session,
+                                    host,
+                                    "",
+                                    host_p2p_key,
+                                )
+                            else:
+                                session = await hass.async_add_executor_job(
+                                    _open_cloud_probe_session, host, ""
+                                )
                         except (OkamError, OSError) as err:
                             if _is_transport_unreachable_error(err):
                                 dead.add("")
@@ -988,12 +1118,21 @@ async def _async_match_cloud_cameras(
                             await _close_session()
                             use_dedicated = True
                             try:
-                                hit = await hass.async_add_executor_job(
-                                    _try_cloud_candidate_readonly_or_raise,
-                                    host,
-                                    cam,
-                                    "",
-                                )
+                                if host_p2p_key and host_p2p_key != DEFAULT_P2P_KEY:
+                                    hit = await hass.async_add_executor_job(
+                                        _try_cloud_candidate_readonly_or_raise,
+                                        host,
+                                        cam,
+                                        "",
+                                        host_p2p_key,
+                                    )
+                                else:
+                                    hit = await hass.async_add_executor_job(
+                                        _try_cloud_candidate_readonly_or_raise,
+                                        host,
+                                        cam,
+                                        "",
+                                    )
                             except (OkamError, OSError) as fallback_err:
                                 if _is_transport_unreachable_error(fallback_err):
                                     dead.add("")
@@ -1013,9 +1152,17 @@ async def _async_match_cloud_cameras(
                             # reopen once and retry this candidate before giving up.
                             await _close_session()
                             try:
-                                session = await hass.async_add_executor_job(
-                                    _open_cloud_probe_session, host, ""
-                                )
+                                if host_p2p_key and host_p2p_key != DEFAULT_P2P_KEY:
+                                    session = await hass.async_add_executor_job(
+                                        _open_cloud_probe_session,
+                                        host,
+                                        "",
+                                        host_p2p_key,
+                                    )
+                                else:
+                                    session = await hass.async_add_executor_job(
+                                        _open_cloud_probe_session, host, ""
+                                    )
                             except (OkamError, OSError) as reopen_err:
                                 if _is_transport_unreachable_error(reopen_err):
                                     dead.add("")
@@ -1037,12 +1184,21 @@ async def _async_match_cloud_cameras(
                                     await _close_session()
                                     use_dedicated = True
                                     try:
-                                        hit = await hass.async_add_executor_job(
-                                            _try_cloud_candidate_readonly_or_raise,
-                                            host,
-                                            cam,
-                                            "",
-                                        )
+                                        if host_p2p_key and host_p2p_key != DEFAULT_P2P_KEY:
+                                            hit = await hass.async_add_executor_job(
+                                                _try_cloud_candidate_readonly_or_raise,
+                                                host,
+                                                cam,
+                                                "",
+                                                host_p2p_key,
+                                            )
+                                        else:
+                                            hit = await hass.async_add_executor_job(
+                                                _try_cloud_candidate_readonly_or_raise,
+                                                host,
+                                                cam,
+                                                "",
+                                            )
                                     except (OkamError, OSError) as fb_err:
                                         if _is_transport_unreachable_error(fb_err):
                                             dead.add("")
@@ -1078,7 +1234,7 @@ async def _async_match_cloud_cameras(
                     tuid = await hass.async_add_executor_job(_safe_probe_hlp2p, host, 1.5)
                 if tuid:
                     direct = [
-                        c for c in candidates if _uid_matches_transport_uid(c.uid, tuid)
+                        c for c in candidates if _record_matches_transport_uid(c, tuid)
                     ]
                     hit = await _try_hlp2p_candidates(host, tuid, direct)
                     if hit is not None:
@@ -1195,6 +1351,7 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         self._discovered: list[str] = []
         self._hlp2p_uids: dict[str, str] = {}
         self._ppp_fingerprints: dict[str, str] = {}
+        self._ppp_keys: dict[str, str] = {}
         self._discovery_done: bool = False
         self._selected_host: str | None = None
         self._state: str = "unbound"
@@ -1315,6 +1472,7 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             raw_hosts = list(discovery_info.get(DISCOVERY_HOSTS) or [])
             raw_uids = dict(discovery_info.get(DISCOVERY_HLP2P_UIDS) or {})
             raw_fps = dict(discovery_info.get(DISCOVERY_PPP_FINGERPRINTS) or {})
+            raw_keys = dict(discovery_info.get(DISCOVERY_PPP_KEYS) or {})
             filtered_hosts, filtered_uids, filtered_fps = (
                 self._filter_discovered_with_fingerprints(
                     raw_hosts, raw_uids, raw_fps
@@ -1330,6 +1488,13 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             self._discovered = filtered_hosts
             self._hlp2p_uids = filtered_uids
             self._ppp_fingerprints = filtered_fps
+            self._ppp_keys = {
+                h: str(k).strip()
+                for h, k in raw_keys.items()
+                if h in filtered_hosts
+                and h not in filtered_uids
+                and _is_valid_p2p_key(str(k).strip())
+            }
             self._discovery_done = True
             count = len(filtered_hosts)
             self.context["title_placeholders"] = {
@@ -1344,12 +1509,16 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             if tuid
             else (discovery_info.get(CONF_PPP_FINGERPRINT) or "").strip().lower()
         )
+        p2p_key = "" if tuid else str(discovery_info.get(CONF_P2P_KEY) or "").strip()
         ppp_fp_key = format_pppp_fingerprint_key(ppp_fp)
         flow_uid = tuid or ppp_fp_key or host
         if tuid:
             self._hlp2p_uids[host] = tuid
-        elif ppp_fp:
-            self._ppp_fingerprints[host] = ppp_fp
+        else:
+            if ppp_fp:
+                self._ppp_fingerprints[host] = ppp_fp
+            if p2p_key and _is_valid_p2p_key(p2p_key):
+                self._ppp_keys[host] = p2p_key
         # Set temporary unique_id=transport_uid (or namespaced ppp:<fp>, or host)
         # so HA remembers "Ignore" clicks; async_step_finish updates unique_id to vuid.
         await self.async_set_unique_id(flow_uid)
@@ -1415,9 +1584,19 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     async def _async_probe_and_route(self, host: str) -> FlowResult | None:
         """Probe host and route to adopt_unbound or owned_choice; None if unreachable."""
         known_tuid = self._hlp2p_uids.get(host, "")
-        self._state, detected_tuid = await self.hass.async_add_executor_job(
-            _probe_factory_state, host, known_tuid
-        )
+        known_key = "" if known_tuid else self._ppp_keys.get(host, "")
+        if known_key and known_key != DEFAULT_P2P_KEY:
+            self._state, detected_tuid, detected_key = (
+                await self.hass.async_add_executor_job(
+                    _probe_factory_state_with_key, host, known_tuid, known_key
+                )
+            )
+            if detected_key and not detected_tuid:
+                self._ppp_keys[host] = detected_key
+        else:
+            self._state, detected_tuid = await self.hass.async_add_executor_job(
+                _probe_factory_state, host, known_tuid
+            )
         if detected_tuid:
             self._hlp2p_uids[host] = detected_tuid
         if self._state == "unbound":
@@ -1464,9 +1643,12 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 "camera_timeout" if self._state == "timeout" else "cannot_connect"
             )
         if not self._discovery_done:
-            self._discovered, self._hlp2p_uids, self._ppp_fingerprints = (
-                await _async_discover_merged_with_fingerprints(self.hass, 2.0, 1.5)
-            )
+            (
+                self._discovered,
+                self._hlp2p_uids,
+                self._ppp_fingerprints,
+                self._ppp_keys,
+            ) = await _async_discover_merged_with_details(self.hass, 2.0, 1.5)
             self._discovery_done = True
         entries = list(self._async_current_entries())
         observed_fps = dict(self._ppp_fingerprints)
@@ -1503,9 +1685,12 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     async def async_step_manual(self, user_input: dict[str, Any] | None = None) -> FlowResult:
         errors: dict[str, str] = {}
         default_target = _get_session_defaults(self.hass).get("manual_target", "")
+        default_device_uid = ""
         if user_input is not None:
             raw_host = user_input[CONF_HOST].strip()
+            raw_device_uid = str(user_input.get("device_uid") or "").strip()
             default_target = raw_host
+            default_device_uid = raw_device_uid
             if _is_subnet_input(raw_host):
                 try:
                     parse_subnet_cidr(raw_host)
@@ -1521,8 +1706,9 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                         found_hosts,
                         found_hlp2p,
                         found_fps,
+                        found_keys,
                     ) = await self.hass.async_add_executor_job(
-                        _safe_discover_subnet_with_fingerprints, raw_host, 1.5
+                        _safe_discover_subnet_with_details, raw_host, 1.5
                     )
                     if not found_hosts:
                         errors["base"] = "no_cameras_in_subnet"
@@ -1570,6 +1756,11 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                                 ppp_fingerprints=merged_fps,
                                 configured_host_fps=configured_host_fps,
                             )
+                            self._ppp_keys = {
+                                h: k
+                                for h, k in {**self._ppp_keys, **found_keys}.items()
+                                if h in self._discovered and h not in self._hlp2p_uids
+                            }
                             self._discovery_done = True
                             return await self.async_step_user()
             else:
@@ -1579,6 +1770,30 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 else:
                     _set_session_default(self.hass, "manual_target", host)
                     self._selected_host = host
+                    if raw_device_uid and _validate_text_length(
+                        raw_device_uid, MAX_ID_CHARS
+                    ):
+                        tclass, p2p_key, transport_uid = (
+                            await self.hass.async_add_executor_job(
+                                _safe_resolve_cloud_transport,
+                                raw_device_uid,
+                                _MANUAL_TRANSPORT_RESOLVE_TIMEOUT,
+                            )
+                        )
+                        if (
+                            tclass == "cs2"
+                            and p2p_key
+                            and _is_valid_p2p_key(p2p_key)
+                        ):
+                            self._ppp_keys[host] = p2p_key
+                            self._hlp2p_uids.pop(host, None)
+                        elif (
+                            tclass == "hlp2p"
+                            and transport_uid
+                            and _validate_text_length(transport_uid, MAX_ID_CHARS)
+                        ):
+                            self._hlp2p_uids[host] = transport_uid
+                            self._ppp_keys.pop(host, None)
                     routed = await self._async_probe_and_route(self._selected_host)
                     if routed is not None:
                         return routed
@@ -1589,7 +1804,10 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             {
                 vol.Required(CONF_HOST, default=default_target): _limited_text(
                     MAX_HOST_CHARS
-                )
+                ),
+                vol.Optional("device_uid", default=default_device_uid): _limited_text(
+                    MAX_ID_CHARS, optional=True
+                ),
             }
         )
         return self.async_show_form(step_id="manual", data_schema=schema, errors=errors)
@@ -1615,6 +1833,11 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             if transport_uid
             else str(user_input.get(CONF_PPP_FINGERPRINT) or "").strip().lower()
         )
+        p2p_key = (
+            ""
+            if transport_uid
+            else str(user_input.get(CONF_P2P_KEY) or "").strip()
+        )
         rtsp_pwd = str(user_input.get(CONF_RTSP_PASSWORD) or DEFAULT_DEVICE_PASSWORD)
         if not host or not name or not owner_pwd:
             return self.async_abort(reason="invalid_input")
@@ -1628,6 +1851,7 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             or not _validate_text_length(vuid, MAX_ID_CHARS, allow_empty=True)
             or not _validate_text_length(transport_uid, MAX_ID_CHARS, allow_empty=True)
             or not _is_valid_ppp_fingerprint(ppp_fp)
+            or not _is_valid_p2p_key(p2p_key)
             or not _validate_text_length(rtsp_pwd, MAX_PASSWORD_CHARS, allow_empty=True)
         ):
             return self.async_abort(reason="invalid_input")
@@ -1675,6 +1899,8 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         }
         if ppp_fp:
             data[CONF_PPP_FINGERPRINT] = ppp_fp
+        if p2p_key and p2p_key != DEFAULT_P2P_KEY and _is_valid_p2p_key(p2p_key):
+            data[CONF_P2P_KEY] = p2p_key
         options: dict[str, Any] = {}
         if user_id:
             options[CONF_LOCAL_DETECTION] = bool(
@@ -1689,9 +1915,12 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     ) -> FlowResult:
         """Scan both transports if needed and classify unconfigured hosts."""
         if not self._discovery_done:
-            self._discovered, self._hlp2p_uids, self._ppp_fingerprints = (
-                await _async_discover_merged_with_fingerprints(self.hass, 2.0, 1.5)
-            )
+            (
+                self._discovered,
+                self._hlp2p_uids,
+                self._ppp_fingerprints,
+                self._ppp_keys,
+            ) = await _async_discover_merged_with_details(self.hass, 2.0, 1.5)
             self._discovery_done = True
         entries = list(self._async_current_entries())
         observed_fps = dict(self._ppp_fingerprints)
@@ -1911,18 +2140,32 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 or (known_fp_key and known_fp_key in configured_uids)
             ):
                 raise BulkAlreadyAddedError(host)
+            known_p2p_key = "" if known_tuid else self._ppp_keys.get(host, "")
             user_id = str(secrets.randbelow(900_000_000) + 100_000_000)
             try:
-                result = await self.hass.async_add_executor_job(
-                    okam_adopt.adopt,
-                    host,
-                    user_id,
-                    name,
-                    DEFAULT_AREA,
-                    rtsp_pwd,
-                    None,
-                    known_tuid,
-                )
+                if known_p2p_key and known_p2p_key != DEFAULT_P2P_KEY:
+                    result = await self.hass.async_add_executor_job(
+                        okam_adopt.adopt,
+                        host,
+                        user_id,
+                        name,
+                        DEFAULT_AREA,
+                        rtsp_pwd,
+                        None,
+                        known_tuid,
+                        known_p2p_key,
+                    )
+                else:
+                    result = await self.hass.async_add_executor_job(
+                        okam_adopt.adopt,
+                        host,
+                        user_id,
+                        name,
+                        DEFAULT_AREA,
+                        rtsp_pwd,
+                        None,
+                        known_tuid,
+                    )
             except (OkamError, OSError, RuntimeError) as err:
                 _LOGGER.warning("Bulk adoption failed for %s: %s", host, err)
                 raise BulkPrepareError("could not adopt camera") from err
@@ -2127,22 +2370,24 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             self._cloud_match_progress["fraction"] = frac
 
         try:
-            disc_hosts, disc_uids, disc_fps = (
-                await _async_discover_merged_with_fingerprints(self.hass, 2.0, 1.5)
+            disc_hosts, disc_uids, disc_fps, disc_keys = (
+                await _async_discover_merged_with_details(self.hass, 2.0, 1.5)
             )
             if raw_subnet:
                 (
                     sub_hosts,
                     sub_uids,
                     sub_fps,
+                    sub_keys,
                 ) = await self.hass.async_add_executor_job(
-                    _safe_discover_subnet_with_fingerprints, raw_subnet, 1.5
+                    _safe_discover_subnet_with_details, raw_subnet, 1.5
                 )
                 disc_hosts, disc_uids, disc_fps = merge_discovery_with_fingerprints(
                     list(disc_hosts) + sub_hosts,
                     {**sub_uids, **disc_uids},
                     {**sub_fps, **disc_fps},
                 )
+                disc_keys = {**sub_keys, **disc_keys}
             entries = list(self._async_current_entries())
             ignore_source = getattr(config_entries, "SOURCE_IGNORE", "ignore")
             entry_hosts = [
@@ -2168,14 +2413,14 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     learned_results = await asyncio.gather(
                         *(
                             self.hass.async_add_executor_job(
-                                _safe_discover_subnet_with_fingerprints,
+                                _safe_discover_subnet_with_details,
                                 learned_subnet,
                                 1.5,
                             )
                             for learned_subnet in learned_subnets
                         )
                     )
-                    for l_hosts, l_uids, l_fps in learned_results:
+                    for l_hosts, l_uids, l_fps, l_keys in learned_results:
                         disc_hosts, disc_uids, disc_fps = (
                             merge_discovery_with_fingerprints(
                                 list(disc_hosts) + l_hosts,
@@ -2183,6 +2428,7 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                                 {**l_fps, **disc_fps},
                             )
                         )
+                        disc_keys = {**l_keys, **disc_keys}
             configured_hosts, configured_uids = _configured_identities(entries)
             configured_host_fps = _configured_host_fingerprints(entries)
             unconf_hosts, unconf_uids, unconf_fps = (
@@ -2223,6 +2469,7 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                         max_concurrency=DEFAULT_CLASSIFY_CONCURRENCY,
                         progress_cb=_on_progress,
                         ppp_fingerprints=unconf_fps,
+                        ppp_keys=disc_keys,
                     )
                 )
             extra_matched_uids: set[str] = set()
@@ -2264,6 +2511,7 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             )
             self._hlp2p_uids = {**self._hlp2p_uids, **updated_uids}
             self._ppp_fingerprints = {**self._ppp_fingerprints, **disc_fps}
+            self._ppp_keys = {**self._ppp_keys, **disc_keys}
             self._cloud_matched = filtered_matched
             self._cloud_unmatched_cloud = unmatched_cloud
             self._cloud_unmatched_hosts = unmatched_hosts
@@ -2507,6 +2755,9 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 device_password=DEFAULT_DEVICE_PASSWORD,
                 vuid=staged.live_vuid or staged.cloud_uid,
                 transport_uid=staged.transport_uid,
+                p2p_key=normalize_p2p_key(
+                    staged.p2p_key or self._ppp_keys.get(staged.host, "")
+                ),
             )
             client = OkamClient(creds)
             with OkamSession(
@@ -2717,16 +2968,30 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     errors=errors,
                 )
             try:
-                result = await self.hass.async_add_executor_job(
-                    okam_adopt.adopt,
-                    self._selected_host,
-                    user_id,
-                    user_input[CONF_NAME],
-                    DEFAULT_AREA,
-                    rtsp_pwd,
-                    None,
-                    self._hlp2p_uids.get(self._selected_host or "", ""),
-                )
+                host_key = self._ppp_keys.get(self._selected_host or "", "")
+                if host_key and host_key != DEFAULT_P2P_KEY:
+                    result = await self.hass.async_add_executor_job(
+                        okam_adopt.adopt,
+                        self._selected_host,
+                        user_id,
+                        user_input[CONF_NAME],
+                        DEFAULT_AREA,
+                        rtsp_pwd,
+                        None,
+                        self._hlp2p_uids.get(self._selected_host or "", ""),
+                        host_key,
+                    )
+                else:
+                    result = await self.hass.async_add_executor_job(
+                        okam_adopt.adopt,
+                        self._selected_host,
+                        user_id,
+                        user_input[CONF_NAME],
+                        DEFAULT_AREA,
+                        rtsp_pwd,
+                        None,
+                        self._hlp2p_uids.get(self._selected_host or "", ""),
+                    )
             except (OkamError, RuntimeError) as err:
                 errors["base"] = "adopt_failed"
                 _LOGGER.warning("adoption failed: %s", err)
@@ -2844,6 +3109,9 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                         device_password=DEFAULT_DEVICE_PASSWORD,
                         vuid=cam.uid,
                         transport_uid=transport_uid,
+                        p2p_key=normalize_p2p_key(
+                            cam.p2p_key or self._ppp_keys.get(host, "")
+                        ),
                     )
                     client = OkamClient(creds)
                     try:
@@ -2858,6 +3126,10 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                                 return None
                             status_vars, live_vuid, detected_rtsp = harvested
                             creds.vuid = live_vuid
+                            if not transport_uid:
+                                creds.p2p_key = normalize_p2p_key(
+                                    getattr(session, "p2p_key", creds.p2p_key)
+                                )
                             # Auto-enable RTSP/ONVIF if not yet enabled on the camera
                             if status_vars.get("ExUserSwitch") != "1":
                                 unlock_pwd = desired_rtsp or detected_rtsp or DEFAULT_DEVICE_PASSWORD
@@ -2884,7 +3156,13 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                             hit = _try_candidate(cam, t_uid)
                             if hit is not None:
                                 return hit
-                    # 2. Try classic PPPP (UDP 32108)
+                    # 2. Try cloud-resolved HLP2P transport UID when LAN probe didn't return one
+                    for cam in candidates:
+                        if cam.transport_uid:
+                            hit = _try_candidate(cam, cam.transport_uid)
+                            if hit is not None:
+                                return hit
+                    # 3. Try classic PPPP (UDP 32108)
                     for cam in candidates:
                         hit = _try_candidate(cam, "")
                         if hit is not None:
@@ -2945,11 +3223,14 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 login_token="",
                 device_password=DEFAULT_DEVICE_PASSWORD,
                 transport_uid=self._hlp2p_uids.get(self._selected_host or "", ""),
+                p2p_key=normalize_p2p_key(
+                    self._ppp_keys.get(self._selected_host or "", "")
+                ),
             )
 
             def _check_ex() -> str:
                 with OkamSession(creds, SessionConfig(discovery_timeout=4.0, request_timeout=4.0)) as session:
-                    return session.request(
+                    resp = session.request(
                         "get_status.cgi",
                         [
                             ("loginuse", "admin"),
@@ -2959,6 +3240,11 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                         ],
                         expect="deviceid",
                     )
+                    if not creds.transport_uid:
+                        creds.p2p_key = normalize_p2p_key(
+                            getattr(session, "p2p_key", creds.p2p_key)
+                        )
+                    return resp
 
             try:
                 body = await self.hass.async_add_executor_job(_check_ex)
@@ -2980,11 +3266,26 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         """User performs app -> Delete Device (wifi is kept), then we re-probe."""
         errors: dict[str, str] = {}
         if user_input is not None:
-            state, detected_tuid = await self.hass.async_add_executor_job(
-                _probe_factory_state,
-                self._selected_host or "",
-                self._hlp2p_uids.get(self._selected_host or "", ""),
-            )
+            host = self._selected_host or ""
+            known_tuid = self._hlp2p_uids.get(host, "")
+            known_key = "" if known_tuid else self._ppp_keys.get(host, "")
+            if known_key and known_key != DEFAULT_P2P_KEY:
+                state, detected_tuid, detected_key = (
+                    await self.hass.async_add_executor_job(
+                        _probe_factory_state_with_key,
+                        host,
+                        known_tuid,
+                        known_key,
+                    )
+                )
+                if detected_key and not detected_tuid and host:
+                    self._ppp_keys[host] = detected_key
+            else:
+                state, detected_tuid = await self.hass.async_add_executor_job(
+                    _probe_factory_state,
+                    host,
+                    known_tuid,
+                )
             if detected_tuid and self._selected_host:
                 self._hlp2p_uids[self._selected_host] = detected_tuid
             _LOGGER.info("owned_local re-probe state: %s", state)
@@ -3052,10 +3353,13 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 device_password=DEFAULT_DEVICE_PASSWORD,
                 vuid=user_input[CONF_VUID],
                 transport_uid=self._hlp2p_uids.get(self._selected_host or "", ""),
+                p2p_key=normalize_p2p_key(
+                    self._ppp_keys.get(self._selected_host or "", "")
+                ),
             )
             def _check() -> str:
                 with OkamSession(creds) as session:
-                    return session.request(
+                    resp = session.request(
                         "get_status.cgi",
                         [
                             ("loginuse", "admin"),
@@ -3066,6 +3370,11 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                         ],
                         expect="deviceid",
                     )
+                    if not creds.transport_uid:
+                        creds.p2p_key = normalize_p2p_key(
+                            getattr(session, "p2p_key", creds.p2p_key)
+                        )
+                    return resp
 
             try:
                 body = await self.hass.async_add_executor_job(_check)
@@ -3116,7 +3425,8 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 found_hosts,
                 found_uids,
                 found_fps,
-            ) = await _async_discover_merged_with_fingerprints(self.hass, 3.0, 2.0)
+                found_keys,
+            ) = await _async_discover_merged_with_details(self.hass, 3.0, 2.0)
             entries = list(self._async_current_entries())
             (
                 self._discovered,
@@ -3125,6 +3435,11 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             ) = self._filter_discovered_with_fingerprints(
                 found_hosts, found_uids, found_fps
             )
+            self._ppp_keys = {
+                h: k
+                for h, k in found_keys.items()
+                if h in self._discovered and h not in self._hlp2p_uids
+            }
             _backfill_ppp_fingerprints(self.hass, entries, found_fps)
             self._discovery_done = True
             return await self.async_step_user()
@@ -3230,9 +3545,11 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             return await _async_discover_merged(self.hass, 2.0, 1.5)
 
         async def _scan_with_fps() -> tuple[list[str], dict[str, str], dict[str, str]]:
-            return await _async_discover_merged_with_fingerprints(
+            hosts, uids, fps, keys = await _async_discover_merged_with_details(
                 self.hass, 2.0, 1.5
             )
+            self._ppp_keys.update(keys)
+            return hosts, uids, fps
 
         async def _probe(host: str, known_tuid: str) -> tuple[str, str]:
             return await self.hass.async_add_executor_job(
@@ -3242,18 +3559,32 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         async def _adopt(
             host: str, name: str, known_tuid: str, rtsp_pwd: str
         ) -> BulkCameraPayload:
+            known_p2p_key = "" if known_tuid else self._ppp_keys.get(host, "")
             user_id = str(secrets.randbelow(900_000_000) + 100_000_000)
             try:
-                result = await self.hass.async_add_executor_job(
-                    okam_adopt.adopt,
-                    host,
-                    user_id,
-                    name,
-                    DEFAULT_AREA,
-                    rtsp_pwd,
-                    None,
-                    known_tuid,
-                )
+                if known_p2p_key and known_p2p_key != DEFAULT_P2P_KEY:
+                    result = await self.hass.async_add_executor_job(
+                        okam_adopt.adopt,
+                        host,
+                        user_id,
+                        name,
+                        DEFAULT_AREA,
+                        rtsp_pwd,
+                        None,
+                        known_tuid,
+                        known_p2p_key,
+                    )
+                else:
+                    result = await self.hass.async_add_executor_job(
+                        okam_adopt.adopt,
+                        host,
+                        user_id,
+                        name,
+                        DEFAULT_AREA,
+                        rtsp_pwd,
+                        None,
+                        known_tuid,
+                    )
             except (OkamError, OSError, RuntimeError) as err:
                 _LOGGER.warning("QR pairing adoption failed for %s: %s", host, err)
                 raise BulkPrepareError("could not adopt camera") from err
@@ -3399,6 +3730,14 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             if self._new_creds.transport_uid
             else (self._ppp_fingerprints.get(self._new_creds.host, "") or "").strip().lower()
         )
+        raw_cred_key = (self._new_creds.p2p_key or "").strip()
+        raw_disc_key = (self._ppp_keys.get(self._new_creds.host, "") or "").strip()
+        if self._new_creds.transport_uid:
+            p2p_key = ""
+        elif raw_cred_key and raw_cred_key != DEFAULT_P2P_KEY:
+            p2p_key = raw_cred_key
+        else:
+            p2p_key = normalize_p2p_key(raw_disc_key or raw_cred_key)
         ppp_fp_key = format_pppp_fingerprint_key(ppp_fp)
         uid = vuid or self._new_creds.transport_uid or ppp_fp_key or self._new_creds.host
         data = {
@@ -3414,6 +3753,8 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         }
         if ppp_fp:
             data[CONF_PPP_FINGERPRINT] = ppp_fp
+        if p2p_key and p2p_key != DEFAULT_P2P_KEY and _is_valid_p2p_key(p2p_key):
+            data[CONF_P2P_KEY] = p2p_key
         existing = await self.async_set_unique_id(uid)
         ignore_source = getattr(config_entries, "SOURCE_IGNORE", "ignore")
         if existing is not None and getattr(existing, "source", None) == ignore_source:
@@ -3428,6 +3769,14 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 prev_fp = (existing.data.get(CONF_PPP_FINGERPRINT) or "").strip().lower()
                 if prev_fp:
                     data[CONF_PPP_FINGERPRINT] = prev_fp
+            if (
+                CONF_P2P_KEY not in data
+                and not self._new_creds.transport_uid
+                and self._new_creds.host not in self._ppp_keys
+            ):
+                prev_key = str(existing.data.get(CONF_P2P_KEY) or "").strip()
+                if prev_key and prev_key != DEFAULT_P2P_KEY and _is_valid_p2p_key(prev_key):
+                    data[CONF_P2P_KEY] = prev_key
             # Camera was reset/re-paired: re-enable if disabled, clear stale
             # credential overrides from options, and update creds in place.
             if existing.disabled_by is not None:
@@ -3529,6 +3878,7 @@ def _entry_creds(
         ),
         vuid=entry.data.get(CONF_VUID, ""),
         transport_uid=entry.data.get(CONF_TRANSPORT_UID, ""),
+        p2p_key=normalize_p2p_key(entry.data.get(CONF_P2P_KEY)),
     )
 
 
@@ -3998,6 +4348,7 @@ class OkamOptionsFlow(config_entries.OptionsFlow):
                     ),
                     vuid=self._entry.data.get(CONF_VUID, ""),
                     transport_uid=self._entry.data.get(CONF_TRANSPORT_UID, ""),
+                    p2p_key=normalize_p2p_key(self._entry.data.get(CONF_P2P_KEY)),
                 )
 
                 def _push_rtsp_pwd() -> None:

@@ -731,7 +731,7 @@ class TestValidationAndResilience(unittest.TestCase):
 
         seen_urls: list[str] = []
 
-        def _fake_http(url, *, data=None, timeout=10.0):
+        def _fake_http(url, *, data=None, timeout=10.0, **_kw):
             seen_urls.append(url)
             if "api-2.eye4.cn/user/summary" in url:
                 return 200, {"userid": 12345678, "dbArea": 3}
@@ -751,6 +751,8 @@ class TestValidationAndResilience(unittest.TestCase):
                         "version": "1.0",
                     }
                 ]
+            if "authentication.eye4.cn/getInitstring" in url:
+                return 404, {}
             raise AssertionError(f"unexpected url: {url}")
 
         with patch.object(cloud_import, "_http_json", side_effect=_fake_http):
@@ -1046,6 +1048,8 @@ class TestValidationAndResilience(unittest.TestCase):
                     return _FakeResp(200, [{"uid": "CAM1", "password": "p1"}])
                 if "api-3.eye4.cn" in url:
                     return _FakeResp(200, [{"uid": "CAM3", "password": "p3"}])
+            if "authentication.eye4.cn/getInitstring" in url:
+                raise urllib.error.HTTPError(url, 404, "missing", {}, None)
             raise AssertionError(f"unexpected url: {url}")
 
         with patch("urllib.request.urlopen", side_effect=_collect_all_then_token):

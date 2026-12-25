@@ -215,12 +215,13 @@ Once at least one camera is set up in Home Assistant (no background discovery ru
 - **Deduplication:** already-configured cameras are matched by camera ID and IP address and hidden from discovery cards, the setup picker, and manual subnet scans.
 - **Ignoring cards:** clicking **Ignore** on an individual camera card hides that camera from future discovery cards. Clicking **Ignore** on the combined batch card suppresses **all future batch cards** until you un-ignore it under **Settings -> Devices & services -> Show ignored integrations** (you can still run **Add integration -> O-KAM Local -> Set up multiple ready cameras** manually at any time).
 - **DHCP IP changes on classic `PPPP` cameras:** newer `HLP2P` cameras report their unique transport ID in LAN discovery replies, so Home Assistant still recognizes an already-configured camera if its IP changes. Classic `PPPP` cameras are also deduplicated by a discovery fingerprint saved during setup (older entries backfill automatically when empty once a scan sees them online at their saved IP), though setting a DHCP reservation on your router is still recommended to keep camera IPs stable (and update **Camera IP address** in **Configure** if a camera moves).
+- **Newer camera models:** discovery and setup automatically probe additional camera variants, so newer models that previously timed out during setup may now be found and adopted (probing may take slightly longer when a camera does not answer right away).
 
 ---
 
 ## Cameras on a different subnet, VLAN, or VPN (e.g. Tailscale)
 
-Automatic LAN discovery uses UDP broadcast, which does not cross routers or VLANs. To add a camera on another subnet, choose **Enter IP address or scan subnet** in the setup wizard and enter either the camera's exact IP (for example `192.168.20.50`) or a `/24` subnet to scan it (for example `192.168.20.0/24` or `192.168.20.*`).
+Automatic LAN discovery uses UDP broadcast, which does not cross routers or VLANs. To add a camera on another subnet (or to add a camera by exact IP on your own LAN), choose **Enter IP address or scan subnet** in the setup wizard and enter either the camera's exact IP (for example `192.168.20.50`) or a `/24` subnet to scan it (for example `192.168.20.0/24` or `192.168.20.*`). Leave **Device ID (optional, for newer cameras)** blank normally (keeps manual setup 100% offline); fill it in from the camera label or the app's device info only when entering a single IP and setup times out on a newer model (ignored for `/24` subnet scans).
 
 How the camera's control channel behaves across routers depends on which P2P transport your camera model uses:
 

@@ -99,6 +99,7 @@ def _load_init_module(panel_custom_mod=None, *, include_static_path_config: bool
     disc_mod = types.ModuleType("custom_components.okam_local.okam.discovery")
     disc_mod.discover = MagicMock(return_value=[])
     disc_mod.discover_pppp_with_fingerprints = MagicMock(return_value=([], {}))
+    disc_mod.discover_pppp_with_details = MagicMock(return_value=([], {}, {}))
     disc_mod.discover_hlp2p = MagicMock(return_value={})
     disc_mod.format_pppp_fingerprint_key = lambda fp: f"ppp:{fp.strip().lower()}" if (fp or "").strip() else ""
     disc_mod.merge_discovery = lambda p, h: (sorted(set(p) | set(h)), dict(h))
@@ -118,6 +119,9 @@ def _load_init_module(panel_custom_mod=None, *, include_static_path_config: bool
     )
     nvr_mod = types.ModuleType("custom_components.okam_local.okam.nvr")
     nvr_mod.MAX_OSD_TEXT_LEN = 32
+    cipher_mod = types.ModuleType("custom_components.okam_local.okam.cipher")
+    cipher_mod.DEFAULT_P2P_KEY = "vstarcam2019"
+    cipher_mod.normalize_p2p_key = lambda k: (k or "").strip() or "vstarcam2019"
     sess_mod = types.ModuleType("custom_components.okam_local.okam.session")
     sess_mod.Credentials = object
 
@@ -142,6 +146,7 @@ def _load_init_module(panel_custom_mod=None, *, include_static_path_config: bool
         "custom_components.okam_local.coordinator": coord_mod,
         "custom_components.okam_local.local_detection": ld_mod,
         "custom_components.okam_local.okam": okam_pkg,
+        "custom_components.okam_local.okam.cipher": cipher_mod,
         "custom_components.okam_local.okam.discovery": disc_mod,
         "custom_components.okam_local.okam.nvr": nvr_mod,
         "custom_components.okam_local.okam.session": sess_mod,

@@ -628,7 +628,7 @@ class TestBulkEngineAndFlow(unittest.IsolatedAsyncioTestCase):
         with (
             patch.object(
                 cf_mod,
-                "_safe_discover_pppp_with_fingerprints",
+                "_safe_discover_pppp_with_details",
                 return_value=(
                     [
                         "198.51.100.20",
@@ -636,6 +636,7 @@ class TestBulkEngineAndFlow(unittest.IsolatedAsyncioTestCase):
                         "198.51.100.22",
                         "198.51.100.23",
                     ],
+                    {},
                     {},
                 ),
             ),

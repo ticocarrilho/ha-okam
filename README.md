@@ -72,7 +72,7 @@ control), see the **[Setup guide](docs/setup-guide.md)**.
 | Image rotation (Normal / Flip vertically / Mirror horizontally / Flip & mirror) + Show timestamp on video | ✅ implemented |
 | Dynamic live text overlay (`Text on video` entity + `okam_local.set_osd` service, burns HA sensor text onto video & SD recordings without reboot) | ✅ implemented |
 | Hide status LED + Person tracking, Show person outline & Motion detection switches | ✅ implemented |
-| Multiple camera protocol generations supported automatically (including NAT/cross-subnet friendly newer models) | ✅ implemented |
+| Multiple camera protocol generations supported automatically (including NAT/cross-subnet friendly newer models; additional newer models that timed out during setup may now be found and adopted, with an optional **Device ID** field in manual IP setup — setup probing may take slightly longer on unresponsive hosts) | ✅ implemented |
 | Diagnostic sensors (firmware version, CPU load, memory used, active connections, WiFi network & signal dBm, main/sub stream bitrate & fps; WiFi & stream sensors in owner mode) + pre-sanitized **Download diagnostics** | ✅ implemented |
 | Clock sync button (for WAN-blocked cameras) | ✅ implemented |
 | Diagnostic Restart camera button + disabled-by-default Factory reset & Developer telnet controls | ✅ implemented |
@@ -81,7 +81,7 @@ control), see the **[Setup guide](docs/setup-guide.md)**.
 | Clock date format (Year-month-day / Month-day-year / Day-month-year; owner mode, remembers last HA choice; no camera readback so app changes do not sync) | ✅ implemented |
 | IR light brightness slider (0-100%; owner mode) | ✅ implemented |
 | Bulk local adoption of multiple unbound cameras (batch discovery card or picker option, pre-checked checklist with IP + ID suffix, shared prefix/RTSP/motion/sidebar defaults, per-camera immediate save, and summary report) | 🧪 experimental |
-| Bulk import from O-KAM account (one 1-time login for multiple paired cameras, read-only matching with nickname checklist, optional subnet scan plus auto-scan of up to 3 already-configured camera subnets, shared motion/RTSP/sidebar defaults, per-camera immediate save, and summary report) | 🧪 experimental |
+| Bulk import from O-KAM account (one 1-time login for multiple paired cameras, read-only matching with nickname checklist, optional subnet scan plus auto-scan of up to 3 already-configured camera subnets — enter the subnet on a first import or new VLAN, shared motion/RTSP/sidebar defaults, per-camera immediate save, and summary report) | 🧪 experimental |
 | Reset image settings button (resets brightness, contrast, and saturation to default; hidden by default under **Configuration**; Full Local or Keep app + all controls mode) | 🧪 experimental |
 | Change WiFi network (guided Configure flow with 2.4 GHz notice, different-subnet declaration, reachability confirmation, auto-rediscovery, and manual IP/subnet recovery; Full Local or Keep app + all controls mode, WiFi cameras only) | 🧪 experimental |
 | Person sensitivity (`Level 0` - `Level 3`; owner mode) | 🧪 experimental |

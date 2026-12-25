@@ -11,6 +11,7 @@ CONF_DEVICE_PASSWORD = "device_password"
 CONF_VUID = "vuid"
 CONF_TRANSPORT_UID = "transport_uid"
 CONF_PPP_FINGERPRINT = "ppp_fingerprint"
+CONF_P2P_KEY = "p2p_key"
 CONF_NAME = "name"
 CONF_RTSP_PASSWORD = "rtsp_password"
 CONF_GO2RTC_URL = "go2rtc_url"
@@ -34,6 +35,7 @@ DISCOVERY_FLEET = "fleet"
 DISCOVERY_HOSTS = "hosts"
 DISCOVERY_HLP2P_UIDS = "hlp2p_uids"
 DISCOVERY_PPP_FINGERPRINTS = "ppp_fingerprints"
+DISCOVERY_PPP_KEYS = "ppp_keys"
 
 DEFAULT_LOCAL_DETECTION = False
 DEFAULT_DETECTION_HOLD_SECONDS = 60

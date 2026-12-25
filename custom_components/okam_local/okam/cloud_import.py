@@ -13,6 +13,9 @@ import hashlib
 import http.client
 import json
 import logging
+import re
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -21,6 +24,7 @@ from dataclasses import dataclass
 from cryptography.hazmat.primitives import padding
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
+from .hlp2p import parse_transport_uid
 from .session import OkamError
 
 _API_AREAS = (1, 2, 3, 4, 5)
@@ -29,6 +33,15 @@ _CLIENT_VERSION = "10.0.1"
 _OEM_ID = "VSTC"
 _APP_CRYPTO_SALT = "_+Vstarcam++20200715"
 _DEFAULT_TIMEOUT = 10.0
+_ENRICHMENT_REQUEST_TIMEOUT = 3.0
+_ENRICHMENT_BUDGET_SECONDS = 7.0
+_ENRICHMENT_MAX_WORKERS = 4
+_VUID_RESOLVE_URL = "https://vuid.eye4.cn"
+_INITSTRING_URL = "https://authentication.eye4.cn/getInitstring"
+_VUID_HOST = urllib.parse.urlparse(_VUID_RESOLVE_URL).netloc
+_INITSTRING_HOST = urllib.parse.urlparse(_INITSTRING_URL).netloc
+_VIRTUAL_ID_PATTERN = re.compile(r"^[A-Za-z]+\d{7,}.*[A-Za-z]$")
+_P2P_KEY_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 
 
 class OkamCloudError(OkamError):
@@ -54,6 +67,403 @@ class CloudCameraRecord:
     login_token: str
     model: str = ""
     version: str = ""
+    p2p_key: str = ""
+    transport_uid: str = ""
+
+
+def classify_initstring(initstring: str) -> tuple[str, str]:
+    """Classify an Eye4 getInitstring value into `(transport_class, p2p_key)`.
+
+    Returns:
+    - `("hlp2p", "")` for `DAS-...` initstrings.
+    - `("cs2", "<key>")` for CS2 PPPP `<encoded>:<key>` initstrings.
+    - `("ilnk", "")` for iLnk/XQP2P `-$$` initstrings.
+    - `("unknown", "")` for empty, malformed, or unrecognized values.
+    Never logs or echoes the input value.
+    """
+    if not isinstance(initstring, str):
+        return "unknown", ""
+    value = initstring.strip()
+    if not value or len(value) > 4096:
+        return "unknown", ""
+    if value.startswith("DAS-"):
+        return "hlp2p", ""
+    if "://" in value:
+        return "unknown", ""
+    if "-$$" in value:
+        return "ilnk", ""
+    if ":" in value:
+        prefix, _, key = value.rpartition(":")
+        if (
+            len(prefix) >= 8
+            and prefix.isascii()
+            and prefix.isalpha()
+            and prefix.isupper()
+            and _P2P_KEY_PATTERN.fullmatch(key)
+            and any(ch.isalpha() for ch in key)
+        ):
+            return "cs2", key
+    return "unknown", ""
+
+
+class _EnrichmentState:
+    """Per-fetch cache, deadline, and dead-host state for transport enrichment."""
+
+    def __init__(self, budget: float) -> None:
+        self._lock = threading.Lock()
+        self.deadline = time.monotonic() + budget
+        self._dead_hosts: set[str] = set()
+        self._vuid_cache: dict[str, str] = {}
+        self._vuid_inflight: dict[str, threading.Event] = {}
+        self._initstring_cache: dict[str, tuple[str, str]] = {}
+        self._initstring_inflight: dict[str, threading.Event] = {}
+
+    def remaining(self) -> float | None:
+        rem = self.deadline - time.monotonic()
+        return rem if rem > 0 else None
+
+    def remaining_timeout(self, req_timeout: float) -> float | None:
+        rem = self.remaining()
+        if rem is None:
+            return None
+        return min(req_timeout, rem)
+
+    def is_host_dead(self, host: str) -> bool:
+        with self._lock:
+            return host in self._dead_hosts
+
+    def mark_host_dead(self, host: str) -> None:
+        with self._lock:
+            already = host in self._dead_hosts
+            self._dead_hosts.add(host)
+        if not already:
+            _LOGGER.debug(
+                "Skipping remaining enrichment calls to %s for this fetch after failure",
+                host,
+            )
+
+    def begin_vuid(self, raw_uid: str) -> tuple[bool, str | None, threading.Event | None]:
+        with self._lock:
+            if raw_uid in self._vuid_cache:
+                return False, self._vuid_cache[raw_uid], None
+            if _VUID_HOST in self._dead_hosts:
+                return False, raw_uid, None
+            inflight = self._vuid_inflight.get(raw_uid)
+            if inflight is not None:
+                return False, None, inflight
+            event = threading.Event()
+            self._vuid_inflight[raw_uid] = event
+            return True, None, event
+
+    def finish_vuid(
+        self, raw_uid: str, resolved: str, event: threading.Event, *, cache: bool
+    ) -> None:
+        with self._lock:
+            if cache:
+                self._vuid_cache[raw_uid] = resolved
+            if self._vuid_inflight.get(raw_uid) is event:
+                self._vuid_inflight.pop(raw_uid, None)
+            event.set()
+
+    def get_vuid_cached(self, raw_uid: str) -> str:
+        with self._lock:
+            return self._vuid_cache.get(raw_uid, raw_uid)
+
+    def begin_initstring(
+        self, prefix4: str
+    ) -> tuple[bool, tuple[str, str] | None, threading.Event | None]:
+        with self._lock:
+            if prefix4 in self._initstring_cache:
+                return False, self._initstring_cache[prefix4], None
+            if _INITSTRING_HOST in self._dead_hosts:
+                return False, ("unknown", ""), None
+            inflight = self._initstring_inflight.get(prefix4)
+            if inflight is not None:
+                return False, None, inflight
+            event = threading.Event()
+            self._initstring_inflight[prefix4] = event
+            return True, None, event
+
+    def finish_initstring(
+        self,
+        prefix4: str,
+        result: tuple[str, str],
+        event: threading.Event,
+        *,
+        cache: bool,
+    ) -> None:
+        with self._lock:
+            if cache:
+                self._initstring_cache[prefix4] = result
+            if self._initstring_inflight.get(prefix4) is event:
+                self._initstring_inflight.pop(prefix4, None)
+            event.set()
+
+    def get_initstring_cached(self, prefix4: str) -> tuple[str, str]:
+        with self._lock:
+            return self._initstring_cache.get(prefix4, ("unknown", ""))
+
+
+def _resolve_vuid_unauth(
+    uid: str,
+    *,
+    timeout: float = _DEFAULT_TIMEOUT,
+    state: _EnrichmentState | None = None,
+) -> str:
+    """Resolve a virtual UID via unauthenticated GET vuid.eye4.cn (non-fatal)."""
+    raw = (uid or "").strip()
+    if not raw or _VIRTUAL_ID_PATTERN.fullmatch(raw) is None:
+        return raw
+    prefix = raw[:4]
+    req_timeout = min(timeout, _ENRICHMENT_REQUEST_TIMEOUT)
+    event: threading.Event | None = None
+    if state is not None:
+        is_owner, cached, event = state.begin_vuid(raw)
+        if not is_owner:
+            if cached is not None:
+                if state.is_host_dead(_VUID_HOST) and cached == raw:
+                    _LOGGER.debug(
+                        "Skipping VUID resolve for prefix %s: %s unavailable",
+                        prefix,
+                        _VUID_HOST,
+                    )
+                return cached
+            assert event is not None
+            wait_timeout = state.remaining()
+            if wait_timeout is None or not event.wait(timeout=wait_timeout):
+                return raw
+            return state.get_vuid_cached(raw)
+    resolved_out = raw
+    cache_result = False
+    try:
+        if state is not None:
+            eff_timeout = state.remaining_timeout(req_timeout)
+            if eff_timeout is None:
+                return raw
+            if state.is_host_dead(_VUID_HOST):
+                return raw
+        else:
+            eff_timeout = req_timeout
+        query = urllib.parse.urlencode({"vuid": raw})
+        try:
+            status, data = _http_json(
+                f"{_VUID_RESOLVE_URL}?{query}",
+                timeout=eff_timeout,
+                accept="application/json",
+            )
+        except OkamCloudError as err:
+            if state is not None:
+                state.mark_host_dead(_VUID_HOST)
+            _LOGGER.debug(
+                "VUID resolve failed for prefix %s: %s", prefix, type(err).__name__
+            )
+            return raw
+        if status != 200 or not isinstance(data, dict):
+            _LOGGER.debug("VUID resolve returned HTTP %s for prefix %s", status, prefix)
+            cache_result = True
+            return raw
+        resolved = data.get("uid")
+        if isinstance(resolved, str) and 4 <= len(resolved.strip()) <= 256:
+            resolved_out = resolved.strip()
+            cache_result = True
+            return resolved_out
+        _LOGGER.debug("VUID resolve returned invalid payload for prefix %s", prefix)
+        cache_result = True
+        return raw
+    finally:
+        if state is not None and event is not None:
+            state.finish_vuid(raw, resolved_out, event, cache=cache_result)
+
+
+def _lookup_initstring(
+    prefix4: str,
+    *,
+    timeout: float,
+    state: _EnrichmentState | None = None,
+) -> tuple[str, str]:
+    """Fetch and classify `getInitstring` for a 4-char UID prefix (non-fatal)."""
+    req_timeout = min(timeout, _ENRICHMENT_REQUEST_TIMEOUT)
+    event: threading.Event | None = None
+    if state is not None:
+        is_owner, cached, event = state.begin_initstring(prefix4)
+        if not is_owner:
+            if cached is not None:
+                if state.is_host_dead(_INITSTRING_HOST) and cached == ("unknown", ""):
+                    _LOGGER.debug(
+                        "Skipping getInitstring for prefix %s: %s unavailable",
+                        prefix4,
+                        _INITSTRING_HOST,
+                    )
+                return cached
+            assert event is not None
+            wait_timeout = state.remaining()
+            if wait_timeout is None or not event.wait(timeout=wait_timeout):
+                return "unknown", ""
+            return state.get_initstring_cached(prefix4)
+    result = ("unknown", "")
+    cache_result = False
+    try:
+        if state is not None:
+            eff_timeout = state.remaining_timeout(req_timeout)
+            if eff_timeout is None:
+                return result
+            if state.is_host_dead(_INITSTRING_HOST):
+                return result
+        else:
+            eff_timeout = req_timeout
+        body = json.dumps({"uid": [prefix4]}, separators=(",", ":")).encode("ascii")
+        try:
+            status, data = _http_json(
+                _INITSTRING_URL,
+                data=body,
+                timeout=eff_timeout,
+                content_type="application/json; charset=utf-8",
+                accept="application/json",
+            )
+        except OkamCloudError as err:
+            if state is not None:
+                state.mark_host_dead(_INITSTRING_HOST)
+            _LOGGER.debug(
+                "getInitstring failed for prefix %s: %s", prefix4, type(err).__name__
+            )
+            return result
+        if (
+            status != 200
+            or not isinstance(data, list)
+            or not data
+            or not isinstance(data[0], str)
+        ):
+            _LOGGER.debug(
+                "getInitstring returned unexpected response (HTTP %s) for prefix %s",
+                status,
+                prefix4,
+            )
+            cache_result = True
+            return result
+        tclass, key = classify_initstring(data[0])
+        _LOGGER.debug(
+            "Resolved transport for prefix %s: class=%s key=%s",
+            prefix4,
+            tclass,
+            key or "-",
+        )
+        result = (tclass, key)
+        cache_result = True
+        return result
+    finally:
+        if state is not None and event is not None:
+            state.finish_initstring(prefix4, result, event, cache=cache_result)
+
+
+def _resolve_cloud_transport_with_state(
+    uid: str,
+    *,
+    timeout: float = _DEFAULT_TIMEOUT,
+    state: _EnrichmentState | None = None,
+) -> tuple[str, str, str]:
+    """Resolve `(transport_class, p2p_key, transport_uid)` with optional fetch state."""
+    raw = (uid or "").strip()
+    if len(raw) < 4 or len(raw) > 256:
+        return "unknown", "", ""
+    req_timeout = min(timeout, _ENRICHMENT_REQUEST_TIMEOUT)
+    resolved_uid = _resolve_vuid_unauth(raw, timeout=req_timeout, state=state)
+    prefix4 = resolved_uid[:4]
+    if len(prefix4) != 4 or not prefix4.isalnum():
+        return "unknown", "", ""
+    tclass, key = _lookup_initstring(prefix4, timeout=req_timeout, state=state)
+    if tclass == "hlp2p":
+        tuid = resolved_uid if parse_transport_uid(resolved_uid) is not None else ""
+        return "hlp2p", "", tuid
+    if tclass == "cs2":
+        return "cs2", key, ""
+    return tclass, "", ""
+
+
+def resolve_cloud_transport(
+    uid: str, *, timeout: float = _DEFAULT_TIMEOUT
+) -> tuple[str, str, str]:
+    """Resolve `(transport_class, p2p_key, transport_uid)` unauthenticated.
+
+    Calls `vuid.eye4.cn` when `uid` matches the virtual-ID pattern, then
+    `POST authentication.eye4.cn/getInitstring` with `{"uid": [prefix4]}`.
+    Per-request timeouts are capped at 3.0 seconds. All errors are non-fatal
+    and return `("unknown", "", "")`. Logs only the 4-char prefix, transport
+    class, and CS2 key name (never full UIDs or IPs).
+    """
+    return _resolve_cloud_transport_with_state(uid, timeout=timeout, state=None)
+
+
+def _enrich_cloud_records(
+    records: list[CloudCameraRecord],
+    *,
+    timeout: float,
+    budget: float,
+) -> list[CloudCameraRecord]:
+    """Enrich cloud records concurrently within a bounded wall-clock budget.
+
+    Caches `getInitstring` by `prefix4`, caps each enrichment HTTP call at
+    3.0 seconds, short-circuits dead enrichment hosts for the rest of the
+    fetch, and leaves unfinished records on defaults when `budget` expires.
+    """
+    if not records or budget <= 0:
+        return list(records)
+    req_timeout = min(timeout, _ENRICHMENT_REQUEST_TIMEOUT)
+    state = _EnrichmentState(budget=budget)
+    resolved = list(records)
+    max_workers = min(_ENRICHMENT_MAX_WORKERS, len(records))
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=max_workers)
+    not_done: set[concurrent.futures.Future[tuple[str, str, str]]] = set()
+    try:
+        futures = {
+            executor.submit(
+                _resolve_cloud_transport_with_state,
+                rec.uid,
+                timeout=req_timeout,
+                state=state,
+            ): idx
+            for idx, rec in enumerate(records)
+        }
+        wait_timeout = max(0.0, state.remaining() or 0.0)
+        done, not_done = concurrent.futures.wait(futures.keys(), timeout=wait_timeout)
+        for fut in done:
+            if fut.cancelled() or fut.exception() is not None:
+                continue
+            idx = futures[fut]
+            rec = records[idx]
+            tclass, p2p_key, transport_uid = fut.result()
+            if tclass == "cs2" and p2p_key:
+                resolved[idx] = CloudCameraRecord(
+                    uid=rec.uid,
+                    nickname=rec.nickname,
+                    owner_password=rec.owner_password,
+                    user_id=rec.user_id,
+                    login_token=rec.login_token,
+                    model=rec.model,
+                    version=rec.version,
+                    p2p_key=p2p_key,
+                    transport_uid="",
+                )
+            elif tclass == "hlp2p" and transport_uid:
+                resolved[idx] = CloudCameraRecord(
+                    uid=rec.uid,
+                    nickname=rec.nickname,
+                    owner_password=rec.owner_password,
+                    user_id=rec.user_id,
+                    login_token=rec.login_token,
+                    model=rec.model,
+                    version=rec.version,
+                    p2p_key="",
+                    transport_uid=transport_uid,
+                )
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
+    if not_done:
+        _LOGGER.debug(
+            "Cloud transport enrichment budget expired with %d/%d record(s) left on defaults",
+            len(not_done),
+            len(records),
+        )
+    return resolved
 
 
 def derive_owner_password(security_hex: str, double_check: str) -> str:
@@ -74,10 +484,14 @@ def _http_json(
     *,
     data: bytes | None = None,
     timeout: float = _DEFAULT_TIMEOUT,
+    content_type: str | None = None,
+    accept: str | None = None,
 ) -> tuple[int, object]:
     headers = {"client_version": _CLIENT_VERSION}
+    if accept is not None:
+        headers["Accept"] = accept
     if data is not None:
-        headers["Content-Type"] = "application/x-www-form-urlencoded"
+        headers["Content-Type"] = content_type or "application/x-www-form-urlencoded"
     req = urllib.request.Request(url, data=data, headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -193,6 +607,7 @@ def fetch_cloud_cameras(
     account_password: str,
     *,
     timeout: float = _DEFAULT_TIMEOUT,
+    enrichment_budget: float = _ENRICHMENT_BUDGET_SECONDS,
 ) -> list[CloudCameraRecord]:
     """One-time login to Eye4 WebViewer API to extract local camera credentials.
 
@@ -317,7 +732,9 @@ def fetch_cloud_cameras(
             )
 
     if succeeded:
-        return out
+        return _enrich_cloud_records(
+            out, timeout=timeout, budget=enrichment_budget
+        )
     if token_auth_error:
         raise OkamCloudAuthError("Invalid O-KAM account password (or temporary auth lockout)")
     if device_auth_error:

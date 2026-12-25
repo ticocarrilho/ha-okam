@@ -21,6 +21,7 @@ import json
 import secrets
 from dataclasses import dataclass
 
+from .cipher import DEFAULT_P2P_KEY
 from .commands import OkamClient
 from .session import Credentials, OkamError, OkamSession, SessionConfig
 
@@ -42,7 +43,10 @@ class AdoptionResult:
 
 
 def factory_credentials(
-    host: str, user_id: str = "0", transport_uid: str = ""
+    host: str,
+    user_id: str = "0",
+    transport_uid: str = "",
+    p2p_key: str = DEFAULT_P2P_KEY,
 ) -> Credentials:
     """Credentials of an unbound (factory) camera."""
     return Credentials(
@@ -52,6 +56,7 @@ def factory_credentials(
         login_token="",
         device_password="888888",
         transport_uid=transport_uid,
+        p2p_key=p2p_key,
     )
 
 
@@ -63,6 +68,7 @@ def adopt(
     rtsp_password: str = "888888",
     config: SessionConfig | None = None,
     transport_uid: str = "",
+    p2p_key: str = DEFAULT_P2P_KEY,
 ) -> AdoptionResult:
     """Adopt an unbound camera. `user_id` may be any locally-unique numeric id."""
     new_password = _random_owner_password()
@@ -79,7 +85,9 @@ def adopt(
         },
         separators=(",", ":"),
     )
-    factory = factory_credentials(host, user_id, transport_uid=transport_uid)
+    factory = factory_credentials(
+        host, user_id, transport_uid=transport_uid, p2p_key=p2p_key
+    )
     factory_client = OkamClient(factory)
 
     with OkamSession(factory, config) as session:
@@ -108,6 +116,7 @@ def adopt(
         login_token=new_authkey,
         device_password="888888",
         transport_uid=transport_uid,
+        p2p_key=getattr(session, "p2p_key", p2p_key),
     )
     # Verify with the new credentials, harvest vuid, and unlock RTSP + ONVIF.
     # Credentials are already rotated on the camera above, so if post-rotation

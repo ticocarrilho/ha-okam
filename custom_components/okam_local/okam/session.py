@@ -19,7 +19,13 @@ import time
 from dataclasses import dataclass
 from urllib.parse import quote
 
-from .cipher import P2PCipher
+from .cipher import (
+    DEFAULT_P2P_KEY,
+    P2PCipher,
+    build_pppp_key_order,
+    match_pppp_discovery_reply,
+    normalize_p2p_key,
+)
 
 P2P_PORT = 32108
 
@@ -33,6 +39,7 @@ class Credentials:
     device_password: str = "888888"   # pwd field - factory default, do not confuse
     vuid: str = ""
     transport_uid: str = ""      # HLP2P (V4) transport UID (e.g. VPTN-000123); blank = PPPP 32108
+    p2p_key: str = DEFAULT_P2P_KEY  # CS2/PPPP cluster key name (default vstarcam2019)
 
 
 @dataclass
@@ -69,7 +76,8 @@ class OkamSession:
     def __init__(self, credentials: Credentials, config: SessionConfig | None = None):
         self.creds = credentials
         self.config = config or SessionConfig()
-        self.cipher = P2PCipher()
+        self.p2p_key = normalize_p2p_key(credentials.p2p_key)
+        self.cipher = P2PCipher(self.p2p_key)
         self.sock: socket.socket | None = None
         self.peer: tuple[str, int] | None = None
         self._seq = -1
@@ -77,6 +85,11 @@ class OkamSession:
         self._hlp2p = None
 
     # -- low level -----------------------------------------------------------
+
+    def _send_p2p_rdy_ack(self, address: tuple[str, int]) -> None:
+        """Acknowledge CS2 P2pRdy (F1 42) with P2pRdyAck (F1 43 00 00)."""
+        if self.sock is not None:
+            self.sock.sendto(self.cipher.encrypt(b"\xf1\x43\x00\x00"), address)
 
     def __enter__(self) -> "OkamSession":
         self._seen_error_rx.clear()
@@ -89,27 +102,48 @@ class OkamSession:
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.settimeout(0.25)
         try:
-            self.sock.sendto(
-                self.cipher.encrypt(b"\xf1\x30\x00\x00"),
-                (self.creds.host, P2P_PORT),
-            )
-            deadline = time.monotonic() + self.config.discovery_timeout
+            key_order = build_pppp_key_order(self.p2p_key)
+            candidates = [(key, P2PCipher(key)) for key in key_order]
+            probes = [cipher.encrypt(b"\xf1\x30\x00\x00") for _, cipher in candidates]
+            self.sock.sendto(probes[0], (self.creds.host, P2P_PORT))
+            start = time.monotonic()
+            deadline = start + self.config.discovery_timeout
+            fallback_after = start + min(0.5, self.config.discovery_timeout * 0.4)
+            fallback_active = False
             while time.monotonic() < deadline:
                 try:
                     packet, address = self.sock.recvfrom(65535)
                 except TimeoutError:
-                    self.sock.sendto(
-                        self.cipher.encrypt(b"\xf1\x30\x00\x00"),
-                        (self.creds.host, P2P_PORT),
-                    )
+                    if (
+                        not fallback_active
+                        and time.monotonic() >= fallback_after
+                        and len(probes) > 1
+                    ):
+                        fallback_active = True
+                    if fallback_active:
+                        for probe in probes:
+                            self.sock.sendto(probe, (self.creds.host, P2P_PORT))
+                    else:
+                        self.sock.sendto(probes[0], (self.creds.host, P2P_PORT))
                     continue
-                plain = self.cipher.decrypt(packet)
+                active_candidates = candidates if fallback_active else candidates[:1]
+                matched = match_pppp_discovery_reply(packet, active_candidates)
+                if matched is None:
+                    continue
+                matched_key, matched_cipher, plain = matched
+                self.p2p_key = matched_key
+                self.cipher = matched_cipher
                 if plain[:2] == b"\xf1\x41":
                     self.peer = address
                     self.sock.sendto(packet, self.peer)
                     self._authenticate_eye4()
                     return self
-                if plain[:2] in (b"\xf1\x42", b"\xf1\x43"):
+                if plain[:2] == b"\xf1\x42":
+                    self.peer = address
+                    self._send_p2p_rdy_ack(self.peer)
+                    self._authenticate_eye4()
+                    return self
+                if plain[:2] == b"\xf1\x43":
                     self.peer = address
                     self._authenticate_eye4()
                     return self
@@ -258,7 +292,11 @@ class OkamSession:
                 self.peer = address
                 self.sock.sendto(packet, address)  # type: ignore[union-attr]
                 continue
-            if ptype in (b"\xf1\x42", b"\xf1\x43"):
+            if ptype == b"\xf1\x42":
+                self.peer = address
+                self._send_p2p_rdy_ack(address)
+                continue
+            if ptype == b"\xf1\x43":
                 self.peer = address
                 continue
             if ptype == b"\xf1\xd0" and plain[4:6] == b"\xd1\x00":
@@ -304,7 +342,10 @@ class OkamSession:
     def _handle_stale(self, packet: bytes, address) -> bool:
         """Ack whatever arrives during drain; the frame itself is discarded."""
         plain = self.cipher.decrypt(packet)
-        if plain[:2] in (b"\xf1\x42", b"\xf1\x43"):
+        if plain[:2] == b"\xf1\x42":
+            self.peer = address
+            self._send_p2p_rdy_ack(address)
+        elif plain[:2] == b"\xf1\x43":
             self.peer = address
         elif plain[:2] == b"\xf1\xd0" and plain[4:6] == b"\xd1\x00":
             seq_bytes = plain[6:8]

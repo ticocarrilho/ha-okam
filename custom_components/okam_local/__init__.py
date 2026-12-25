@@ -30,6 +30,7 @@ from .const import (
     CONF_LOCAL_DETECTION,
     CONF_LOGIN_TOKEN,
     CONF_OWNER_PASSWORD,
+    CONF_P2P_KEY,
     CONF_PPP_FINGERPRINT,
     CONF_RTSP_PASSWORD,
     CONF_SIDEBAR_PANEL,
@@ -42,15 +43,18 @@ from .const import (
     DISCOVERY_HLP2P_UIDS,
     DISCOVERY_HOSTS,
     DISCOVERY_PPP_FINGERPRINTS,
+    DISCOVERY_PPP_KEYS,
     DOMAIN,
     FLEET_DISCOVERY_THRESHOLD,
     FLEET_DISCOVERY_UNIQUE_ID,
 )
 from .coordinator import OkamCoordinator
 from .local_detection import LocalDetectionManager
+from .okam.cipher import DEFAULT_P2P_KEY, normalize_p2p_key
 from .okam.discovery import (
     discover,
     discover_hlp2p,
+    discover_pppp_with_details,
     discover_pppp_with_fingerprints,
     filter_unconfigured_with_fingerprints,
     format_pppp_fingerprint_key,
@@ -907,6 +911,16 @@ def _safe_discover_pppp_with_fingerprints(
         return [], {}
 
 
+def _safe_discover_pppp_with_details(
+    timeout: float = 2.0,
+) -> tuple[list[str], dict[str, str], dict[str, str]]:
+    try:
+        return discover_pppp_with_details(timeout)
+    except OSError as err:
+        _LOGGER.debug("LAN PPPP discovery scan failed: %s", err)
+        return [], {}, {}
+
+
 def _safe_discover_hlp2p(timeout: float = 2.0) -> dict[str, str]:
     try:
         return discover_hlp2p(timeout)
@@ -917,8 +931,8 @@ def _safe_discover_hlp2p(timeout: float = 2.0) -> dict[str, str]:
 
 async def _async_discover_cameras(hass: HomeAssistant, _now=None) -> None:
     """Run PPPP + HLP2P discovery, filter configured entries, and collapse floods."""
-    (pppp_hosts, pppp_fps), hlp2p_uids = await asyncio.gather(
-        hass.async_add_executor_job(_safe_discover_pppp_with_fingerprints, 2.0),
+    (pppp_hosts, pppp_fps, pppp_keys), hlp2p_uids = await asyncio.gather(
+        hass.async_add_executor_job(_safe_discover_pppp_with_details, 2.0),
         hass.async_add_executor_job(_safe_discover_hlp2p, 2.0),
     )
     merged_hosts, merged_uids, merged_fps = merge_discovery_with_fingerprints(
@@ -938,6 +952,11 @@ async def _async_discover_cameras(hass: HomeAssistant, _now=None) -> None:
     _backfill_ppp_fingerprints(hass, entries, merged_fps)
     if not unknown_hosts:
         return
+    unknown_keys = {
+        host: pppp_keys[host]
+        for host in unknown_hosts
+        if host not in unknown_uids and pppp_keys.get(host)
+    }
     if len(unknown_hosts) >= FLEET_DISCOVERY_THRESHOLD:
         fleet_data = {
             DISCOVERY_FLEET: True,
@@ -946,6 +965,8 @@ async def _async_discover_cameras(hass: HomeAssistant, _now=None) -> None:
         }
         if unknown_fps:
             fleet_data[DISCOVERY_PPP_FINGERPRINTS] = unknown_fps
+        if unknown_keys:
+            fleet_data[DISCOVERY_PPP_KEYS] = unknown_keys
         discovery_flow.async_create_flow(
             hass,
             DOMAIN,
@@ -956,11 +977,14 @@ async def _async_discover_cameras(hass: HomeAssistant, _now=None) -> None:
     for host in unknown_hosts:
         uid = unknown_uids.get(host, "")
         fp = "" if uid else unknown_fps.get(host, "")
+        p2p_key = "" if uid else unknown_keys.get(host, "")
         flow_data = {CONF_HOST: host}
         if uid:
             flow_data[CONF_TRANSPORT_UID] = uid
         elif fp:
             flow_data[CONF_PPP_FINGERPRINT] = fp
+        if p2p_key and p2p_key != DEFAULT_P2P_KEY:
+            flow_data[CONF_P2P_KEY] = p2p_key
         discovery_flow.async_create_flow(
             hass,
             DOMAIN,
@@ -1100,6 +1124,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         device_password=entry.data.get(CONF_DEVICE_PASSWORD, "888888"),
         vuid=entry.data.get(CONF_VUID, ""),
         transport_uid=entry.data.get(CONF_TRANSPORT_UID, ""),
+        p2p_key=normalize_p2p_key(entry.data.get(CONF_P2P_KEY)),
     )
     coordinator = OkamCoordinator(hass, entry, creds)
     async with _get_boot_refresh_semaphore(hass):
@@ -1272,6 +1297,7 @@ async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
         device_password=entry.data.get(CONF_DEVICE_PASSWORD, "888888"),
         vuid=entry.data.get(CONF_VUID, ""),
         transport_uid=entry.data.get(CONF_TRANSPORT_UID, ""),
+        p2p_key=normalize_p2p_key(entry.data.get(CONF_P2P_KEY)),
     )
     coordinator = OkamCoordinator(hass, entry, creds)
     try:
