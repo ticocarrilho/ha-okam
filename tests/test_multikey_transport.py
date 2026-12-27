@@ -536,6 +536,106 @@ class TestCloudInitstringResolution(unittest.TestCase):
         self.assertEqual(cams[1].p2p_key, "")
         self.assertEqual(cams[1].transport_uid, "VPTN000222SYNT")
 
+    def test_cloud_password_candidates_priority_and_fallbacks(self) -> None:
+        from cryptography.hazmat.primitives import padding
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+        from okam.cloud_import import _extract_password_candidates
+
+        def _enc(plain: str, key_str: str) -> str:
+            key = hashlib.md5(f"{key_str}_+Vstarcam++20200715".encode()).digest()
+            padder = padding.PKCS7(128).padder()
+            padded = padder.update(plain.encode()) + padder.finalize()
+            enc = Cipher(algorithms.AES(key), modes.CBC(b"\x00" * 16)).encryptor()
+            return (enc.update(padded) + enc.finalize()).hex()
+
+        # 1) security encrypted with userid when doubleCheck != userid
+        c_uid = _extract_password_candidates(
+            {
+                "security": _enc("UserIdPass1", "999999"),
+                "doubleCheck": "0",
+                "password": "",
+            },
+            "999999",
+        )
+        self.assertEqual(c_uid, ("UserIdPass1",))
+
+        # 2) stale derived security + live item password both ordered
+        c_stale = _extract_password_candidates(
+            {
+                "security": _enc("StalePass1", "111222"),
+                "doubleCheck": "111222",
+                "password": "LiveItemPass2",
+            },
+            "111222",
+        )
+        self.assertEqual(c_stale, ("StalePass1", "LiveItemPass2"))
+
+        # 3) securityPwd prioritized ahead of security and item password
+        c_secpwd = _extract_password_candidates(
+            {
+                "securityPwd": _enc("SecPwdFirst1", "111222"),
+                "security": _enc("SecSecond2", "111222"),
+                "doubleCheck": "111222",
+                "password": "ItemThird3",
+            },
+            "111222",
+        )
+        self.assertEqual(c_secpwd, ("SecPwdFirst1", "SecSecond2", "ItemThird3"))
+
+        # 4) printable non-alnum decrypt kept AFTER alnum decrypts and item password
+        c_nonalnum = _extract_password_candidates(
+            {
+                "securityPwd": _enc("Sym!Pass", "111222"),
+                "security": _enc("AlnumGood1", "111222"),
+                "doubleCheck": "111222",
+                "password": "ItemLive2",
+            },
+            "111222",
+        )
+        self.assertEqual(c_nonalnum, ("AlnumGood1", "ItemLive2", "Sym!Pass"))
+
+        # 5) empty security and empty password -> factory 888888 fallback (no drop)
+        def _fake_urlopen(req, timeout=10.0):
+            parsed = urllib.parse.urlparse(req.full_url)
+            if parsed.path == "/user/summary":
+                if parsed.netloc == "api-1.eye4.cn":
+                    return _FakeHttpResp(200, {"userid": 100, "dbArea": 1})
+                raise urllib.error.HTTPError(req.full_url, 404, "missing", {}, None)
+            if parsed.path == "/login/token":
+                return _FakeHttpResp(200, {"token": "tok_syn"})
+            if parsed.path == "/PC/device/show":
+                return _FakeHttpResp(
+                    200,
+                    [
+                        {
+                            "uid": "VSKM000111SYNT",
+                            "nickname": "EmptyCreds",
+                            "security": "",
+                            "password": "",
+                        },
+                        {
+                            "uid": "VSKM000222SYNT",
+                            "nickname": "DupCreds",
+                            "security": _enc("SamePwd1", "100"),
+                            "doubleCheck": "100",
+                            "password": "SamePwd1",
+                        },
+                    ],
+                )
+            if parsed.path == "/getInitstring":
+                return _FakeHttpResp(200, ["ABCDEFGHIJKLMNOP:vstarcam2018"])
+            raise urllib.error.HTTPError(req.full_url, 404, "missing", {}, None)
+
+        with patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+            cams = fetch_cloud_cameras("user@example.com", "pw")
+        by_nick = {c.nickname: c for c in cams}
+        self.assertEqual(by_nick["EmptyCreds"].owner_password, "888888")
+        self.assertEqual(by_nick["EmptyCreds"].candidate_passwords(), ("888888",))
+        self.assertEqual(by_nick["EmptyCreds"].p2p_key, "vstarcam2018")
+        # 6) dedupe preserves single entry and survives _enrich_cloud_records
+        self.assertEqual(by_nick["DupCreds"].candidate_passwords(), ("SamePwd1",))
+        self.assertEqual(by_nick["DupCreds"].p2p_key, "vstarcam2018")
+
     def test_enrichment_caches_prefix4_and_caps_timeouts(self) -> None:
         counts: dict[str, int] = {}
         timeouts: dict[str, list[float]] = {}

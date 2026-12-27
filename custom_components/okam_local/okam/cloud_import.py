@@ -42,6 +42,8 @@ _VUID_HOST = urllib.parse.urlparse(_VUID_RESOLVE_URL).netloc
 _INITSTRING_HOST = urllib.parse.urlparse(_INITSTRING_URL).netloc
 _VIRTUAL_ID_PATTERN = re.compile(r"^[A-Za-z]+\d{7,}.*[A-Za-z]$")
 _P2P_KEY_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_ALNUM_PASSWORD_RE = re.compile(r"^[A-Za-z0-9]+$")
+_DEFAULT_FACTORY_PASSWORD = "888888"
 
 
 class OkamCloudError(OkamError):
@@ -69,6 +71,13 @@ class CloudCameraRecord:
     version: str = ""
     p2p_key: str = ""
     transport_uid: str = ""
+    password_candidates: tuple[str, ...] = ()
+
+    def candidate_passwords(self) -> tuple[str, ...]:
+        """Ordered deduplicated local owner-password candidates to try."""
+        if self.password_candidates:
+            return self.password_candidates
+        return (self.owner_password,) if self.owner_password else ()
 
 
 def classify_initstring(initstring: str) -> tuple[str, str]:
@@ -442,6 +451,7 @@ def _enrich_cloud_records(
                     version=rec.version,
                     p2p_key=p2p_key,
                     transport_uid="",
+                    password_candidates=rec.password_candidates,
                 )
             elif tclass == "hlp2p" and transport_uid:
                 resolved[idx] = CloudCameraRecord(
@@ -454,6 +464,7 @@ def _enrich_cloud_records(
                     version=rec.version,
                     p2p_key="",
                     transport_uid=transport_uid,
+                    password_candidates=rec.password_candidates,
                 )
     finally:
         executor.shutdown(wait=False, cancel_futures=True)
@@ -477,6 +488,70 @@ def derive_owner_password(security_hex: str, double_check: str) -> str:
     unpadder = padding.PKCS7(128).unpadder()
     plaintext = unpadder.update(padded) + unpadder.finalize()
     return plaintext.decode("utf-8")
+
+
+def _is_printable_ascii_candidate(value: str) -> bool:
+    return bool(value) and len(value) <= 64 and all(0x20 <= ord(ch) <= 0x7E for ch in value)
+
+
+def _append_unique_candidate(target: list[str], value: str) -> None:
+    cleaned = value.strip()
+    if cleaned and cleaned not in target:
+        target.append(cleaned)
+
+
+def _try_decrypt_candidate(blob: str, key: str) -> str | None:
+    try:
+        plain = derive_owner_password(blob, key).strip()
+    except (ValueError, UnicodeDecodeError):
+        return None
+    return plain or None
+
+
+def _extract_password_candidates(item: dict, userid: str) -> tuple[str, ...]:
+    """Return ordered deduplicated local owner-password candidates for a cloud record.
+
+    Follows the O-KAM Pro fallback chain (minus ``encryptionPwd`` / ``decryptOld``,
+    which is deferred pending precise native/Dart derivation confirmation):
+    1. ``securityPwd`` decrypted with ``doubleCheck``, then ``userid`` (alnum preferred).
+    2. ``security`` decrypted with ``doubleCheck``, then ``userid`` (alnum preferred).
+    3. Raw ``password`` when non-empty and not ``"888888"``.
+    4. Any printable ASCII non-alphanumeric decrypted fallbacks (length <= 64).
+    5. ``"888888"`` when ``password == "888888"`` or no other candidate exists.
+
+    Never logs candidate values.
+    """
+    candidates: list[str] = []
+    non_alnum_fallback: list[str] = []
+    double_check = str(item.get("doubleCheck") or "").strip()
+    uid_key = str(userid or "").strip()
+    keys: list[str] = []
+    if double_check:
+        keys.append(double_check)
+    if uid_key and uid_key != double_check:
+        keys.append(uid_key)
+
+    for field_name in ("securityPwd", "security"):
+        blob = str(item.get(field_name) or "").strip()
+        if not blob:
+            continue
+        for key in keys:
+            dec = _try_decrypt_candidate(blob, key)
+            if not dec:
+                continue
+            if _ALNUM_PASSWORD_RE.fullmatch(dec):
+                _append_unique_candidate(candidates, dec)
+            elif _is_printable_ascii_candidate(dec):
+                _append_unique_candidate(non_alnum_fallback, dec)
+
+    raw_password = str(item.get("password") or "").strip()
+    if raw_password and raw_password != _DEFAULT_FACTORY_PASSWORD:
+        _append_unique_candidate(candidates, raw_password)
+    for fallback in non_alnum_fallback:
+        _append_unique_candidate(candidates, fallback)
+    if raw_password == _DEFAULT_FACTORY_PASSWORD or not candidates:
+        _append_unique_candidate(candidates, _DEFAULT_FACTORY_PASSWORD)
+    return tuple(candidates)
 
 
 def _http_json(
@@ -705,29 +780,18 @@ def fetch_cloud_cameras(
             key = (uid, userid)
             if key in seen_keys:
                 continue
-            double_check = str(item.get("doubleCheck") or userid)
-            security = str(item.get("security") or "").strip()
-            fallback_pwd = str(item.get("password") or "").strip()
-            owner_pwd = ""
-            if security:
-                try:
-                    owner_pwd = derive_owner_password(security, double_check)
-                except (ValueError, UnicodeDecodeError):
-                    owner_pwd = fallback_pwd
-            else:
-                owner_pwd = fallback_pwd
-            if not owner_pwd:
-                continue
+            password_candidates = _extract_password_candidates(item, userid)
             seen_keys.add(key)
             out.append(
                 CloudCameraRecord(
                     uid=uid,
                     nickname=str(item.get("nickname") or uid).strip(),
-                    owner_password=owner_pwd,
+                    owner_password=password_candidates[0],
                     user_id=userid,
                     login_token=login_token,
                     model=str(item.get("model") or ""),
                     version=str(item.get("version") or ""),
+                    password_candidates=password_candidates,
                 )
             )
 

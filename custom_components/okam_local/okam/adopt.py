@@ -23,7 +23,7 @@ from dataclasses import dataclass
 
 from .cipher import DEFAULT_P2P_KEY
 from .commands import OkamClient
-from .session import Credentials, OkamError, OkamSession, SessionConfig
+from .session import Credentials, OkamError, OkamSession, SessionConfig, is_ok_result
 
 
 def _random_authkey() -> str:
@@ -128,7 +128,7 @@ def adopt(
         with OkamSession(creds, config) as session:
             client = OkamClient(creds)
             vars_ = client.get_status(session).raw
-            if vars_.get("result") == "0":
+            if is_ok_result(vars_):
                 creds.vuid = vars_.get("realdeviceid", "") or vars_.get("deviceid", "")
                 # unlock local RTSP (10554/10555) and ONVIF (10080) without rebooting
                 client.enable_rtsp_onvif(session, rtsp_password=rtsp_password)

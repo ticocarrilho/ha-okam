@@ -121,7 +121,14 @@ from .okam.discovery import (
 )
 from .okam.hlp2p import parse_transport_uid, probe_hlp2p
 from .okam.qr import build_wifi_qr_payload
-from .okam.session import Credentials, OkamError, OkamSession, SessionConfig, parse_vars
+from .okam.session import (
+    Credentials,
+    OkamError,
+    OkamSession,
+    SessionConfig,
+    is_ok_result,
+    parse_vars,
+)
 from .qr_session import (
     DEFAULT_QR_ADOPT_STAGGER_SECONDS,
     QR_SESSION_TTL_SECONDS,
@@ -697,14 +704,14 @@ def _read_status_and_webpwd(
     *,
     authenticate_creds: Credentials | None = None,
 ) -> tuple[dict[str, str], str, str] | None:
-    """Read get_status (result==0) and best-effort WebPwd from get_params.cgi.
+    """Read get_status (result 0/ok) and best-effort WebPwd from get_params.cgi.
 
     Strictly read-only: never calls enable_rtsp_onvif or any set_* CGI.
     When ``authenticate_creds`` is supplied (reused unauthenticated probe
     session), defers ``eye4_authentication.cgi`` until ``get_status`` succeeds.
     """
     status_vars = client.get_status(session).raw
-    if status_vars.get("result") not in ("0", " 0"):
+    if not is_ok_result(status_vars):
         return None
     live_vuid = (
         status_vars.get("realdeviceid")
@@ -817,11 +824,13 @@ def _cloud_candidate_creds(
     cam: CloudCameraRecord,
     transport_uid: str,
     p2p_key: str = "",
+    *,
+    owner_password: str | None = None,
 ) -> Credentials:
     """Build per-candidate Credentials for read-only cloud matching."""
     return Credentials(
         host=host,
-        owner_password=cam.owner_password,
+        owner_password=cam.owner_password if owner_password is None else owner_password,
         user_id=cam.user_id,
         login_token=cam.login_token,
         device_password=DEFAULT_DEVICE_PASSWORD,
@@ -862,30 +871,47 @@ def _probe_cloud_candidate_on_session(
 ) -> _StagedCloudCamera | None:
     """Probe one cloud candidate on an already-open unauthenticated session.
 
-    Per-candidate credentials are sent via OkamClient._base(); eye4_authentication.cgi
-    and get_params.cgi are deferred until get_status returns result==0.
+    Iterates ``cam.candidate_passwords()`` and sends per-candidate credentials
+    via OkamClient._base(); eye4_authentication.cgi and get_params.cgi are
+    deferred until get_status returns result 0/ok. Auth rejections (result=-1)
+    continue on the same session; result=-2 propagates for dedicated fallback.
     """
     session_key = normalize_p2p_key(getattr(session, "p2p_key", DEFAULT_P2P_KEY))
-    creds = _cloud_candidate_creds(host, cam, transport_uid, p2p_key=session_key)
-    client = OkamClient(creds)
-    harvested = _read_status_and_webpwd(
-        client, session, cam.uid, authenticate_creds=creds
-    )
-    if harvested is None:
-        return None
-    _status_vars, live_vuid, detected_rtsp = harvested
-    return _StagedCloudCamera(
-        host=host,
-        nickname=_sanitize_cloud_nickname(cam.nickname, cam.uid),
-        cloud_uid=cam.uid.strip(),
-        owner_password=cam.owner_password,
-        user_id=cam.user_id,
-        login_token=cam.login_token,
-        transport_uid=transport_uid,
-        live_vuid=live_vuid,
-        detected_rtsp_password=detected_rtsp,
-        p2p_key="" if transport_uid else session_key,
-    )
+    for candidate_pwd in cam.candidate_passwords():
+        creds = _cloud_candidate_creds(
+            host,
+            cam,
+            transport_uid,
+            p2p_key=session_key,
+            owner_password=candidate_pwd,
+        )
+        client = OkamClient(creds)
+        try:
+            harvested = _read_status_and_webpwd(
+                client, session, cam.uid, authenticate_creds=creds
+            )
+        except (OkamError, OSError) as err:
+            if _is_eye4_auth_required_error(err):
+                raise
+            if _is_auth_rejection(err):
+                continue
+            raise
+        if harvested is None:
+            continue
+        _status_vars, live_vuid, detected_rtsp = harvested
+        return _StagedCloudCamera(
+            host=host,
+            nickname=_sanitize_cloud_nickname(cam.nickname, cam.uid),
+            cloud_uid=cam.uid.strip(),
+            owner_password=candidate_pwd,
+            user_id=cam.user_id,
+            login_token=cam.login_token,
+            transport_uid=transport_uid,
+            live_vuid=live_vuid,
+            detected_rtsp_password=detected_rtsp,
+            p2p_key="" if transport_uid else session_key,
+        )
+    return None
 
 
 def _try_cloud_candidate_readonly_or_raise(
@@ -895,29 +921,44 @@ def _try_cloud_candidate_readonly_or_raise(
     p2p_key: str = "",
 ) -> _StagedCloudCamera | None:
     """Authenticate one cloud record on a dedicated session; propagate transport errors."""
-    creds = _cloud_candidate_creds(host, cam, transport_uid, p2p_key=p2p_key)
-    client = OkamClient(creds)
-    with OkamSession(
-        creds,
-        SessionConfig(discovery_timeout=2.5, request_timeout=4.0, retries=1),
-    ) as session:
-        harvested = _read_status_and_webpwd(client, session, cam.uid)
-        if harvested is None:
-            return None
-        _status_vars, live_vuid, detected_rtsp = harvested
-        session_key = normalize_p2p_key(getattr(session, "p2p_key", creds.p2p_key))
-        return _StagedCloudCamera(
-            host=host,
-            nickname=_sanitize_cloud_nickname(cam.nickname, cam.uid),
-            cloud_uid=cam.uid.strip(),
-            owner_password=cam.owner_password,
-            user_id=cam.user_id,
-            login_token=cam.login_token,
-            transport_uid=transport_uid,
-            live_vuid=live_vuid,
-            detected_rtsp_password=detected_rtsp,
-            p2p_key="" if transport_uid else session_key,
+    for candidate_pwd in cam.candidate_passwords():
+        creds = _cloud_candidate_creds(
+            host,
+            cam,
+            transport_uid,
+            p2p_key=p2p_key,
+            owner_password=candidate_pwd,
         )
+        client = OkamClient(creds)
+        try:
+            with OkamSession(
+                creds,
+                SessionConfig(discovery_timeout=2.5, request_timeout=4.0, retries=1),
+            ) as session:
+                harvested = _read_status_and_webpwd(client, session, cam.uid)
+                if harvested is None:
+                    continue
+                _status_vars, live_vuid, detected_rtsp = harvested
+                session_key = normalize_p2p_key(
+                    getattr(session, "p2p_key", creds.p2p_key)
+                )
+                return _StagedCloudCamera(
+                    host=host,
+                    nickname=_sanitize_cloud_nickname(cam.nickname, cam.uid),
+                    cloud_uid=cam.uid.strip(),
+                    owner_password=candidate_pwd,
+                    user_id=cam.user_id,
+                    login_token=cam.login_token,
+                    transport_uid=transport_uid,
+                    live_vuid=live_vuid,
+                    detected_rtsp_password=detected_rtsp,
+                    p2p_key="" if transport_uid else session_key,
+                )
+        except (OkamError, OSError) as err:
+            if _is_auth_rejection(err):
+                continue
+            raise
+    return None
 
 
 def _try_cloud_candidate_readonly(
@@ -974,10 +1015,10 @@ async def _async_match_cloud_cameras(
     - PPPP session reuse: opens at most one unauthenticated OkamSession per
       (host, "") and sends per-candidate credentials via OkamClient._base(),
       deferring eye4_authentication.cgi + get_params.cgi until get_status
-      returns result=0 (falling back to a dedicated session on result=-2).
+      returns result 0/ok (falling back to a dedicated session on result=-2).
       HLP2P keeps per-candidate authenticated sessions.
 
-    Authentication success (get_status result 0) is ground truth; direct
+    Authentication success (get_status result 0/ok) is ground truth; direct
     matches only prioritize probe order. Never calls enable_rtsp_onvif or set_*.
     Optional `progress_cb(done, total)` is invoked as hosts resolve.
     Returns (matched, unmatched_cloud_nicknames, unmatched_hosts, updated_uids).
@@ -997,6 +1038,7 @@ async def _async_match_cloud_cameras(
     updated_uids = dict(hlp2p_uids)
     tried_pairs: dict[str, set[tuple[str, str, str]]] = {}
     dead_transports: dict[str, set[str]] = {}
+    hlp2p_fallback_probed: set[str] = set()
     matched_by_host: dict[str, _StagedCloudCamera] = {}
     claimed_uids: set[str] = set()
 
@@ -1040,6 +1082,9 @@ async def _async_match_cloud_cameras(
             return None
         tried = tried_pairs.setdefault(host, set())
         host_p2p_key = (ppp_keys or {}).get(host, "")
+        initial_p2p_key = host_p2p_key or next(
+            (c.p2p_key for c in pool if c.p2p_key), ""
+        )
         session: OkamSession | None = None
         use_dedicated = False
 
@@ -1086,12 +1131,12 @@ async def _async_match_cloud_cameras(
                 else:
                     if session is None:
                         try:
-                            if host_p2p_key and host_p2p_key != DEFAULT_P2P_KEY:
+                            if initial_p2p_key and initial_p2p_key != DEFAULT_P2P_KEY:
                                 session = await hass.async_add_executor_job(
                                     _open_cloud_probe_session,
                                     host,
                                     "",
-                                    host_p2p_key,
+                                    initial_p2p_key,
                                 )
                             else:
                                 session = await hass.async_add_executor_job(
@@ -1152,12 +1197,12 @@ async def _async_match_cloud_cameras(
                             # reopen once and retry this candidate before giving up.
                             await _close_session()
                             try:
-                                if host_p2p_key and host_p2p_key != DEFAULT_P2P_KEY:
+                                if initial_p2p_key and initial_p2p_key != DEFAULT_P2P_KEY:
                                     session = await hass.async_add_executor_job(
                                         _open_cloud_probe_session,
                                         host,
                                         "",
-                                        host_p2p_key,
+                                        initial_p2p_key,
                                     )
                                 else:
                                     session = await hass.async_add_executor_job(
@@ -1228,9 +1273,10 @@ async def _async_match_cloud_cameras(
 
     async def _pass1(host: str) -> tuple[str, str, _StagedCloudCamera | None]:
         tuid = (updated_uids.get(host) or "").strip()
+        host_p2p_key = (ppp_keys or {}).get(host, "")
         async with sem:
             try:
-                if not tuid:
+                if not tuid and not host_p2p_key:
                     tuid = await hass.async_add_executor_job(_safe_probe_hlp2p, host, 1.5)
                 if tuid:
                     direct = [
@@ -1293,6 +1339,32 @@ async def _async_match_cloud_cameras(
                                 matched_by_host[host] = hit
                             _report_progress(host)
                             return host, hit
+                        # If pass 1 skipped HLP2P because ppp_keys had a latched
+                        # key (e.g., stale key after DHCP IP reuse), fall back to
+                        # unicast HLP2P once after PPPP fails.
+                        if (
+                            not tuid
+                            and (ppp_keys or {}).get(host)
+                            and host not in hlp2p_fallback_probed
+                        ):
+                            hlp2p_fallback_probed.add(host)
+                            fb_tuid = await hass.async_add_executor_job(
+                                _safe_probe_hlp2p, host, 1.5
+                            )
+                            if fb_tuid:
+                                updated_uids[host] = fb_tuid
+                                fb_ordered = _prioritize_cloud_candidates(
+                                    pool, fb_tuid
+                                )
+                                hit = await _try_hlp2p_candidates(
+                                    host, fb_tuid, fb_ordered
+                                )
+                                if hit is not None:
+                                    if hit.cloud_uid not in claimed_uids:
+                                        claimed_uids.add(hit.cloud_uid)
+                                        matched_by_host[host] = hit
+                                    _report_progress(host)
+                                    return host, hit
                     except Exception as err:  # noqa: BLE001 - isolate crashing host
                         _LOGGER.debug("Cloud pass-2 match failed for %s: %s", host, err)
                         _report_progress(host)
@@ -2773,7 +2845,10 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 creds.vuid = live_vuid
                 detected_rtsp = live_rtsp or staged.detected_rtsp_password
                 rtsp_unlocked = True
-                if status_vars.get("ExUserSwitch") != "1":
+                if (
+                    status_vars.get("ExUserSwitch") != "1"
+                    and status_vars.get("support_Plaintext_Pwd") != "0"
+                ):
                     unlock_pwd = (
                         rtsp_override or detected_rtsp or DEFAULT_DEVICE_PASSWORD
                     )
@@ -3098,57 +3173,278 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             if cams is not None:
                 desired_rtsp = user_input.get(CONF_RTSP_PASSWORD, "").strip()
 
+                known_tuid = self._hlp2p_uids.get(host, "")
+                known_p2p_key = self._ppp_keys.get(host, "")
+
+                def _should_enable_rtsp(status_vars: dict[str, str]) -> bool:
+                    return (
+                        status_vars.get("ExUserSwitch") != "1"
+                        and status_vars.get("support_Plaintext_Pwd") != "0"
+                    )
+
+                def _finish_matched(
+                    cam: CloudCameraRecord,
+                    creds: Credentials,
+                    session: OkamSession,
+                    status_vars: dict[str, str],
+                    live_vuid: str,
+                    detected_rtsp: str,
+                    transport_uid: str,
+                ) -> tuple[CloudCameraRecord, Credentials, str]:
+                    creds.vuid = live_vuid
+                    if not transport_uid:
+                        creds.p2p_key = normalize_p2p_key(
+                            getattr(session, "p2p_key", creds.p2p_key)
+                        )
+                    # Auto-enable RTSP/ONVIF only when supported and not yet enabled
+                    if _should_enable_rtsp(status_vars):
+                        unlock_pwd = desired_rtsp or detected_rtsp or DEFAULT_DEVICE_PASSWORD
+                        try:
+                            OkamClient(creds).enable_rtsp_onvif(
+                                session, rtsp_password=unlock_pwd
+                            )
+                            detected_rtsp = unlock_pwd
+                        except OkamError as err:
+                            _LOGGER.warning(
+                                "Auto-enabling RTSP/ONVIF on %s failed: %s", host, err
+                            )
+                    return cam, creds, detected_rtsp
+
                 def _try_candidate(
                     cam: CloudCameraRecord, transport_uid: str
                 ) -> tuple[CloudCameraRecord, Credentials, str] | None:
-                    creds = Credentials(
-                        host=host,
-                        owner_password=cam.owner_password,
-                        user_id=cam.user_id,
-                        login_token=cam.login_token,
-                        device_password=DEFAULT_DEVICE_PASSWORD,
-                        vuid=cam.uid,
-                        transport_uid=transport_uid,
-                        p2p_key=normalize_p2p_key(
-                            cam.p2p_key or self._ppp_keys.get(host, "")
-                        ),
+                    p2p_key = normalize_p2p_key(cam.p2p_key or known_p2p_key)
+                    for candidate_pwd in cam.candidate_passwords():
+                        creds = _cloud_candidate_creds(
+                            host,
+                            cam,
+                            transport_uid,
+                            p2p_key=p2p_key,
+                            owner_password=candidate_pwd,
+                        )
+                        client = OkamClient(creds)
+                        try:
+                            with OkamSession(
+                                creds,
+                                SessionConfig(discovery_timeout=2.5, request_timeout=4.0),
+                            ) as session:
+                                harvested = _read_status_and_webpwd(
+                                    client, session, cam.uid
+                                )
+                                if harvested is None:
+                                    continue
+                                status_vars, live_vuid, detected_rtsp = harvested
+                                return _finish_matched(
+                                    cam,
+                                    creds,
+                                    session,
+                                    status_vars,
+                                    live_vuid,
+                                    detected_rtsp,
+                                    transport_uid,
+                                )
+                        except OkamError as err:
+                            if not _is_auth_rejection(err):
+                                return None
+                    return None
+
+                def _try_pppp_pool(
+                    candidates: list[CloudCameraRecord],
+                ) -> tuple[CloudCameraRecord, Credentials, str] | None:
+                    initial_p2p_key = normalize_p2p_key(
+                        known_p2p_key
+                        or next((c.p2p_key for c in candidates if c.p2p_key), "")
                     )
-                    client = OkamClient(creds)
-                    try:
+                    resolved_p2p_key = known_p2p_key
+                    session: OkamSession | None = None
+                    use_dedicated = False
+
+                    def _close_probe() -> None:
+                        nonlocal session
+                        if session is not None:
+                            closing = session
+                            session = None
+                            try:
+                                closing.__exit__(None, None, None)
+                            except (OkamError, OSError):
+                                pass
+
+                    def _try_dedicated_pwd(
+                        cam: CloudCameraRecord, candidate_pwd: str
+                    ) -> tuple[CloudCameraRecord, Credentials, str] | None:
+                        creds = _cloud_candidate_creds(
+                            host,
+                            cam,
+                            "",
+                            p2p_key=normalize_p2p_key(
+                                resolved_p2p_key or cam.p2p_key or known_p2p_key
+                            ),
+                            owner_password=candidate_pwd,
+                        )
+                        client = OkamClient(creds)
                         with OkamSession(
                             creds,
                             SessionConfig(discovery_timeout=2.5, request_timeout=4.0),
-                        ) as session:
+                        ) as ded_session:
                             harvested = _read_status_and_webpwd(
-                                client, session, cam.uid
+                                client, ded_session, cam.uid
                             )
                             if harvested is None:
                                 return None
                             status_vars, live_vuid, detected_rtsp = harvested
-                            creds.vuid = live_vuid
-                            if not transport_uid:
-                                creds.p2p_key = normalize_p2p_key(
-                                    getattr(session, "p2p_key", creds.p2p_key)
-                                )
-                            # Auto-enable RTSP/ONVIF if not yet enabled on the camera
-                            if status_vars.get("ExUserSwitch") != "1":
-                                unlock_pwd = desired_rtsp or detected_rtsp or DEFAULT_DEVICE_PASSWORD
-                                try:
-                                    client.enable_rtsp_onvif(session, rtsp_password=unlock_pwd)
-                                    detected_rtsp = unlock_pwd
-                                except OkamError as err:
-                                    _LOGGER.warning(
-                                        "Auto-enabling RTSP/ONVIF on %s failed: %s", host, err
-                                    )
-                            return cam, creds, detected_rtsp
-                    except OkamError:
-                        return None
+                            return _finish_matched(
+                                cam,
+                                creds,
+                                ded_session,
+                                status_vars,
+                                live_vuid,
+                                detected_rtsp,
+                                "",
+                            )
 
-                known_tuid = self._hlp2p_uids.get(host, "")
+                    def _probe_pwd_on_open_session(
+                        cam: CloudCameraRecord,
+                        candidate_pwd: str,
+                        open_session: OkamSession,
+                    ) -> tuple[CloudCameraRecord, Credentials, str] | None:
+                        nonlocal resolved_p2p_key
+                        session_key = normalize_p2p_key(
+                            getattr(open_session, "p2p_key", initial_p2p_key)
+                        )
+                        resolved_p2p_key = session_key
+                        creds = _cloud_candidate_creds(
+                            host,
+                            cam,
+                            "",
+                            p2p_key=session_key,
+                            owner_password=candidate_pwd,
+                        )
+                        client = OkamClient(creds)
+                        harvested = _read_status_and_webpwd(
+                            client,
+                            open_session,
+                            cam.uid,
+                            authenticate_creds=creds,
+                        )
+                        if harvested is None:
+                            return None
+                        status_vars, live_vuid, detected_rtsp = harvested
+                        return _finish_matched(
+                            cam,
+                            creds,
+                            open_session,
+                            status_vars,
+                            live_vuid,
+                            detected_rtsp,
+                            "",
+                        )
+
+                    try:
+                        for cam in candidates:
+                            for candidate_pwd in cam.candidate_passwords():
+                                if use_dedicated:
+                                    try:
+                                        hit = _try_dedicated_pwd(cam, candidate_pwd)
+                                    except (OkamError, OSError) as err:
+                                        if _is_transport_unreachable_error(err):
+                                            return None
+                                        continue
+                                    if hit is not None:
+                                        return hit
+                                    continue
+                                if session is None:
+                                    try:
+                                        session = _open_cloud_probe_session(
+                                            host, "", initial_p2p_key
+                                        )
+                                    except (OkamError, OSError):
+                                        return None
+                                try:
+                                    hit = _probe_pwd_on_open_session(
+                                        cam, candidate_pwd, session
+                                    )
+                                except (OkamError, OSError) as err:
+                                    if _is_eye4_auth_required_error(err):
+                                        _close_probe()
+                                        use_dedicated = True
+                                        try:
+                                            hit = _try_dedicated_pwd(cam, candidate_pwd)
+                                        except (OkamError, OSError) as fb_err:
+                                            if _is_transport_unreachable_error(fb_err):
+                                                return None
+                                            continue
+                                        if hit is not None:
+                                            return hit
+                                        continue
+                                    if _is_auth_rejection(err):
+                                        continue
+                                    if _is_transport_unreachable_error(err):
+                                        _close_probe()
+                                        return None
+                                    # Mid-session drop/timeout: reopen once and retry
+                                    # this candidate before moving on.
+                                    _close_probe()
+                                    try:
+                                        session = _open_cloud_probe_session(
+                                            host, "", resolved_p2p_key or initial_p2p_key
+                                        )
+                                    except (OkamError, OSError) as reopen_err:
+                                        if _is_transport_unreachable_error(reopen_err):
+                                            return None
+                                        continue
+                                    try:
+                                        hit = _probe_pwd_on_open_session(
+                                            cam, candidate_pwd, session
+                                        )
+                                    except (OkamError, OSError) as retry_err:
+                                        if _is_eye4_auth_required_error(retry_err):
+                                            _close_probe()
+                                            use_dedicated = True
+                                            try:
+                                                hit = _try_dedicated_pwd(
+                                                    cam, candidate_pwd
+                                                )
+                                            except (OkamError, OSError) as fb_err:
+                                                if _is_transport_unreachable_error(
+                                                    fb_err
+                                                ):
+                                                    return None
+                                                continue
+                                            if hit is not None:
+                                                return hit
+                                            continue
+                                        if not _is_auth_rejection(retry_err):
+                                            _close_probe()
+                                        if _is_transport_unreachable_error(retry_err):
+                                            return None
+                                        continue
+                                if hit is not None:
+                                    return hit
+                        return None
+                    finally:
+                        _close_probe()
 
                 def _match_camera(
                     candidates: list[CloudCameraRecord],
                 ) -> tuple[CloudCameraRecord, Credentials, str] | None:
+                    # If PPPP key is already known and HLP2P UID is absent, try PPPP first
+                    # to avoid burning battery sleep time on HLP2P probes.
+                    if known_p2p_key and not known_tuid:
+                        hit = _try_pppp_pool(candidates)
+                        if hit is not None:
+                            return hit
+                        t_uid = probe_hlp2p(host, timeout=1.5) or ""
+                        if t_uid:
+                            for cam in _prioritize_cloud_candidates(candidates, t_uid):
+                                hit = _try_candidate(cam, t_uid)
+                                if hit is not None:
+                                    return hit
+                        for cam in candidates:
+                            if cam.transport_uid:
+                                hit = _try_candidate(cam, cam.transport_uid)
+                                if hit is not None:
+                                    return hit
+                        return None
                     # 1. Use already-detected HLP2P transport UID (or probe locally over UDP 65530)
                     t_uid = known_tuid or (probe_hlp2p(host, timeout=1.5) or "")
                     if t_uid:
@@ -3163,17 +3459,19 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                             if hit is not None:
                                 return hit
                     # 3. Try classic PPPP (UDP 32108)
-                    for cam in candidates:
-                        hit = _try_candidate(cam, "")
-                        if hit is not None:
-                            return hit
-                    return None
+                    return _try_pppp_pool(candidates)
 
                 matched = await self.hass.async_add_executor_job(_match_camera, cams)
                 if matched is None:
                     errors["base"] = "cloud_camera_not_matched"
                 else:
                     cam, creds, detected_rtsp = matched
+                    if host:
+                        if creds.transport_uid:
+                            self._hlp2p_uids[host] = creds.transport_uid
+                            self._ppp_keys.pop(host, None)
+                        else:
+                            self._ppp_keys[host] = normalize_p2p_key(creds.p2p_key)
                     if desired_rtsp:
                         _set_session_default(self.hass, "rtsp_password", desired_rtsp)
                     self._new_creds = creds
@@ -3948,8 +4246,8 @@ def _send_set_wifi_once(
 
 
 def _status_matches_vuid(status: dict[str, str], expected_vuid: str) -> bool:
-    """Check get_status result=0 and matching vuid when one is stored."""
-    if status.get("result") not in ("0", " 0"):
+    """Check get_status result (0 or ok) and matching vuid when one is stored."""
+    if not is_ok_result(status):
         return False
     if not expected_vuid:
         return True

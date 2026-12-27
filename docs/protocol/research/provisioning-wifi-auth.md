@@ -7,7 +7,7 @@ Partially open. `set_wifi.cgi` `authtype=4` (WPA2-PSK AES) association with expl
 ## Open question
 
 - Are the `f1 41` PPPP fingerprint bytes (`plain[8:]`) unique across two or more distinct physical PPPP cameras, and do they have any relationship to the vendor cloud UID?
-- Does reusing one unauthenticated `PPPP` session across multiple candidate `get_status.cgi` probes (deferring `eye4_authentication.cgi` until match, with dedicated-session fallback on `result=-2`) behave reliably live during multi-camera cloud bulk matching?
+- Does reusing one unauthenticated `PPPP` session across multiple candidate `get_status.cgi` probes (deferring `eye4_authentication.cgi` until match, reopening once on mid-session drop, with dedicated-session fallback on `result=-2`) behave reliably live during cloud matching (single and bulk)?
 - Does AP-mode or BLE provisioning leave the `AppBind` gate at `area=0` (cloud-free) like QR `"RS"`?
 - How do same-subnet HA auto-rediscovery end-to-end, `set_wifi.cgi` `authtype=2/3/5`, open-network reconnect, and `enable=0` behave live?
 
@@ -207,7 +207,7 @@ transport facts cleanly:
     from a single unit).
   - Relationship, if any, between the PPPP fingerprint bytes and the vendor cloud UID (currently
     unknown; cloud matching remains auth-ground-truth only).
-- **PPPP probe-session reuse during cloud bulk matching (unverified live):** client implementation reuses one unauthenticated `PPPP` session per host across candidate `get_status.cgi` probes (deferring `eye4_authentication.cgi` until match and falling back to dedicated authenticated sessions on `result=-2`). Live-check on real PPPP cameras under `DualAuthentication=2` to confirm whether cameras accept multi-candidate `get_status.cgi` probes on one session or drop/require per-candidate sessions.
+- **PPPP probe-session reuse during cloud matching (single and bulk; unverified live):** client implementation reuses one unauthenticated `PPPP` session per host across candidate `get_status.cgi` probes (deferring `eye4_authentication.cgi` until match, reopening once on mid-session drop/timeout, and falling back to dedicated authenticated sessions on `result=-2`). Live-check on real PPPP cameras under `DualAuthentication=2` to confirm whether cameras accept multi-candidate `get_status.cgi` probes on one session or drop/require per-candidate sessions.
 - Capture or probe UDP `32108` from a host on the same target `/24` subnet to confirm whether the
   router/NAT is dropping `f1 41` ephemeral-port replies or if `P2pListenThread` is blocked on-device.
 - Live or PCAP verification that AP-mode onboarding and BLE `Area=0` stay cloud-free (`area=0`, no `BindTimeoutCheckPth` wipe).

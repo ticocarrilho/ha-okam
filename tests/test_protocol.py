@@ -16,7 +16,7 @@ from okam.cipher import P2PCipher
 from okam.commands import OkamClient
 from okam.onvif import OnvifPtzClient, _wsse_header
 from okam.qr import build_wifi_qr_payload, normalize_bssid
-from okam.session import Credentials, encode_query, parse_vars
+from okam.session import Credentials, encode_query, is_ok_result, parse_vars
 
 
 class TestCipher(unittest.TestCase):
@@ -56,6 +56,35 @@ class TestEncodingAndParsing(unittest.TestCase):
         self.assertEqual(parsed["deviceid"], "VE680XXXXXXRDIC")
         self.assertEqual(parsed["alarm_motion_armed"], "1")
         self.assertEqual(parsed["ExUserSwitch"], "1")
+
+    def test_bw4_result_ok_helper_and_negatives(self) -> None:
+        bw4_body = (
+            "result= 0;\r\n"
+            'var result="ok";\r\n'
+            "var support_vuid=1;\r\n"
+            'var realdeviceid="VQ1234567ABCD";\r\n'
+            'var deviceid="VQ1234567ABCD";\r\n'
+            "var support_Plaintext_Pwd=0;\r\n"
+        )
+        parsed = parse_vars(bw4_body)
+        self.assertEqual(parsed["result"], "ok")
+        self.assertTrue(is_ok_result(parsed))
+        for ok_vars in (
+            {"result": "0"},
+            {"result": " 0 "},
+            {"result": "ok"},
+            {"result": " OK "},
+        ):
+            self.assertTrue(is_ok_result(ok_vars), ok_vars)
+        for bad_vars in (
+            {"result": "-1"},
+            {"result": "-2"},
+            {"result": "fail"},
+            {"result": "error"},
+            {"result": ""},
+            {},
+        ):
+            self.assertFalse(is_ok_result(bad_vars), bad_vars)
 
 
 class TestOkamClientCommands(unittest.TestCase):
@@ -571,6 +600,29 @@ class TestAdopt(unittest.TestCase):
         ]
         self.assertEqual(len(ex_calls), 2)
         self.assertEqual(dict(ex_calls[0].args[1])["ExPwd"], "custom_rtsp")
+
+    def test_adopt_accepts_bw4_result_ok_status(self) -> None:
+        mock_session = MagicMock()
+        mock_session.__enter__.return_value = mock_session
+        mock_session.__exit__.return_value = None
+
+        def fake_request(path, params, expect="result="):
+            if path == "get_status.cgi":
+                return (
+                    "result= 0;\r\n"
+                    'var result="ok";\r\n'
+                    'var realdeviceid="VQ1234567ABCD";\r\n'
+                    'var deviceid="VQ1234567ABCD";\r\n'
+                )
+            return 'result= 0;\r\nvar result="ok";\r\n'
+
+        mock_session.request.side_effect = fake_request
+
+        with patch.object(okam_adopt, "OkamSession", return_value=mock_session):
+            res = okam_adopt.adopt("192.0.2.10", "987654321", "Battery Cam")
+
+        self.assertEqual(res.credentials.vuid, "VQ1234567ABCD")
+        self.assertTrue(res.rtsp_unlocked)
 
 
 class TestQrPayload(unittest.TestCase):

@@ -66,6 +66,18 @@ def parse_vars(text: str) -> dict[str, str]:
     return out
 
 
+def is_ok_result(vars_: dict[str, str]) -> bool:
+    """Return True when parsed CGI variables indicate a successful result.
+
+    Classic mains firmware emits `result= 0;`. Newer fw20 / battery firmware
+    (e.g. BW4-Plus 20.121.102.41) emits `result= 0;` followed by
+    `var result="ok";`, which overwrites `vars_["result"]` to `"ok"`.
+    Negative error codes (`-1`, `-2`, ...) and missing/failed values return False.
+    """
+    raw = (vars_.get("result") or "").strip().lower()
+    return raw in ("0", "ok")
+
+
 class OkamError(RuntimeError):
     pass
 

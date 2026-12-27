@@ -1963,5 +1963,515 @@ class TestCloudLearnedSubnetAutoScan(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(executor_fns, [mock_fetch, mock_pppp, mock_hlp2p])
 
 
+class TestBw4AccountMatchingFixes(unittest.IsolatedAsyncioTestCase):
+    _BW4_STATUS_BODY = (
+        "result= 0;\r\n"
+        'var result="ok";\r\n'
+        "var support_vuid=1;\r\n"
+        'var realdeviceid="VQ1234567ABCD";\r\n'
+        'var deviceid="VQ1234567ABCD";\r\n'
+        "var support_Plaintext_Pwd=0;\r\n"
+    )
+
+    def test_read_status_and_status_matches_vuid_accept_bw4_result_ok(self) -> None:
+        from okam.session import parse_vars
+
+        _, cf_mod = _load_modules()
+        parsed = parse_vars(self._BW4_STATUS_BODY)
+        self.assertEqual(parsed["result"], "ok")
+        self.assertTrue(cf_mod._status_matches_vuid(parsed, "VQ1234567ABCD"))
+        self.assertFalse(cf_mod._status_matches_vuid(parsed, "VQ9999999ZZZZ"))
+        self.assertFalse(
+            cf_mod._status_matches_vuid(
+                {"result": "-1", "realdeviceid": "VQ1234567ABCD"}, "VQ1234567ABCD"
+            )
+        )
+        self.assertFalse(
+            cf_mod._status_matches_vuid(
+                {"result": "fail", "realdeviceid": "VQ1234567ABCD"}, "VQ1234567ABCD"
+            )
+        )
+
+        class _FakeClient:
+            def __init__(self, body: str) -> None:
+                self._body = body
+
+            def get_status(self, _session):
+                return types.SimpleNamespace(raw=parse_vars(self._body))
+
+            def request(self, _session, path: str, _params, expect: str = "result="):
+                if path == "get_params.cgi":
+                    return parse_vars('result= 0;\r\nvar result="ok";\r\n')
+                raise AssertionError(f"unexpected {path}")
+
+        res = cf_mod._read_status_and_webpwd(
+            _FakeClient(self._BW4_STATUS_BODY), types.SimpleNamespace(), "VQ1234567ABCD"
+        )
+        self.assertIsNotNone(res)
+        assert res is not None
+        status_vars, live_vuid, detected_rtsp = res
+        self.assertEqual(status_vars["result"], "ok")
+        self.assertEqual(live_vuid, "VQ1234567ABCD")
+        self.assertEqual(detected_rtsp, "")
+
+        for bad_body in (
+            'result=-1;\r\nvar realdeviceid="VQ1234567ABCD";\r\n',
+            'var result="fail";\r\nvar realdeviceid="VQ1234567ABCD";\r\n',
+            'var realdeviceid="VQ1234567ABCD";\r\n',
+        ):
+            self.assertIsNone(
+                cf_mod._read_status_and_webpwd(
+                    _FakeClient(bad_body), types.SimpleNamespace(), "VQ1234567ABCD"
+                )
+            )
+
+    async def test_single_bw4_pppp_first_skips_hlp2p_and_rtsp_unlock(self) -> None:
+        from okam.session import parse_vars
+
+        _, cf_mod = _load_modules()
+        hass, _, _ = _make_fake_hass(cf_mod)
+        flow = cf_mod.OkamConfigFlow()
+        flow.hass = hass
+        flow.context = {}
+        flow._selected_host = "192.0.2.77"
+        flow._ppp_keys["192.0.2.77"] = "vstarcam2018"
+
+        cams = [
+            CloudCameraRecord(
+                "VQ1234567ABCD",
+                "Battery Cam",
+                "stale_derived",
+                "u77",
+                "tok-77",
+                p2p_key="vstarcam2018",
+                password_candidates=("stale_derived", "live_item_pwd"),
+            )
+        ]
+        events: list[str] = []
+        opened_keys: list[str] = []
+
+        class _FakeBw4Session:
+            def __init__(self, creds, config=None) -> None:
+                self.creds = creds
+                self.p2p_key = creds.p2p_key
+                opened_keys.append(creds.p2p_key)
+
+            def __enter__(self):
+                events.append(f"open:{self.creds.owner_password or 'unauth'}")
+                return self
+
+            def __exit__(self, *exc) -> None:
+                return None
+
+            def authenticate_eye4(self, creds) -> None:
+                events.append(f"eye4_auth:{creds.owner_password}")
+
+        class _FakeBw4Client:
+            def __init__(self, creds) -> None:
+                self.creds = creds
+
+            def get_status(self, _session):
+                events.append(f"get_status:{self.creds.owner_password}")
+                if self.creds.owner_password != "live_item_pwd":
+                    raise cf_mod.OkamError("camera rejected request (result=-1)")
+                return types.SimpleNamespace(
+                    raw=parse_vars(TestBw4AccountMatchingFixes._BW4_STATUS_BODY)
+                )
+
+            def request(self, _session, path: str, _params, expect: str = "result="):
+                events.append(f"req:{path}")
+                return parse_vars('result= 0;\r\nvar result="ok";\r\n')
+
+            def enable_rtsp_onvif(self, _session, rtsp_password: str = "888888"):
+                events.append("enable_rtsp_onvif")
+
+        with (
+            patch.object(cf_mod, "fetch_cloud_cameras", return_value=cams),
+            patch.object(
+                cf_mod,
+                "probe_hlp2p",
+                side_effect=AssertionError("probe_hlp2p must not run before PPPP"),
+            ),
+            patch.object(cf_mod, "OkamSession", _FakeBw4Session),
+            patch.object(cf_mod, "OkamClient", _FakeBw4Client),
+        ):
+            res = await flow.async_step_keep_app_cloud(
+                {
+                    "cloud_account": "user@example.com",
+                    "cloud_password": "pw",
+                }
+            )
+
+        self.assertEqual(res["step_id"], "local_motion")
+        self.assertEqual(flow._new_creds.owner_password, "live_item_pwd")
+        self.assertEqual(flow._new_creds.p2p_key, "vstarcam2018")
+        self.assertEqual(opened_keys, ["vstarcam2018"])
+        self.assertEqual(
+            events,
+            [
+                "open:unauth",
+                "get_status:stale_derived",
+                "get_status:live_item_pwd",
+                "eye4_auth:live_item_pwd",
+                "req:get_params.cgi",
+            ],
+        )
+
+    async def test_single_result_minus_2_falls_back_to_dedicated_session(self) -> None:
+        _, cf_mod = _load_modules()
+        hass, _, _ = _make_fake_hass(cf_mod)
+        flow = cf_mod.OkamConfigFlow()
+        flow.hass = hass
+        flow.context = {}
+        flow._selected_host = "192.0.2.78"
+        flow._ppp_keys["192.0.2.78"] = "vstarcam2019"
+
+        cams = [CloudCameraRecord("UID-78", "Mains", "pw-78", "u78", "tok-78")]
+        events: list[str] = []
+
+        class _FakeMainsSession:
+            def __init__(self, creds, config=None) -> None:
+                self.creds = creds
+                self.p2p_key = creds.p2p_key
+
+            def __enter__(self):
+                events.append(f"open:{self.creds.owner_password or 'unauth'}")
+                if self.creds.login_token and self.creds.user_id:
+                    events.append("eye4_auth:enter")
+                return self
+
+            def __exit__(self, *exc) -> None:
+                return None
+
+        class _FakeMainsClient:
+            def __init__(self, creds) -> None:
+                self.creds = creds
+
+            def get_status(self, session):
+                if not session.creds.login_token:
+                    events.append("get_status:unauth:-2")
+                    raise cf_mod.OkamError(
+                        "camera rejected request (result=-2; login_token required)"
+                    )
+                events.append("get_status:dedicated:ok")
+                return types.SimpleNamespace(
+                    raw={
+                        "result": "0",
+                        "realdeviceid": "V-78",
+                        "ExUserSwitch": "1",
+                    }
+                )
+
+            def request(self, _session, path: str, _params, expect: str = "result="):
+                return {"result": "0", "WebPwd": "existing_rtsp"}
+
+            def enable_rtsp_onvif(self, _session, rtsp_password: str = "888888"):
+                events.append("enable_rtsp_onvif")
+
+        with (
+            patch.object(cf_mod, "fetch_cloud_cameras", return_value=cams),
+            patch.object(cf_mod, "probe_hlp2p", return_value=""),
+            patch.object(cf_mod, "OkamSession", _FakeMainsSession),
+            patch.object(cf_mod, "OkamClient", _FakeMainsClient),
+        ):
+            res = await flow.async_step_keep_app_cloud(
+                {"cloud_account": "user@example.com", "cloud_password": "pw"}
+            )
+
+        self.assertEqual(res["step_id"], "local_motion")
+        self.assertEqual(flow._rtsp_password, "existing_rtsp")
+        self.assertEqual(
+            events,
+            [
+                "open:unauth",
+                "get_status:unauth:-2",
+                "open:pw-78",
+                "eye4_auth:enter",
+                "get_status:dedicated:ok",
+            ],
+        )
+
+    async def test_bulk_bw4_skips_hlp2p_probe_seeds_key_and_saves_winning_password(
+        self,
+    ) -> None:
+        from okam.session import parse_vars
+
+        _, cf_mod = _load_modules()
+        hass, _, _ = _make_fake_hass(cf_mod)
+        cams = [
+            CloudCameraRecord(
+                "VQ1234567ABCD",
+                "Battery Bulk",
+                "wrong_derived",
+                "u1",
+                "tok-1",
+                p2p_key="vstarcam2018",
+                password_candidates=("wrong_derived", "live_pwd"),
+            )
+        ]
+        status_calls: list[str] = []
+        opened_keys: list[str] = []
+        enable_calls: list[str] = []
+        progress_updates: list[tuple[int, int]] = []
+
+        class _FakeBulkBw4Session:
+            def __init__(self, creds, config=None) -> None:
+                self.creds = creds
+                self.p2p_key = creds.p2p_key
+                opened_keys.append(creds.p2p_key)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc) -> None:
+                return None
+
+            def authenticate_eye4(self, _creds) -> None:
+                return None
+
+        class _FakeBulkBw4Client:
+            def __init__(self, creds) -> None:
+                self.creds = creds
+
+            def get_status(self, _session):
+                status_calls.append(self.creds.owner_password)
+                if self.creds.owner_password != "live_pwd":
+                    raise cf_mod.OkamError("camera rejected request (result=-1)")
+                return types.SimpleNamespace(
+                    raw=parse_vars(TestBw4AccountMatchingFixes._BW4_STATUS_BODY)
+                )
+
+            def request(self, _session, _path: str, _params, expect: str = "result="):
+                return parse_vars('result= 0;\r\nvar result="ok";\r\n')
+
+            def enable_rtsp_onvif(self, _session, rtsp_password: str = "888888"):
+                enable_calls.append(rtsp_password)
+
+        with (
+            patch.object(
+                cf_mod,
+                "_safe_probe_hlp2p",
+                side_effect=AssertionError("must skip HLP2P when ppp_keys latched"),
+            ),
+            patch.object(cf_mod, "OkamSession", _FakeBulkBw4Session),
+            patch.object(cf_mod, "OkamClient", _FakeBulkBw4Client),
+        ):
+            matched, unmatched_cloud, unmatched_hosts, _ = (
+                await cf_mod._async_match_cloud_cameras(
+                    hass,
+                    ["192.0.2.88"],
+                    {},
+                    cams,
+                    progress_cb=lambda done, total: progress_updates.append(
+                        (done, total)
+                    ),
+                    ppp_keys={"192.0.2.88": "vstarcam2018"},
+                )
+            )
+
+        self.assertEqual(len(matched), 1)
+        self.assertEqual(matched[0].owner_password, "live_pwd")
+        self.assertEqual(matched[0].p2p_key, "vstarcam2018")
+        self.assertEqual(unmatched_cloud, [])
+        self.assertEqual(unmatched_hosts, [])
+        self.assertEqual(status_calls, ["wrong_derived", "live_pwd"])
+        self.assertEqual(opened_keys, ["vstarcam2018"])
+        self.assertEqual(progress_updates[0], (0, 1))
+        self.assertEqual(progress_updates[-1], (1, 1))
+
+        # Apply phase skips enable_rtsp_onvif when support_Plaintext_Pwd == 0
+        flow = cf_mod.OkamConfigFlow()
+        flow.hass = hass
+        flow.context = {}
+        flow._cloud_targets = matched
+        flow._cloud_motion_alerts = "o_kam_app"
+        flow._cloud_sleep_fn = _no_sleep_coro
+        flow._ppp_keys = {"192.0.2.88": "vstarcam2018"}
+        with (
+            patch.object(cf_mod, "OkamSession", _FakeBulkBw4Session),
+            patch.object(cf_mod, "OkamClient", _FakeBulkBw4Client),
+        ):
+            await flow._async_run_cloud_import()
+        self.assertEqual(enable_calls, [])
+        self.assertEqual(len(flow._cloud_results), 1)
+        self.assertEqual(flow._cloud_results[0].status, cf_mod.STATUS_ADDED)
+
+        # When host ppp_key is empty, _try_pppp_candidates seeds from candidate p2p_key
+        opened_keys.clear()
+        with (
+            patch.object(cf_mod, "_safe_probe_hlp2p", return_value=""),
+            patch.object(cf_mod, "OkamSession", _FakeBulkBw4Session),
+            patch.object(cf_mod, "OkamClient", _FakeBulkBw4Client),
+        ):
+            matched2, _, _, _ = await cf_mod._async_match_cloud_cameras(
+                hass, ["192.0.2.89"], {}, cams, ppp_keys={}
+            )
+        self.assertEqual(len(matched2), 1)
+        self.assertEqual(opened_keys, ["vstarcam2018"])
+
+    async def test_bulk_stale_ppp_key_falls_back_to_hlp2p_in_pass2(self) -> None:
+        _, cf_mod = _load_modules()
+        hass, _, _ = _make_fake_hass(cf_mod)
+        cams = [
+            CloudCameraRecord(
+                "VPTN-000123",
+                "Reused IP HLP2P",
+                "wrong_first",
+                "u1",
+                "tok-1",
+                transport_uid="VPTN-000123",
+                password_candidates=("wrong_first", "live_hlp2p_pwd"),
+            )
+        ]
+        probe_calls: list[str] = []
+        status_attempts: list[tuple[str, str]] = []
+
+        class _FakeReusedSession:
+            def __init__(self, creds, config=None) -> None:
+                self.creds = creds
+                self.p2p_key = creds.p2p_key
+
+            def __enter__(self):
+                if not self.creds.transport_uid:
+                    raise cf_mod.OkamError(
+                        f"no discovery response from {self.creds.host}"
+                    )
+                return self
+
+            def __exit__(self, *exc) -> None:
+                return None
+
+        class _FakeReusedClient:
+            def __init__(self, creds) -> None:
+                self.creds = creds
+
+            def get_status(self, _session):
+                status_attempts.append(
+                    (self.creds.transport_uid, self.creds.owner_password)
+                )
+                # Dedicated HLP2P candidate 1 returns result=-2; must still try candidate 2
+                if self.creds.owner_password != "live_hlp2p_pwd":
+                    raise cf_mod.OkamError("camera rejected request (result=-2)")
+                return types.SimpleNamespace(
+                    raw={"result": "0", "realdeviceid": "VPTN-000123"}
+                )
+
+            def request(self, _session, _path: str, _params, expect: str = "result="):
+                return {"result": "0", "WebPwd": "rtsp-hlp"}
+
+        def _fake_probe_hlp2p(host: str, _timeout: float = 1.5) -> str:
+            probe_calls.append(host)
+            return "VPTN-000123"
+
+        with (
+            patch.object(cf_mod, "_safe_probe_hlp2p", side_effect=_fake_probe_hlp2p),
+            patch.object(cf_mod, "OkamSession", _FakeReusedSession),
+            patch.object(cf_mod, "OkamClient", _FakeReusedClient),
+        ):
+            matched, unmatched_cloud, unmatched_hosts, updated_uids = (
+                await cf_mod._async_match_cloud_cameras(
+                    hass,
+                    ["192.0.2.90"],
+                    {},
+                    cams,
+                    ppp_keys={"192.0.2.90": "vstarcam2018"},
+                )
+            )
+
+        self.assertEqual(probe_calls, ["192.0.2.90"])
+        self.assertEqual(len(matched), 1)
+        self.assertEqual(matched[0].transport_uid, "VPTN-000123")
+        self.assertEqual(matched[0].owner_password, "live_hlp2p_pwd")
+        self.assertEqual(updated_uids.get("192.0.2.90"), "VPTN-000123")
+        self.assertEqual(unmatched_cloud, [])
+        self.assertEqual(unmatched_hosts, [])
+        self.assertEqual(
+            status_attempts,
+            [("VPTN-000123", "wrong_first"), ("VPTN-000123", "live_hlp2p_pwd")],
+        )
+
+    async def test_single_mid_session_drop_retries_and_syncs_reused_ip_key(self) -> None:
+        _, cf_mod = _load_modules()
+        hass, _, _ = _make_fake_hass(cf_mod)
+        flow = cf_mod.OkamConfigFlow()
+        flow.hass = hass
+        flow.context = {}
+        flow._selected_host = "192.0.2.91"
+        # Stale key before DHCP IP reuse; actual camera now answers on DEFAULT_P2P_KEY
+        flow._ppp_keys["192.0.2.91"] = "vstarcam2018"
+
+        cams = [
+            CloudCameraRecord(
+                "UID-91",
+                "Reused PPPP",
+                "pw-1",
+                "u91",
+                "tok-91",
+                password_candidates=("pw-1", "pw-2"),
+            )
+        ]
+        events: list[str] = []
+        dropped = {"done": False}
+
+        class _FakeDropSingleSession:
+            def __init__(self, creds, config=None) -> None:
+                self.creds = creds
+                # Camera actually answers on default vstarcam2019 after fallback
+                self.p2p_key = "vstarcam2019"
+
+            def __enter__(self):
+                events.append("open")
+                return self
+
+            def __exit__(self, *exc) -> None:
+                events.append("close")
+
+            def authenticate_eye4(self, _creds=None) -> None:
+                return None
+
+        class _FakeDropSingleClient:
+            def __init__(self, creds) -> None:
+                self.creds = creds
+
+            def get_status(self, _session):
+                events.append(f"status:{self.creds.owner_password}")
+                if self.creds.owner_password == "pw-1":
+                    raise cf_mod.OkamError("camera rejected request (result=-1)")
+                if self.creds.owner_password == "pw-2" and not dropped["done"]:
+                    dropped["done"] = True
+                    raise cf_mod.OkamError("no response frames received")
+                return types.SimpleNamespace(
+                    raw={
+                        "result": "0",
+                        "realdeviceid": "V-91",
+                        "ExUserSwitch": "1",
+                    }
+                )
+
+            def request(self, _session, _path: str, _params, expect: str = "result="):
+                return {"result": "0", "WebPwd": "rtsp-91"}
+
+        with (
+            patch.object(cf_mod, "fetch_cloud_cameras", return_value=cams),
+            patch.object(cf_mod, "probe_hlp2p", return_value=""),
+            patch.object(cf_mod, "OkamSession", _FakeDropSingleSession),
+            patch.object(cf_mod, "OkamClient", _FakeDropSingleClient),
+        ):
+            res = await flow.async_step_keep_app_cloud(
+                {"cloud_account": "user@example.com", "cloud_password": "pw"}
+            )
+
+        self.assertEqual(res["step_id"], "local_motion")
+        self.assertEqual(flow._new_creds.owner_password, "pw-2")
+        self.assertEqual(flow._new_creds.p2p_key, "vstarcam2019")
+        self.assertEqual(flow._ppp_keys["192.0.2.91"], "vstarcam2019")
+        # Finish entry data must not persist the stale vstarcam2018 key
+        self.assertNotIn("p2p_key", flow._entry_data)
+        self.assertEqual(
+            events,
+            ["open", "status:pw-1", "status:pw-2", "close", "open", "status:pw-2", "close"],
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
