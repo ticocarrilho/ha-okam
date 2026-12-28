@@ -25,6 +25,8 @@ You can run your camera **100% locally** (no O-KAM app) or **keep the O-KAM app 
 
 Text overlay works in no-login mode too. Person sensitivity (`Level 0` - `Level 3`, experimental, owner mode) adjusts how readily built-in person detection triggers; try the levels live to see which works best in your scene. Clock date format remembers the last choice made in Home Assistant (the camera does not report its current date format, so changes made in the O-KAM app will not update HA). Save a preset first (**Save preset 1-5**, hidden by default under **Configuration** on the device page) before picking it as **Default preset** (under **Configuration**) so the camera has a stored position to return to after sitting idle (fixed built-in delay).
 
+> **Cameras without local RTSP (experimental):** some models do not run a local RTSP or ONVIF server. On supported classic-transport models, Home Assistant creates a camera entity with cached dashboard stills and experimental live view **while the camera is awake** (requires `ffmpeg` on the Home Assistant host; no camera wake). See [Cameras without local RTSP (experimental)](#cameras-without-local-rtsp-experimental) below.
+
 ---
 
 ## Which path is mine?
@@ -125,9 +127,9 @@ Unlocks **every** local control (spotlight, siren, speaker/mic volume, night vis
 
 1. In Home Assistant, go to **Settings -> Devices & services -> Add integration -> O-KAM Local** and pick the camera (or click **Configure -> Submit** on a discovery card).
 2. Choose **Keep app + all controls (1-time login)**.
-3. Sign in once with your O-KAM email/username and password (you can also set an optional camera name to override the O-KAM nickname, and an optional RTSP password used only if live video is not already enabled — cameras with live video already enabled keep their current video password) -> click **Submit**.
-   - Your O-KAM password is **never saved**; HA extracts only the camera's local credentials and auto-enables live video and pan/tilt if needed.
-   - *Signed up with Google or Apple (no password)?* Set an account password once in the O-KAM app under Account Settings, or use Option C2 below.
+3. Sign in once with your O-KAM email/username and password (you can also set an optional camera name to override the O-KAM nickname, and on RTSP-capable models an optional RTSP password used only if local RTSP live video is not already enabled — cameras with local RTSP already enabled keep their current video password) -> click **Submit**.
+   - Your O-KAM password is **never saved**; HA extracts only the camera's local credentials and auto-enables local RTSP live video and ONVIF pan/tilt on models that support them. Models without local RTSP skip that unlock step and use the experimental no-RTSP camera path instead (see [Cameras without local RTSP (experimental)](#cameras-without-local-rtsp-experimental)).
+   - *Signed up with Google or Apple (no password)?* Set an account password once in the O-KAM app under Account Settings, or use Option C2 below (for RTSP-capable models that support Plaintext password settings).
 4. On **Where should motion alerts go?**, pick **O-KAM app** (default, so your phone keeps getting push alerts) or **Home Assistant** (replaces O-KAM phone push alerts) -> click **Submit**. You can change this anytime under **Configuration** on the camera's device page.
 
 #### Option C2: Keep app + video & PTZ (no login)
@@ -162,9 +164,9 @@ Use this when you have several cameras already paired to the O-KAM app and want 
    - Cameras on your account that were not found on this network are listed by nickname, and unmatched LAN cameras are noted by count.
 4. Set shared defaults before Home Assistant updates any camera:
    - **Motion alerts**: defaults to **O-KAM app** so your phone keeps getting push alerts (switch to **Home Assistant** only if you want HA to replace phone push alerts).
-   - **RTSP stream password (optional)**: used when enabling live video on cameras that do not have it yet (leave blank for `888888`, never prefilled); cameras with live video already enabled keep their current video password.
+   - **RTSP stream password (optional)**: used when enabling local RTSP live video on RTSP-capable cameras that do not have it yet (leave blank for `888888`, never prefilled); cameras with local RTSP already enabled keep their current video password, and models without local RTSP skip that unlock step.
    - **Show O-KAM cameras sidebar panel**: off by default; when checked, enables the panel on the **first added camera** in the batch.
-5. Tap **Submit**. Home Assistant connects, enables live video only for selected cameras that do not have it yet, and saves each camera immediately before moving to the next:
+5. Tap **Submit**. Home Assistant connects, enables local RTSP/ONVIF only for selected RTSP-capable cameras that do not have it yet, and saves each camera immediately before moving to the next:
    - Failures on individual cameras are isolated and shown in the summary without stopping the rest.
    - If a camera shows **added (live video pending)**, open its device page, enable **Enable RTSP / ONVIF** under **Diagnostic**, and press it.
 6. Review the summary (by nickname, with failures and live-video-pending items listed first) and tap **Submit** to finish. Staged cloud credentials are cleared from memory when the flow finishes or cancels.
@@ -194,7 +196,7 @@ When you enter a camera name (and optionally a custom RTSP password, which defau
 2. **Generates private local secrets** right inside Home Assistant: a random owner password, a random 64-byte login token, and a random numeric account ID (never sent to any cloud).
 3. **Binds the camera to Home Assistant** and rotates the camera's owner password away from `888888` so nothing else on your LAN can take it over.
 4. **Verifies the new credentials** and reads the camera's unique device ID.
-5. **Unlocks local RTSP** (port `10554` for the main lens, plus `10555+` on multi-lens models) and **ONVIF** (`10080`) immediately, with no reboot required.
+5. **Unlocks local RTSP** (port `10554` for the main lens, plus `10555+` on multi-lens models) and **ONVIF** (`10080`) immediately, with no reboot required, on models that support them (no-RTSP models skip this step).
 6. **Saves the credentials immediately** in Home Assistant's config entry storage, creates all entities, and routes motion alerts to **Home Assistant** by default (changeable anytime on the camera's device page).
 
 ---
@@ -262,7 +264,7 @@ The **O-KAM cameras** sidebar panel is optional and off by default. To enable it
 2. Turn on **Show O-KAM cameras sidebar panel** and tap **Submit**.
 3. Enabling reloads the camera entry and adds **O-KAM cameras** to the sidebar (it also loads automatically on Home Assistant startup while enabled on any camera).
 
-The panel groups each camera's controls into **Image**, **Night and light**, **Motion**, **PTZ**, and a collapsed **Details** section (omitting anything your camera model or setup mode does not expose). When the camera exposes an image, the top of each camera section shows a **still image preview** (not a live video stream) that loads only as you scroll near it and refreshes only visible cameras on staggered intervals that lengthen automatically for larger fleets (10 s for up to 10 cameras, 20 s for 11-19, 30 s for 20+) while the browser tab is visible. Updates to sensors inside a collapsed **Details** section do not rebuild the panel (they refresh when you expand **Details**), and camera picture/token-only updates patch the preview in place; other tracked camera state changes still rebuild the panel and refresh visible previews. Above the preview, each camera includes an identify bar:
+The panel groups each camera's controls into **Image**, **Night and light**, **Motion**, **PTZ**, and a collapsed **Details** section (omitting anything your camera model or setup mode does not expose). When the camera exposes an image, the top of each camera section shows a **still image preview** (not a live video stream) that loads only as you scroll near it and refreshes only visible cameras on staggered intervals that lengthen automatically for larger fleets (10 s for up to 10 cameras, 20 s for 11-19, 30 s for 20+) while the browser tab is visible. Updates to sensors inside a collapsed **Details** section are skipped until you expand **Details**, camera picture/token-only updates patch the preview in place, and other control state changes update only the affected camera's section in place while keeping each camera's card, preview image, and **Details** state intact—preventing collateral preview re-fetches on other cameras while the changed camera itself still updates (the panel only rebuilds on structural changes such as adding, removing, or reordering cameras, or changing status notices). Above the preview, each camera includes an identify bar:
 
 - **Inline rename** (admin users only): edit the camera's display name and tap **Save name** (or press Enter) to update the Home Assistant device name in place (hidden for non-admin users).
 - **Flash spotlight**: toggles the camera's spotlight for 3 seconds (turns it on if off, or off if already on) to identify the physical unit, then restores its previous on/off state and brightness (hidden on cameras without a spotlight entity; never uses the siren).
@@ -273,12 +275,22 @@ To turn the panel off, disable **Show O-KAM cameras sidebar panel** on every cam
 
 ### Known limitations (large fleets)
 
-- **Sidebar panel preview refresh load (~30+ cameras):** previews load only as you scroll near them and refresh only while visible on staggered intervals that lengthen automatically with fleet size (10 s up to 10 cameras, 20 s for 11-19, 30 s for 20+, pausing when the tab is hidden), while collapsed **Details** sensor updates and picture/token-only updates avoid full panel rebuilds. Even so, we still advise care when leaving the panel open on 30+ cameras because other tracked camera state changes still rebuild the panel and re-fetch visible previews, so Home Assistant snapshot generation load remains (close or switch away from the panel when done; external `go2rtc` can also reduce snapshot overhead).
+- **Sidebar panel preview refresh load (~30+ cameras):** previews load only as you scroll near them and refresh only while visible on staggered intervals that lengthen automatically with fleet size (10 s up to 10 cameras, 20 s for 11-19, 30 s for 20+, pausing when the tab is hidden). Collapsed **Details** sensor updates are skipped (and refresh when expanded), picture/token-only updates patch the preview in place, and other state changes patch only the affected camera's section in place without rebuilding the panel or causing collateral preview re-fetches on other cameras. Even so, the changed camera still updates, Home Assistant still has to generate each visible snapshot while the panel is open, and Home Assistant's built-in stream worker can hold stream connections open for roughly 5 minutes after closing live view or generating stills (close or switch away from the panel when done; external `go2rtc` can also reduce snapshot overhead).
 - **Home Assistant startup load (~20-30+ cameras):** Home Assistant bounds concurrent camera first-refreshes to 4 at a time and staggers background local motion detection startup across the first 30 seconds (up to 3 cameras at a time, briefly reporting `starting` until ready). This prevents a startup stampede rather than making startup instant: total startup time still scales with fleet size.
 
 ### Hidden-by-default controls
 
 To keep new setups clean, **Save preset 1-5**, **Anti-flicker**, **Clock time format**, **Clock date format**, **Reset image settings** (experimental), and **Hide status LED** are hidden by default under **Configuration** on the camera's device page (entities you already enabled stay enabled; **Default preset** and **Show timestamp on video** remain visible under **Configuration**). You can enable any hidden control from the camera's device page by opening the hidden/disabled entities list in the **Configuration** card footer, selecting the entity, and enabling it. Entity IDs and names are unchanged.
+
+## Cameras without local RTSP (experimental)
+
+Some O-KAM / VStarCam-family models do not expose local RTSP or ONVIF servers. When Home Assistant detects a no-RTSP camera on the classic `PPPP` transport, it creates a single camera entity instead of RTSP streams:
+
+- **Experimental live view while awake:** when `ffmpeg` is available on the Home Assistant host, opening the camera stream starts an on-demand local loopback stream on the Home Assistant host **while the camera is awake** (protected by a local stream address that stays the same while the camera entity is loaded in Home Assistant and stops working when the camera is removed or Home Assistant restarts; no background streaming for dashboard stills, and no stream opens until you view it). After you close live view, Home Assistant's stream worker can hold the local stream connection open for roughly **5 minutes** before disconnecting (after which the proxy closes the camera stream on idle), so the camera stays awake for a few minutes after you stop watching. Leave Home Assistant's **Preload stream** option turned off on battery cameras so Home Assistant does not keep the stream open continuously.
+- **Cached on-demand stills:** dashboard cards reuse a cached still for **10 seconds** (coalescing concurrent refreshes into a single grab, or reusing the active stream while live view is open) to avoid repeatedly opening sessions against the camera. Failed grabs are never cached; instead, Home Assistant serves the last good still for up to **5 minutes** on transient errors without waking the camera (or returns no image if none is cached).
+- **No wake or battery management:** Home Assistant does not wake sleeping cameras, and full battery-camera operation is not supported. Entities become **unavailable** whenever the camera goes to sleep.
+- **Host `ffmpeg` requirement:** live view and JPEG snapshot conversion require `ffmpeg` on the Home Assistant host (included in standard Home Assistant OS and Container installations). If `ffmpeg` is missing, live view is disabled and snapshots degrade cleanly (no image is returned, without failing the integration).
+- **Newer `HLP2P` models without RTSP:** snapshots and live view are currently unavailable on `HLP2P` no-RTSP cameras; the camera entity stays **unavailable** with no stream until that transport is supported.
 
 ## Optional: Local motion detection (experimental)
 

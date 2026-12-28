@@ -8,7 +8,10 @@ Auth is the camera web password (rtsp_password in the config entry).
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
+import shutil
+from collections.abc import Callable
 from urllib.parse import quote
 
 from aiohttp import ClientError
@@ -24,14 +27,48 @@ from .const import (
     CONF_RTSP_PASSWORD,
     DEFAULT_DEVICE_PASSWORD,
     DEFAULT_GO2RTC_URL,
+    DEFAULT_LIVEVIEW_IDLE_SECONDS,
+    DEFAULT_SNAPSHOT_CACHE_MAX_BYTES,
+    DEFAULT_SNAPSHOT_CACHE_TTL,
+    DEFAULT_SNAPSHOT_GRACE_SECONDS,
     DOMAIN,
+    MAX_SNAPSHOT_CACHE_TTL,
 )
 from .coordinator import OkamCoordinator
 from .entity import OkamEntity
+from .okam.livestream import (
+    DEFAULT_LIVESTREAM_SUBSTREAM,
+    decode_annexb_to_jpeg,
+    grab_p2p_snapshot_jpeg,
+)
+from .okam.liveview_proxy import (
+    LiveViewSessionManager,
+    LoopbackLiveViewServer,
+    OkamSessionMediaSource,
+)
+from .okam.session import OkamError, SessionConfig
+from .okam.snapshot_cache import CameraPowerState, SnapshotCache
 
 _LOGGER = logging.getLogger(__name__)
 
 RTSP_CANDIDATE_PORTS = (10554, 10555, 10556, 10557, 10558)
+_P2P_SNAPSHOT_TIMEOUT = 6.0
+
+
+def is_no_rtsp_camera(open_ports: list[int], status: dict[str, str]) -> bool:
+    """Return True only when local RTSP is closed and status marks a no-RTSP model.
+
+    Explicitly ignores `support_rtspTls` because BW4-Plus firmware hardcodes
+    `support_rtspTls=1` despite having no RTSP server compiled in. Mains cameras
+    that have not yet unlocked RTSP omit both `support_Plaintext_Pwd=0` and
+    `support_low_power`, so they stay on the standard RTSP path.
+    """
+    if open_ports:
+        return False
+    if (status.get("support_Plaintext_Pwd") or "").strip() == "0":
+        return True
+    low_power = (status.get("support_low_power") or "").strip()
+    return bool(low_power) and low_power != "0"
 
 
 async def _probe_port(host: str, port: int, timeout: float = 0.6) -> int | None:
@@ -116,6 +153,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
     vuid = entry.data.get("vuid") or host
 
     open_ports = await _probe_rtsp_ports(host)
+    if is_no_rtsp_camera(open_ports, coordinator.data.status):
+        coordinator.go2rtc_names = {}
+        coordinator.go2rtc_enabled = False
+        ir.async_delete_issue(hass, DOMAIN, f"go2rtc_recommended_{entry.entry_id}")
+        async_add_entities(
+            [OkamP2PSnapshotCamera(coordinator, entry.entry_id, "ptz_main", "Main stream")]
+        )
+        return
+
     lenses = build_lenses(open_ports, coordinator.data.status)
 
     session = async_get_clientsession(hass)
@@ -206,3 +252,215 @@ class OkamCamera(OkamEntity, Camera):
             _LOGGER.warning("go2rtc frame grab error: %r", err)
             return None
         return data if data[:2] == b"\xff\xd8" else None
+
+
+class OkamP2PSnapshotCamera(OkamEntity, Camera):
+    """P2P channel-1 snapshot & experimental live-view camera for no-RTSP models."""
+
+    _attr_icon = "mdi:camera"
+    _attr_supported_features = CameraEntityFeature(0)
+
+    def __init__(
+        self,
+        coordinator: OkamCoordinator,
+        entry_id: str,
+        suffix: str,
+        name: str,
+        *,
+        snapshot_cache: SnapshotCache | None = None,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        OkamEntity.__init__(self, coordinator, entry_id, suffix)
+        Camera.__init__(self)
+        self._attr_name = name
+        self._entry_id = entry_id
+        self._cache_key = f"{entry_id}_{suffix}"
+        self._snapshot_lock = asyncio.Lock()
+        self._warned_hlp2p = False
+        self._ffmpeg_path: str | None = shutil.which("ffmpeg")
+        self._attr_supported_features = (
+            CameraEntityFeature.STREAM
+            if (not coordinator.creds.transport_uid and self._ffmpeg_path)
+            else CameraEntityFeature(0)
+        )
+        self.content_type = "image/jpeg"
+        self._snapshot_cache = snapshot_cache or SnapshotCache(
+            ttl_seconds=DEFAULT_SNAPSHOT_CACHE_TTL,
+            max_ttl_seconds=MAX_SNAPSHOT_CACHE_TTL,
+            grace_seconds=DEFAULT_SNAPSHOT_GRACE_SECONDS,
+            max_total_bytes=DEFAULT_SNAPSHOT_CACHE_MAX_BYTES,
+            **(
+                {"clock": clock}
+                if clock is not None
+                else {}
+            ),
+        )
+        self.coordinator.snapshot_cache = self._snapshot_cache
+        self._liveview_manager: LiveViewSessionManager | None = None
+        self._liveview_server: LoopbackLiveViewServer | None = None
+
+    @property
+    def available(self) -> bool:
+        """Mark unavailable on HLP2P until non-zero channel framing is verified."""
+        return bool(super().available) and not bool(self.coordinator.creds.transport_uid)
+
+    def _ensure_liveview_server(self) -> tuple[LiveViewSessionManager, LoopbackLiveViewServer]:
+        if self._liveview_manager is None:
+            creds = self.coordinator.creds
+
+            def _make_source() -> OkamSessionMediaSource:
+                return OkamSessionMediaSource(
+                    creds,
+                    config=SessionConfig(
+                        discovery_timeout=3.0,
+                        request_timeout=3.0,
+                        grace_window=0.2,
+                        retries=1,
+                    ),
+                    substream=DEFAULT_LIVESTREAM_SUBSTREAM,
+                )
+
+            self._liveview_manager = LiveViewSessionManager(
+                _make_source,
+                transport_uid=creds.transport_uid,
+                ffmpeg_path=self._ffmpeg_path,
+                resolve_ffmpeg=False,
+                idle_timeout=DEFAULT_LIVEVIEW_IDLE_SECONDS,
+            )
+            self.coordinator.liveview_proxy = self._liveview_manager
+        if self._liveview_server is None:
+            self._liveview_server = LoopbackLiveViewServer(self._liveview_manager)
+        return self._liveview_manager, self._liveview_server
+
+    async def stream_source(self) -> str | None:
+        """Return lazy loopback MPEG-TS URL for PPPP no-RTSP units when ffmpeg exists."""
+        if self.coordinator.creds.transport_uid or not self._ffmpeg_path:
+            return None
+        _manager, server = self._ensure_liveview_server()
+        if not server.is_running:
+            await server.start()
+        return server.stream_source()
+
+    @property
+    def use_stream_for_stills(self) -> bool:
+        return False
+
+    def _resolve_power_state(self) -> CameraPowerState:
+        """Infer camera power state from existing coordinator data without waking it."""
+        data = getattr(self.coordinator, "data", None)
+        status = getattr(data, "status", None) if data is not None else None
+        raw_state = getattr(self.coordinator, "power_state", None)
+        if not raw_state and isinstance(status, dict):
+            raw_state = status.get("power_state")
+        if isinstance(raw_state, CameraPowerState):
+            return raw_state
+        if isinstance(raw_state, str) and raw_state:
+            try:
+                return CameraPowerState(raw_state.strip().lower())
+            except ValueError:
+                pass
+        if not bool(getattr(self.coordinator, "last_update_success", True)):
+            low_power = (
+                (status.get("support_low_power") or "").strip()
+                if isinstance(status, dict)
+                else ""
+            )
+            if low_power and low_power != "0":
+                return CameraPowerState.SLEEPING
+            return CameraPowerState.OFFLINE
+        return CameraPowerState.AWAKE
+
+    async def _grab_jpeg_unlocked(self) -> bytes | None:
+        """Grab one JPEG via the active live-view session or a short-lived PPPP session."""
+        manager = self._liveview_manager
+        if manager is not None and manager.is_streaming:
+            def _grab_from_live() -> bytes | None:
+                annexb, codec = manager.grab_snapshot_bundle(
+                    timeout=2.0, allow_start=False
+                )
+                return decode_annexb_to_jpeg(annexb, codec=codec)
+
+            try:
+                return await self.hass.async_add_executor_job(_grab_from_live)
+            except OkamError:
+                # Stream stopped between check and grab; fall back to short-lived grab.
+                pass
+        return await self.hass.async_add_executor_job(
+            lambda: grab_p2p_snapshot_jpeg(
+                self.coordinator.creds,
+                config=SessionConfig(
+                    discovery_timeout=3.0,
+                    request_timeout=3.0,
+                    grace_window=0.2,
+                    retries=1,
+                ),
+                timeout=_P2P_SNAPSHOT_TIMEOUT,
+            )
+        )
+
+    async def async_camera_image(
+        self, width: int | None = None, height: int | None = None
+    ) -> bytes | None:
+        """Serve cached/stale JPEG, state placeholder PNG, or a single-flight PPPP grab."""
+        if self.coordinator.creds.transport_uid:
+            if not self._warned_hlp2p:
+                self._warned_hlp2p = True
+                _LOGGER.warning(
+                    "P2P snapshot unavailable for %s: HLP2P channel-1 framing is not yet verified",
+                    self.entity_id or self._attr_name,
+                )
+            return None
+
+        power_state = self._resolve_power_state()
+
+        async def _grab() -> bytes | None:
+            async with self._snapshot_lock:
+                try:
+                    return await self._grab_jpeg_unlocked()
+                except (OkamError, OSError, TimeoutError) as err:
+                    _LOGGER.warning(
+                        "P2P snapshot failed for %s: %s",
+                        self.entity_id or self._attr_name,
+                        err,
+                    )
+                    return None
+
+        result = await self._snapshot_cache.resolve_for_state(
+            self._cache_key,
+            power_state,
+            _grab,
+            allow_wake=False,
+        )
+        if result.content_type is not None:
+            self.content_type = result.content_type
+        return result.data
+
+    async def async_will_remove_from_hass(self) -> None:
+        """Shut down loopback server and active live-view session on entity removal."""
+        stream = getattr(self, "stream", None)
+        if stream is not None:
+            self.stream = None
+            if hasattr(stream, "keepalive"):
+                stream.keepalive = False
+        server = self._liveview_server
+        self._liveview_server = None
+        if server is not None:
+            await server.close()
+        manager = self._liveview_manager
+        self._liveview_manager = None
+        if manager is not None:
+            if self.coordinator.liveview_proxy is manager:
+                self.coordinator.liveview_proxy = None
+            await self.hass.async_add_executor_job(manager.teardown_now)
+        if stream is not None:
+            stop = getattr(stream, "stop", None)
+            if callable(stop):
+                try:
+                    res = stop()
+                    if inspect.isawaitable(res):
+                        await res
+                except Exception:  # noqa: BLE001 - best-effort stream cleanup on removal
+                    pass
+        if self.coordinator.snapshot_cache is self._snapshot_cache:
+            self.coordinator.snapshot_cache = None
+        self._snapshot_cache.clear()

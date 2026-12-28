@@ -72,7 +72,8 @@ Not separately re-analyzed on `10.201.120.54` (verify live): `TimingPlanProc` bi
     firmware (dead code on mains-powered `ZH161`).
   - Deep-sleep wake on battery cameras cannot be done locally (requires vendor cloud
     `liteos-master.eye4.cn`), so local-only operation requires keeping the camera powered/awake.
-- **Battery `BW4-Plus` (`20.121.102.41`, static analysis only — NOT live-verified):**
+- **Battery `BW4-Plus` (`20.121.102.41`, static analysis + partial live verification 2026-12-28):**
+  - **Narrowly live-verified (2026-12-28 across three units; see [../cgi-reference.md](../cgi-reference.md)):** `get_status.cgi` emits `result= 0;` plus `var result="ok";`, cloud-derived `security` + `doubleCheck` password candidate authenticates and `eye4_authentication.cgi` succeeds, direct LAN classic `PPPP` `livestream.cgi?streamid=10&substream=2&` delivers channel-1 media frames (`0x00` then `0x01`, zero drops) in both app-open and motion-wake runs with clean `streamid=16&substream=0&` stop, and `snapshot.cgi` over P2P returns empty (`0` bytes, no JPEG) in both runs. All other items below remain static-only / unverified live.
   - Platform: MIPS32r2 LE Linux (Ingenic T23Z, uClibc, `vp_project` main app).
   - **Dual P2P stacks & multi-key CS2 cipher (selected by cloud; NOT live-verified on BW4-Plus):** both classic `PPPP` (`cs2p2p`, UDP `32108`) and `HLP2P`
     (`hl_p2p`, UDP `65530`/`65531` + LAN TCP `65528`) are compiled in. The `cs2p2p` XOR-table cipher algorithm is identical to older builds (`okam/cipher.py`), but O-KAM Pro 3.0.43 and BW4-Plus `20.121.102.41` ship **five** distinct CS2 cluster keys (`vstarcam2018`, `vstarcam2019`, `vstarcam2021`, `veepai2023`, `veepai2024`, plus dynamic keys via unauthenticated `POST https://authentication.eye4.cn/getInitstring`) and **eight** `DAS-` `HLP2P` clusters (with virtual UIDs resolved via unauthenticated `GET https://vuid.eye4.cn?vuid=<uid>`). `cs2p2p_Run_recv_LanSearch` silently drops `F1 30` probes encrypted with the wrong key. Both listener threads call `https://vuid-<area>.eye4.cn` and require HTTP `200` (`type=1` starts `PPPP`, `type=2` starts `HLP2P`) before initializing P2P. If a unit is assigned `HLP2P`, UDP `32108` is never bound. Client-side five-key probing in `discovery.py`/`OkamSession` and `vuid.eye4.cn`+`getInitstring` enrichment are implemented within existing timeout budgets, but remain **unverified live** on BW4-Plus or any non-`vstarcam2019` unit; whether all eight `DAS-` clusters share identical `HLP2P` UDP `65530` wire framing and encryption beyond the live-verified `10.201.120.54` build is also **unresolved / unverified live**.
@@ -86,7 +87,9 @@ Not separately re-analyzed on `10.201.120.54` (verify live): `TimingPlanProc` bi
     is an internal socket (port `81`/`8081` or config). 86 CGIs total (81 in dispatch table + 5
     inline in `vp_cgi_parse`, incl. `snapshot.cgi`, `livestream.cgi`, `audiostream.cgi`; omits
     `get_rtsp.cgi`, `get_onvif.cgi`, `set_onvif.cgi`, `get_misc.cgi`, `get_alarmlog.cgi`,
-    `get_log.cgi`).
+    `get_log.cgi`). Inline `snapshot.cgi` was live-verified returning empty (`0` bytes, no JPEG)
+    over P2P in both app-open and motion-wake runs (2026-12-28; see
+    [../cgi-reference.md](../cgi-reference.md)), so still capture cannot rely on `snapshot.cgi`.
   - **Auth / `DualAuthentication` / `ExUser`:** `support_Plaintext_Pwd` is hardcoded `0` in
     `get_status.cgi`. Struct field `+0x1d8` is `ExUserSwitch` (written by `set_users.cgi` when
     `pwd_change_realtime` is sent; read by `get_status.cgi` to emit `DualAuthentication=0` or `2` +
@@ -102,9 +105,98 @@ Not separately re-analyzed on `10.201.120.54` (verify live): `TimingPlanProc` bi
     separate cloud control/binding/shadow/LPC MQTT broker. `cmd=2106` (`lowPower`) is active.
   - **Next live test (issue #2):** probe `HLP2P` (`UDP 65530` beacon/unicast + check TCP `65528`),
     retry `PPPP` (`32108`) across a fresh wake window (0–60 s) rather than only during active live
-    view, check TCP `81`/`554`/`8081`/`9001`/`10080`/`10554`/`10555`/`65528`, confirm which
-    P2P stack is assigned on wake, and live-verify `get_status.cgi` `var result="ok"` and
-    multi-candidate cloud account matching (`securityPwd`/`security`/fallback chain) on real hardware.
+    view, check TCP `81`/`554`/`8081`/`9001`/`10080`/`10554`/`10555`/`65528`, confirm `DAS-`
+    `HLP2P` stack assignment / genericity, and verify remaining unverified items (`substream=2` vs
+    `substream=4` semantics, live video codec & `ffmpeg` decode on HA hosts, five-key CS2 probing /
+    `F1 42` -> `F1 43` readiness ack, `PPPP` probe-session reuse, `current_users` buffer bug,
+    `irled_pwm_ctrl`/`param=5`/`param=3`/`param=102` traps, and `cmd=2106`).
+  - **P2P channel-1 snapshot cache & live-view proxy (implemented; direct LAN ch1 delivery/stop & empty `snapshot.cgi` live-verified 2026-12-28 on `20.121.102.41`; codec/`ffmpeg` HA decode, HA live-view playback & `substream` semantics still open):**
+    - `okam/session.py` demuxes classic `PPPP` channel-1 (`d1 01`) `0xa815aa55` frames (32-byte
+      header, skips AI metadata trailer when `ext_flag == 0x64`) with explicit bounds:
+      `MEDIA_QUEUE_MAX_FRAMES=64`, `MEDIA_QUEUE_MAX_BYTES=4 MiB` (drop-oldest),
+      `MEDIA_BUFFER_MAX_BYTES=4 MiB` (reassembly & OOO byte cap), `MEDIA_OOO_MAX_PACKETS=64`
+      (dedupe + 16-bit seq wraparound + out-of-order reassembly; unbuffered overflow left unACKed
+      so the camera retransmits), `MAX_MEDIA_FRAME_BYTES=8 MiB` (effective total
+      `32 + length + ext_len <= 4 MiB`), DRW ACK on `d1 01`, bounded stale drain (`256` packets /
+      `0.1 s`), and `0.8 s` control CGI retransmit under ch1 flood. When `capture=False`, ch1 DRW
+      packets are ACKed without buffering.
+    - `okam/livestream.py` sends `livestream.cgi?streamid=10&substream=2&` (enabling ch1 capture
+      before sending) and `livestream.cgi?streamid=16&substream=0&` on teardown only when started,
+      skips audio frames (`6 <= frame_type < 16`), inspects 3-byte/4-byte Annex-B start codes for
+      both H.264 (SPS `7`, PPS `8`, IDR `5`, slice `1`) and single-layer HEVC (VPS `32`, SPS `33`,
+      PPS `34`, IDR/CRA `19..21`, TRAIL `0..1`) with `frame_type in (0x10, 0x11)` tie-breaker,
+      enforces `DEFAULT_SNAPSHOT_MAX_FRAMES=10` / `DEFAULT_SNAPSHOT_TIMEOUT=6.0 s` /
+      `MAX_DECODE_INPUT_BYTES=4 MiB`, maintains `PreambleCache` (`MAX_PREAMBLE_BYTES=1 MiB`,
+      `MAX_SCAN_BYTES=4 MiB`) for newest SPS/PPS/(VPS)+IDR units, builds safe `ffmpeg` MPEG-TS
+      remux argv (`-c:v copy -f mpegts`, `shell=False`) with `terminate_muxer` (`2.0 s` term /
+      `2.0 s` kill), and decodes Annex-B IDR bundles to JPEG via `ffmpeg`
+      (`DEFAULT_FFMPEG_TIMEOUT=5.0 s`, clean `None` degradation when `ffmpeg` is absent).
+    - `okam/liveview_proxy.py` runs an experimental stdlib `asyncio` loopback HTTP MPEG-TS server
+      (`LoopbackLiveViewServer`, strictly `127.0.0.1:0`, `reuse_address=False`) backed by a
+      refcounted `LiveViewSessionManager`:
+      - Single dedicated `OkamSessionMediaSource` owned exclusively by the pump thread (never
+        `coordinator._session`, never holding `coordinator._lock`), fanning out one shared
+        `ffmpeg -c:v copy -f mpegts` subprocess across concurrent HTTP viewers (caching PAT/PMT
+        for late joiners).
+      - `stream_source()` is strictly lazy (no P2P session opens until an authorized HTTP `GET`
+        arrives) and returns a stable HTTP Basic Auth URL
+        `http://okam:<token>@127.0.0.1:<ephemeral>/stream/live.ts` so Home Assistant's `stream`
+        credential redactor masks the token in logs automatically and Home Assistant's cached
+        `Stream.source` stays valid across idle teardowns and internal pump restarts (the server
+        also accepts a `?token=` query fallback).
+      - One `secrets.token_urlsafe(32)` token is minted per `LoopbackLiveViewServer` lifetime on
+        `start()`, verified in constant time via `hmac.compare_digest()`, does not expire while
+        unused (`DEFAULT_UNUSED_TOKEN_TTL=0.0`, retained for signature compatibility only), stays
+        valid across idle teardowns and pump restarts (with internal `_generation` counters used
+        solely for pump/timer fencing), is cleared only on `LoopbackLiveViewServer.close()` (which
+        cancels active client handler tasks before `wait_closed()` so entity removal does not block
+        on open viewers, while `camera.py` also clears and stops any cached `self.stream`), and is
+        never logged or exported (`diagnostics.py` redacts `stream_source`/`stream_url` and exports
+        token-free `liveview` summary counters).
+      - Explicit server and queue bounds: `DEFAULT_MAX_HTTP_CONNECTIONS=16`,
+        `DEFAULT_MAX_ACTIVE_VIEWERS=8`, `MAX_HTTP_HEADER_BYTES=16 KiB`,
+        `MAX_HTTP_TARGET_BYTES=512`, `HTTP_READ_TIMEOUT=5.0 s`, `HTTP_WRITE_TIMEOUT=5.0 s`,
+        per-client drop-oldest `ClientQueue` (`DEFAULT_CLIENT_MAX_CHUNKS=16`,
+        `DEFAULT_CLIENT_MAX_BYTES=512 KiB`), `DEFAULT_PREAMBLE_WAIT_TIMEOUT=5.0 s`,
+        `MAX_ARCHIVED_CLIENT_STATS=32`, and `STDERR_TAIL_MAX_BYTES=4096`.
+      - Idle teardown fires after `DEFAULT_LIVEVIEW_IDLE_SECONDS=20.0 s` with zero viewers and
+        zero snapshot holders; in Home Assistant, the `stream` worker holds the HTTP connection
+        open for ~5 minutes after frontend close before disconnecting, so the camera remains awake
+        for that hold window plus the 20 s idle grace.
+      - When live view is active, `camera.py` calls
+        `grab_snapshot_bundle(timeout=2.0, allow_start=False)` to reuse the live session's
+        `PreambleCache` without ever implicitly starting a live-view session for a snapshot; if
+        inactive or stopped concurrently, it falls back to a short-lived dedicated PPPP grab.
+    - `okam/snapshot_cache.py` & `okam/placeholders.py`: in-memory per-camera `SnapshotCache`
+      (`DEFAULT_SNAPSHOT_CACHE_TTL=10.0 s`, `MAX_SNAPSHOT_CACHE_TTL=30.0 s`, single-flight
+      coalescing via `asyncio.shield`, stale-on-error serving up to
+      `DEFAULT_SNAPSHOT_GRACE_SECONDS=300.0 s` / 5 min, `DEFAULT_SNAPSHOT_CACHE_MAX_BYTES=16 MiB`
+      LRU eviction; failures never cached; token-free `snapshot_cache` counters in diagnostics).
+      Pure-stdlib `960x540` sleeping/waking placeholder PNGs (`placeholders.py`) exist only as
+      internal/preparatory fallbacks in `resolve_for_state(..., allow_wake=False)` — because
+      `OkamP2PSnapshotCamera.available` inherits coordinator availability, entities become
+      `unavailable` in Home Assistant while a camera sleeps (cards show Unavailable rather than
+      placeholders), and no wake client is shipped.
+    - `camera.py` gates on closed RTSP ports (`10554..10558`) plus `support_Plaintext_Pwd=0` or
+      non-zero `support_low_power` (ignoring the stubbed `support_rtspTls=1`), creating a single
+      `OkamP2PSnapshotCamera` (`CameraEntityFeature.STREAM` on classic `PPPP` when host `ffmpeg`
+      is found, otherwise `CameraEntityFeature(0)`; serialized snapshot grabs via `asyncio.Lock`,
+      no wake, no polling). `HLP2P` non-zero channel framing remains unverified, so `HLP2P`
+      no-RTSP entities report `available=False` with no stream, and `session.py`/`livestream.py`/
+      `liveview_proxy.py` refuse `HLP2P` channel-1 capture.
+    - **Parameter deviation noted statically:** on `BW4-Plus` `vp_project` (`0x432fa8`,
+      `cid=0x3002`, `resp=0x6037`), `0 <= substream < 4 || substream == 100` logs main stream
+      (`chn=0`, vs `substream >= 4` for sub stream `chn=1`), whereas mains `10.201.120.x (build .45)`
+      routes `0`/`1` to stream 1, `3`/`4` to stream 0, and skips `2`. `streamid=16` clears
+      `0xee01`/`0xee02` regardless of `substream`. Channel-1 write path is confirmed in `BW4-Plus`
+      (`0x4317c0` -> `channel=1`).
+    - **Live status (2026-12-28 on `20.121.102.41`):** direct LAN PPPP channel-1 delivery
+      (`frame_type` `0x00` then `0x01`, zero drops, clean stop) and empty `snapshot.cgi` (`0`
+      bytes, no JPEG) are confirmed in both app-open and motion-wake runs (see
+      [../cgi-reference.md](../cgi-reference.md)). **Still open:** live video codec (`h264` vs
+      `hevc`), `substream=2` vs `substream=4` stream/resolution difference, `ffmpeg` JPEG decode
+      and Home Assistant MPEG-TS live-view playback end-to-end on real hardware, and `HLP2P`
+      channel-1 framing.
 
 #### Static feature diff: `BW4-Plus` (`20.121.102.41` `vp_project`) vs mains (`10.201.120.x (build .45)` `encoder`) — unverified live
 
@@ -115,7 +207,7 @@ Ingenic ISP wrappers:
 | Area | Verdict | Static diff summary |
 | --- | --- | --- |
 | CGI inventory | Different | `113` unique bare `*.cgi` strings in `10.201.120.x (build .45)` (`102` tabled + `11` non-tabled) vs `86` in `20.121.102.41` (`81` tabled + `5` inline); `62` shared. All `21` CGIs called by `okam_local` exist on `BW4-Plus` (`get_rtsp.cgi`, `get_onvif.cgi`, `set_onvif.cgi`, `get_misc.cgi`, `get_apwifi.cgi`, `get_alarmlog.cgi`, `get_log.cgi` are mains-only; `get_dashboard.cgi`, `set_led_status.cgi`, `get/set_led_conf.cgi`, battery/sensor CGIs are `BW4-Plus`-only). `irled_pwm_ctrl.cgi`, `set_debug_alarm.cgi`, `set_debug_at.cgi`, and `wifi_scan.cgi` differ in table `cid`/`resp_id`. |
-| `get_status.cgi` flags & telemetry | Different | `BW4-Plus` emits `result= 0;\r\nvar result="ok";\r\n` (likewise `get_params.cgi`, `set_users.cgi`, `set_ipc_binding_info.cgi` — static trace only, pending live confirmation), overwriting `result` to `"ok"` in keep-last key/value parsers; `okam_local` accepts `"0"` or `"ok"` via `is_ok_result()`. `BW4-Plus` also hardcodes `support_Plaintext_Pwd=0`, `sys_cpu=50`, `support_rtspTls=1` (no RTSP server exists), emits `sys_mem_used`/`sys_mem_free` in KiB (`sysinfo()` bytes `>> 10`), and has a buffer-offset bug where `current_users`/`max_support_users` (and `cameraMode`/`OEM_CODE`) overwrite each other instead of advancing the output cursor. `10.201.120.x (build .45)` does not emit `var result="ok";`, `support_Plaintext_Pwd`, or `app_version`, and emits `customer_code` (renamed `customerCode` on `BW4-Plus`). |
+| `get_status.cgi` flags & telemetry | Different | `BW4-Plus` emits `result= 0;\r\nvar result="ok";\r\n` (live-verified on `20.121.102.41` 2026-12-28 in [../cgi-reference.md](../cgi-reference.md); `get_params.cgi`, `set_users.cgi`, `set_ipc_binding_info.cgi` remain static-only), overwriting `result` to `"ok"` in keep-last key/value parsers; `okam_local` accepts `"0"` or `"ok"` via `is_ok_result()`. `BW4-Plus` also hardcodes `support_Plaintext_Pwd=0`, `sys_cpu=50`, `support_rtspTls=1` (no RTSP server exists), emits `sys_mem_used`/`sys_mem_free` in KiB (`sysinfo()` bytes `>> 10`), and has a buffer-offset bug where `current_users`/`max_support_users` (and `cameraMode`/`OEM_CODE`) overwrite each other instead of advancing the output cursor (static-only). `10.201.120.x (build .45)` does not emit `var result="ok";`, `support_Plaintext_Pwd`, or `app_version`, and emits `customer_code` (renamed `customerCode` on `BW4-Plus`). |
 | Image params (`camera_control.cgi`) | Same core / traps | Both link the same Ingenic T23Z ISP layer (`IMP_ISP_Tuning_SetBrightness`/`SetContrast_internal`/`SetSaturation`/`SetSharpness_internal`/`SetBcshHue`, `contrastjudge` callback only). Brightness (`param=1`), contrast (`param=2`), saturation (`param=8`), hue (`param=9`), and reset (`param=7` -> `128`) all pass `value & 0xff` (`0..255`, no clamp). **Traps on `BW4-Plus`:** `param=5` (flip/mirror) silently ignores `1` and `2` (only `0` and `3` act); `param=3` (anti-flicker) rotates `0->1, 1->2, else->0` before calling the ISP helper (verify live); `param=102` (synthetic alarm probe) is absent (silent `ok`); `param=24`/`25` (mic/speaker) scale `0..31` by `31.0` and gate on hardware flags. |
 | Night modes & starlight | Same 3 modes / no starlight | **No starlight / black-light mode** exists in either binary (`0` string hits). `BW4-Plus` `vp_capability_night_mode.c` implements only `night_vision_mode` `0` (IR/B&W), `1` (full color via white LED, optional schedule via `param=37`), and `2` (smart: IR -> 10 s white LED on detection), switching sensor FPS between `15` (day) and `10` (night). `cmd=4106` (`black_mode`) is stored/echoed with zero readers; `param=35` is an unimplemented stub. `support_full_color_night_vision_mode` is runtime config-driven on `BW4-Plus` (`wLed.Have==1 && wLed.PureWhiteLight==0` -> `wLed.Color==1`), whereas `10.201.120.x (build .45)` emits `1` whenever `wLed.Have==1 && wLed.PureWhiteLight==0`. |
 | Lights, IR PWM & siren | Different / stubs | `set_whiteled_value.cgi` adds `ledtimes` (auto-off timer) on `BW4-Plus`; both hardcode `manual_light_status=0` in `get_status.cgi` when PWM is enabled (`get_whiteled_value.cgi` returns `light`). `irled_pwm_ctrl.cgi` write (`common=1`) is a **dead stub** on `BW4-Plus` (saves config, logs unimplemented error, omits `var value=` echo). `cmd=2109` `alarmLed` drives GPIO `25` when equipped; `get_led_conf.cgi`/`set_led_conf.cgi` are empty stubs; `set_led_status.cgi` toggles `red`/`blue` GPIOs. Both `siren` and white LED suppress output when battery `< 20%`. |
@@ -141,4 +233,4 @@ Ingenic ISP wrappers:
 - Binary-verify the `0x43b624` / `0x4159d0` dispatch slots and the 102 vs 77 endpoint count, then update [../cgi-reference.md](../cgi-reference.md) and `AGENTS.md` rule 9 in the same change.
 - Run the second-firmware live detection/push proof on `10.201.120.54` (test plan in [alarms-and-recording.md](alarms-and-recording.md)).
 - Live-check `alarmLed` strobe on a unit that has one; identify a capability flag before exposing any entity.
-- `BMW1` and `BW4-Plus` (`20.121.102.41`) battery notes remain static/community cross-refs until live-verified on real battery hardware (pending reporter diagnostics for `BW4-Plus` stack assignment, five-key CS2 probing / `F1 42` -> `F1 43` readiness ack, wake-window UDP `32108` timing, `get_status.cgi` `var result="ok"` + multi-candidate cloud matching, and `DAS-` `HLP2P` cluster genericity).
+- `BMW1` and remaining `BW4-Plus` (`20.121.102.41`) battery notes stay static/community cross-refs until live-verified on real hardware (beyond the 2026-12-28 live results in [../cgi-reference.md](../cgi-reference.md), still pending: `substream=2` vs `substream=4` semantics, live video codec, `ffmpeg` JPEG decode & Home Assistant live-view MPEG-TS playback on real hardware, `HLP2P` ch1 framing, `BW4-Plus` stack assignment, five-key CS2 probing / `F1 42` -> `F1 43` readiness ack, wake-window UDP `32108` timing, `PPPP` probe-session reuse, `DAS-` `HLP2P` cluster genericity, `current_users` buffer bug, and `irled_pwm_ctrl`/`param=5`/`param=3`/`param=102`/`cmd=2106` behavior).

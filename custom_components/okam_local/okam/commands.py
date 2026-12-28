@@ -838,3 +838,37 @@ class OkamClient:
             ],
             expect="result=",
         )
+
+    # -- P2P livestream (channel 1, 0xa815aa55 framing) ----------------------
+
+    def start_livestream(
+        self, session: OkamSession, substream: int = 2
+    ) -> dict[str, str]:
+        """Start channel-1 livestream (`livestream.cgi?streamid=10&substream=<N>&`).
+
+        Enables bounded media capture before sending the request so an immediate
+        initial keyframe arriving ahead of the CGI reply is not lost.
+        """
+        session.set_media_capture(True)
+        try:
+            return self.request(
+                session,
+                "livestream.cgi",
+                [("streamid", "10"), ("substream", str(int(substream)))],
+                expect="result=",
+            )
+        except Exception:
+            session.set_media_capture(False)
+            raise
+
+    def stop_livestream(self, session: OkamSession) -> dict[str, str]:
+        """Stop channel-1 livestream (`livestream.cgi?streamid=16&substream=0&`)."""
+        try:
+            return self.request(
+                session,
+                "livestream.cgi",
+                [("streamid", "16"), ("substream", "0")],
+                expect="result=",
+            )
+        finally:
+            session.set_media_capture(False)

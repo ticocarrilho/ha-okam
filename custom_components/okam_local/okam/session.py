@@ -15,7 +15,9 @@ from __future__ import annotations
 
 import re
 import socket
+import struct
 import time
+from collections import deque
 from dataclasses import dataclass
 from urllib.parse import quote
 
@@ -28,6 +30,49 @@ from .cipher import (
 )
 
 P2P_PORT = 32108
+MEDIA_CHANNEL = 1
+MEDIA_MAGIC = b"\x55\xaa\x15\xa8"  # 0xa815aa55 LE
+MEDIA_HEADER_SIZE = 32
+MAX_MEDIA_FRAME_BYTES = 8 * 1024 * 1024
+MEDIA_QUEUE_MAX_FRAMES = 64
+MEDIA_QUEUE_MAX_BYTES = 4 * 1024 * 1024
+MEDIA_BUFFER_MAX_BYTES = 4 * 1024 * 1024
+MEDIA_OOO_MAX_PACKETS = 64
+
+
+@dataclass(frozen=True)
+class MediaFrame:
+    """One parsed channel-1 media frame prefixed by the 32-byte 0xa815aa55 header."""
+
+    frame_type: int
+    ts_ms: int
+    ts_sec: int
+    seq: int
+    length: int
+    stream_marker: int
+    payload: bytes
+    ext_flag: int = 0
+    ext_len: int = 0
+
+    @property
+    def is_audio(self) -> bool:
+        """True for firmware audio frame types (6 <= type < 16)."""
+        return 6 <= self.frame_type < 16
+
+    @property
+    def is_video(self) -> bool:
+        """True for video frame types (0..5, 16..17)."""
+        return self.frame_type in (0, 1, 2, 3, 4, 5, 16, 17)
+
+    @property
+    def is_keyframe_hint(self) -> bool:
+        """True when header type hints a keyframe (0 or 16)."""
+        return self.frame_type in (0, 16)
+
+    @property
+    def is_h265_hint(self) -> bool:
+        """True when header type matches H.265 markers (0x10 / 0x11)."""
+        return self.frame_type in (0x10, 0x11)
 
 
 @dataclass
@@ -95,6 +140,227 @@ class OkamSession:
         self._seq = -1
         self._seen_error_rx: set[tuple[bytes, bytes]] = set()
         self._hlp2p = None
+        self._media_capture_enabled = False
+        self._media_queue: deque[MediaFrame] = deque()
+        self._media_queue_bytes = 0
+        self._media_buf = bytearray()
+        self._media_ooo: dict[int, bytes] = {}
+        self._media_ooo_bytes = 0
+        self._media_expected_seq: int | None = None
+        self._media_packets_rx = 0
+        self._media_duplicate_packets = 0
+        self._media_dropped_frames = 0
+        self._media_invalid_headers = 0
+
+    # -- media state ---------------------------------------------------------
+
+    @property
+    def media_stats(self) -> dict[str, int]:
+        """Sanitized bounded counters for channel-1 media demux."""
+        return {
+            "packets_rx": self._media_packets_rx,
+            "duplicate_packets": self._media_duplicate_packets,
+            "frames_queued": len(self._media_queue),
+            "queued_bytes": self._media_queue_bytes,
+            "dropped_frames": self._media_dropped_frames,
+            "invalid_headers": self._media_invalid_headers,
+            "ooo_buffered": len(self._media_ooo),
+        }
+
+    def clear_media_queue(self) -> None:
+        """Drop all queued channel-1 frames and reset reassembly state."""
+        self._media_queue.clear()
+        self._media_queue_bytes = 0
+        self._media_buf.clear()
+        self._media_ooo.clear()
+        self._media_ooo_bytes = 0
+        self._media_expected_seq = None
+
+    def set_media_capture(self, enabled: bool) -> None:
+        """Enable or disable channel-1 media capture during requests and stale drains."""
+        if enabled and (self._hlp2p is not None or self.creds.transport_uid):
+            raise OkamError("HLP2P channel-1 media demux is not yet verified")
+        self._media_capture_enabled = bool(enabled)
+        if not enabled:
+            self.clear_media_queue()
+
+    def pop_media_frame(self) -> MediaFrame | None:
+        """Pop the oldest queued channel-1 MediaFrame, or None if empty."""
+        if not self._media_queue:
+            return None
+        frame = self._media_queue.popleft()
+        self._media_queue_bytes -= len(frame.payload)
+        return frame
+
+    def _enqueue_media_frame(self, frame: MediaFrame) -> None:
+        """Append a parsed MediaFrame while enforcing frame and byte caps."""
+        plen = len(frame.payload)
+        if plen > MEDIA_QUEUE_MAX_BYTES:
+            self._media_dropped_frames += 1
+            return
+        while self._media_queue and (
+            len(self._media_queue) >= MEDIA_QUEUE_MAX_FRAMES
+            or self._media_queue_bytes + plen > MEDIA_QUEUE_MAX_BYTES
+        ):
+            dropped = self._media_queue.popleft()
+            self._media_queue_bytes -= len(dropped.payload)
+            self._media_dropped_frames += 1
+        self._media_queue.append(frame)
+        self._media_queue_bytes += plen
+
+    def _parse_media_buffer(self) -> None:
+        """Extract complete 0xa815aa55-framed packets from the reassembly buffer."""
+        buf = self._media_buf
+        while len(buf) >= MEDIA_HEADER_SIZE:
+            idx = buf.find(MEDIA_MAGIC)
+            if idx < 0:
+                self._media_invalid_headers += 1
+                # Retain trailing bytes that could start a split 4-byte magic.
+                keep = min(len(buf), len(MEDIA_MAGIC) - 1)
+                del buf[:-keep]
+                return
+            if idx > 0:
+                self._media_invalid_headers += 1
+                del buf[:idx]
+                if len(buf) < MEDIA_HEADER_SIZE:
+                    return
+            length = struct.unpack_from("<I", buf, 16)[0]
+            ext_flag = buf[23]
+            ext_len = struct.unpack_from("<H", buf, 24)[0] if ext_flag == 0x64 else 0
+            if length == 0 or length > MAX_MEDIA_FRAME_BYTES:
+                self._media_invalid_headers += 1
+                del buf[:1]
+                continue
+            total = MEDIA_HEADER_SIZE + length + ext_len
+            if total > MEDIA_BUFFER_MAX_BYTES:
+                self._media_dropped_frames += 1
+                del buf[:1]
+                continue
+            if len(buf) < total:
+                return
+            header = bytes(buf[:MEDIA_HEADER_SIZE])
+            payload = bytes(buf[MEDIA_HEADER_SIZE : MEDIA_HEADER_SIZE + length])
+            del buf[:total]
+            frame = MediaFrame(
+                frame_type=header[4],
+                ts_ms=struct.unpack_from("<H", header, 6)[0],
+                ts_sec=struct.unpack_from("<I", header, 8)[0],
+                seq=struct.unpack_from("<I", header, 12)[0],
+                length=length,
+                stream_marker=header[20],
+                payload=payload,
+                ext_flag=ext_flag,
+                ext_len=ext_len,
+            )
+            self._enqueue_media_frame(frame)
+
+    def _append_media_bytes(self, data: bytes) -> None:
+        if not data:
+            return
+        if len(data) > MEDIA_BUFFER_MAX_BYTES:
+            self._media_buf.clear()
+            self._media_dropped_frames += 1
+            return
+        if len(self._media_buf) + len(data) > MEDIA_BUFFER_MAX_BYTES:
+            self._media_buf.clear()
+            self._media_dropped_frames += 1
+        self._media_buf.extend(data)
+        self._parse_media_buffer()
+
+    def _handle_media_drw(self, plain: bytes, address: tuple[str, int], *, capture: bool) -> None:
+        """ACK and optionally reassemble a PPPP channel-1 (d1 01) DRW packet."""
+        if len(plain) < 8:
+            self._media_invalid_headers += 1
+            return
+        declared = int.from_bytes(plain[2:4], "big")
+        if declared < 4 or 4 + declared > len(plain):
+            self._media_invalid_headers += 1
+            return
+        seq_bytes = plain[6:8]
+        self.peer = address
+        if not capture:
+            self._ack(seq_bytes, channel=MEDIA_CHANNEL)
+            return
+        self._media_packets_rx += 1
+        payload = plain[8 : 4 + declared]
+        seq = int.from_bytes(seq_bytes, "big")
+        if self._media_expected_seq is None:
+            self._media_expected_seq = seq
+        expected = self._media_expected_seq
+        if seq == expected:
+            self._ack(seq_bytes, channel=MEDIA_CHANNEL)
+            self._append_media_bytes(payload)
+            expected = (expected + 1) & 0xFFFF
+            while expected in self._media_ooo:
+                chunk = self._media_ooo.pop(expected)
+                self._media_ooo_bytes -= len(chunk)
+                self._append_media_bytes(chunk)
+                expected = (expected + 1) & 0xFFFF
+            self._media_expected_seq = expected
+            return
+        distance = (seq - expected) & 0xFFFF
+        if distance == 0 or distance >= 0x8000 or seq in self._media_ooo:
+            self._ack(seq_bytes, channel=MEDIA_CHANNEL)
+            self._media_duplicate_packets += 1
+            return
+        if (
+            len(self._media_ooo) < MEDIA_OOO_MAX_PACKETS
+            and self._media_ooo_bytes + len(payload) <= MEDIA_BUFFER_MAX_BYTES
+        ):
+            self._ack(seq_bytes, channel=MEDIA_CHANNEL)
+            self._media_ooo[seq] = payload
+            self._media_ooo_bytes += len(payload)
+        else:
+            # Leave unbuffered future packets unACKed so the camera retransmits
+            # them once the missing earlier seq arrives and drains _media_ooo.
+            self._media_dropped_frames += 1
+
+    def read_media_frame(self, timeout: float = 2.0) -> MediaFrame | None:
+        """Return the next queued channel-1 MediaFrame, pumping UDP up to timeout."""
+        if self._hlp2p is not None or self.creds.transport_uid:
+            raise OkamError("HLP2P channel-1 media demux is not yet verified")
+        queued = self.pop_media_frame()
+        if queued is not None:
+            return queued
+        if self.sock is None:
+            raise OkamError("use session as a context manager")
+        deadline = time.monotonic() + max(0.0, timeout)
+        while time.monotonic() < deadline:
+            remaining = max(0.01, min(0.25, deadline - time.monotonic()))
+            self.sock.settimeout(remaining)
+            try:
+                packet, address = self.sock.recvfrom(65535)
+            except TimeoutError:
+                continue
+            plain = self.cipher.decrypt(packet)
+            ptype = plain[:2]
+            if ptype == b"\xf1\x41":
+                self.peer = address
+                self.sock.sendto(packet, address)
+                continue
+            if ptype == b"\xf1\x42":
+                self.peer = address
+                self._send_p2p_rdy_ack(address)
+                continue
+            if ptype == b"\xf1\x43":
+                self.peer = address
+                continue
+            if ptype == b"\xf1\xe0":
+                self.peer = address
+                self.sock.sendto(self.cipher.encrypt(b"\xf1\xe1\x00\x00"), address)
+                continue
+            if ptype == b"\xf1\xf0":
+                raise OkamError("camera closed P2P session")
+            if ptype == b"\xf1\xd0" and plain[4:6] == b"\xd1\x00":
+                if len(plain) >= 8:
+                    self._ack(plain[6:8], channel=0)
+                continue
+            if ptype == b"\xf1\xd0" and plain[4:6] == b"\xd1\x01":
+                self._handle_media_drw(plain, address, capture=True)
+                queued = self.pop_media_frame()
+                if queued is not None:
+                    return queued
+        return self.pop_media_frame()
 
     # -- low level -----------------------------------------------------------
 
@@ -105,6 +371,12 @@ class OkamSession:
 
     def __enter__(self) -> "OkamSession":
         self._seen_error_rx.clear()
+        self._media_capture_enabled = False
+        self.clear_media_queue()
+        self._media_packets_rx = 0
+        self._media_duplicate_packets = 0
+        self._media_dropped_frames = 0
+        self._media_invalid_headers = 0
         if self.creds.transport_uid:
             from .hlp2p import Hlp2pSession
 
@@ -195,6 +467,8 @@ class OkamSession:
 
     def __exit__(self, *exc) -> None:
         self._seen_error_rx.clear()
+        self._media_capture_enabled = False
+        self.clear_media_queue()
         if self._hlp2p is not None:
             self._hlp2p.__exit__(*exc)
             self._hlp2p = None
@@ -224,11 +498,13 @@ class OkamSession:
         )
         self.sock.sendto(self.cipher.encrypt(frame), self.peer)
 
-    def _ack(self, seq_bytes: bytes) -> None:
+    def _ack(self, seq_bytes: bytes, channel: int = 0) -> None:
         if self.sock is None or self.peer is None:
             raise OkamError("session is not open")
         self.sock.sendto(
-            self.cipher.encrypt(b"\xf1\xd1\x00\x06\xd1\x00\x00\x01" + seq_bytes),
+            self.cipher.encrypt(
+                b"\xf1\xd1\x00\x06\xd1" + bytes([channel]) + b"\x00\x01" + seq_bytes
+            ),
             self.peer,
         )
 
@@ -267,11 +543,15 @@ class OkamSession:
         self, request: bytes, expect: str, grace: float | None = None
     ) -> str:
         grace_window = self.config.grace_window if grace is None else grace
-        # drain any stale frames already queued before asking
+        # drain any stale frames already queued before asking (bounded so an
+        # active ch1 video stream cannot prevent sending the next CGI, e.g. stop)
         self.sock.settimeout(0.01)  # type: ignore[union-attr]
+        drain_deadline = time.monotonic() + 0.1
+        drained = 0
         try:
-            while True:
+            while drained < 256 and time.monotonic() < drain_deadline:
                 packet, address = self.sock.recvfrom(65535)  # type: ignore[union-attr]
+                drained += 1
                 if self._handle_stale(packet, address):
                     continue
         except (TimeoutError, BlockingIOError):
@@ -297,9 +577,17 @@ class OkamSession:
                     self._send_control(request, self._seq)
                     last_command = time.monotonic()
                 continue
-            last_rx = time.monotonic()
             plain = self.cipher.decrypt(packet)
             ptype = plain[:2]
+            if ptype == b"\xf1\xd0" and plain[4:6] == b"\xd1\x01":
+                self._handle_media_drw(
+                    plain, address, capture=self._media_capture_enabled
+                )
+                if not got_result and time.monotonic() - last_command > 0.8:
+                    self._send_control(request, self._seq)
+                    last_command = time.monotonic()
+                continue
+            last_rx = time.monotonic()
             if ptype == b"\xf1\x41":
                 self.peer = address
                 self.sock.sendto(packet, address)  # type: ignore[union-attr]
@@ -359,6 +647,10 @@ class OkamSession:
             self._send_p2p_rdy_ack(address)
         elif plain[:2] == b"\xf1\x43":
             self.peer = address
+        elif plain[:2] == b"\xf1\xd0" and plain[4:6] == b"\xd1\x01":
+            self._handle_media_drw(
+                plain, address, capture=self._media_capture_enabled
+            )
         elif plain[:2] == b"\xf1\xd0" and plain[4:6] == b"\xd1\x00":
             seq_bytes = plain[6:8]
             self._ack(seq_bytes)

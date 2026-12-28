@@ -3,6 +3,7 @@
 Cameras under test:
 - EVERSECU dual-lens (fixed + PTZ), `VE680XXXXXXRDIC`, firmware `ZH161.8.53.31`, CPU Ingenic T23-N, classic `PPPP` transport (verified 2026-12-14).
 - O-KAM / VeePai camera, firmware `10.201.120.54`, newer `HLP2P` (V4) transport (verified 2026-12-16, including cross-subnet / double-NAT).
+- `BW4-Plus` battery camera, firmware `20.121.102.41`, classic `PPPP` transport (narrowly scoped community verification 2026-12-28 across three units: `get_status.cgi` double result header + auth, direct LAN channel-1 `livestream.cgi` media delivery/stop, and empty `snapshot.cgi`; other endpoints remain unverified on this build).
 
 App: O-KAM Pro (`com.okampro.oksmart`). Findings documented through firmware analysis and
 behavioral testing for interoperability; no proprietary firmware binaries or copyrighted source
@@ -52,7 +53,22 @@ code are distributed. Everything below was verified live against real devices un
 - `eye4_authentication.cgi?loginAccount=<uid>&loginToken=<token>` unlocks the full session;
   `result= 0; eye4_auth=1;` on success. **Required** once `DualAuthentication=2` (`ExUserSwitch=1`)
   is active - otherwise privileged CGIs (`trans_cmd_string.cgi`, `get_rtsp.cgi`, `get_onvif.cgi`)
-  return `result=-2` (live-verified 2026-12-14 on `ZH161.8.53.31`).
+  return `result=-2` (live-verified 2026-12-14 on `ZH161.8.53.31`). Also verified succeeding on
+  `BW4-Plus` `20.121.102.41` alongside cloud-derived `security` + `doubleCheck` password
+  authentication (live-verified 2026-12-28 across three units).
+- **`livestream.cgi` direct LAN channel-1 media delivery (`BW4-Plus` `20.121.102.41`, live-verified 2026-12-28 across three units)**:
+  - Over direct LAN classic `PPPP`, `livestream.cgi?streamid=10&substream=2&` delivers channel-1
+    (`d1 01`) `0xa815aa55`-framed media packets in both app-open and motion-wake runs (no relay
+    required on direct LAN), with zero dropped frames observed.
+  - Observed `frame_type` (`hdr+0x04`) sequence on `20.121.102.41`: first media frame `0x00`,
+    followed by `0x01` frames (recorded strictly as observed on this firmware; do not generalize
+    to other `20.x` builds).
+  - `livestream.cgi?streamid=16&substream=0&` cleanly stops channel-1 media delivery.
+  - `substream=2` vs other substream selection semantics, codec/`ffmpeg` decode details,
+    Home Assistant live-view playback, audio downlink (`audiostream.cgi`), and `HLP2P` non-zero
+    channel framing remain unverified in
+    [research/audio-and-talkback.md](research/audio-and-talkback.md) and
+    [research/firmware-and-hardware.md](research/firmware-and-hardware.md).
 - **QR WiFi provisioning (live-verified 2026-12-15 on `ZH161.8.53.31`)**:
   In add-mode (factory-reset or unpaired, requires `/system/param/vuid.ini`), `parseQrcodeWifiInfoCjson` parses a plain JSON string (no base64/XOR; all values must be JSON strings):
   - **Cloud-free "Old App" format (`type=1`, `flag=0xf`)**: `{"BS":"","RS":"<SSID>","P":"<PASSWORD>","U":"<user_id>"}` - keeps `area=0` (offset `3986`), which **skips** the vendor cloud AppBind call and the 120-second `BindTimeoutCheckPth` WiFi-wipe timer. Camera chimes, says "Wireless connected", and stays unbound on the LAN ready for local adoption.
@@ -222,6 +238,10 @@ Stream params through this CGI are inert on `ZH161.8.53.31` (live-verified 2026-
 
 - `get_status.cgi` - full device status (incl. `app_version`, e.g. `ZH161.8.53.31`, `haveMotor`, `support_mutil_sensor_stream`,
   `current_users/max_support_users` (max 4), `preset_value` bitmask, `watch_preset`).
+  - On `BW4-Plus` `20.121.102.41` (live-verified 2026-12-28 across three units), `get_status.cgi`
+    returns `result= 0;` followed by `var result="ok";` (so keep-last parsers observe
+    `result="ok"` rather than `"0"`), and authenticates with the cloud-derived `security` +
+    `doubleCheck` password candidate.
 - `get_camera_params.cgi` - imaging/encoder params + `ircut`, `involume/outvolume`,
   `night_vision_mode`, `OSDEnable`, `speed` (PTZ speed), `cameratype=3`.
 - `get_params.cgi` - FULL config dump (network, wifi incl. `wifi_ssid` and `wifi_wpa_psk` / `wpa_psk` - never expose passwords, alarm config, `WebPwd`,
@@ -247,8 +267,10 @@ Stream params through this CGI are inert on `ZH161.8.53.31` (live-verified 2026-
   `moto_step_correct.cgi`.
 - `set_wifi.cgi` (WPA2-PSK AES association live-verified on `ZH161.8.53.31`, 2026-12-23): with all stored integer keys sent explicitly (`poweronen=0`, `enable=1`, `wps_enable=0`, `ssid`, `wpa_psk`, `mode=0`, `channel=0`, `encrypt=0`, `authtype=4`, `keyformat=0`, `defkey=0`), the camera associated onto the target router, obtained a DHCP lease, played the connected voice prompt, and answered ICMP and TCP (`10554`/`10555`/`10080`). Cross-subnet PPPP rediscovery (`UDP 32108`) received no reply (no post-move P2P readback; cause not yet isolated between inter-subnet NAT/firewall and UDP filtering); same-subnet HA auto-rediscovery end-to-end, `authtype=2/3/5`, open-network (`wpa_psk=""`) reconnect, and `enable=0` remain unverified in [research/provisioning-wifi-auth.md](research/provisioning-wifi-auth.md).
 - **Broken/fake (advertised, non-functional)**: ONVIF RelativeMove (200 OK, no motion),
-  AbsoluteMove, GetStatus position (always 0.0/0.0); ONVIF zoom spaces. `snapshot.cgi` not in
-  the P2P tunnel; ONVIF GetSnapshotUri returns a stale ephemeral port.
+  AbsoluteMove, GetStatus position (always 0.0/0.0); ONVIF zoom spaces. `snapshot.cgi` is not in
+  the P2P tunnel on `ZH161.8.53.31`, and on `BW4-Plus` `20.121.102.41` returned empty (`0` bytes,
+  no JPEG) over P2P in both app-open and motion-wake runs (live-verified 2026-12-28 across three
+  units); ONVIF GetSnapshotUri returns a stale ephemeral port.
 - **Deliberately NOT probed**: `set_formatsd`, `into_factory_mode`, `restore_factory`,
   `upgrade_firmware`, `set_users`, `set_network`, `set_wifi` (`enable=0`), `set_ipc_binding_info` (used in adoption; not probed ad-hoc),
   `record_fastplay` (known to deafen the tunnel).

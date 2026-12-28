@@ -65,6 +65,8 @@ TO_REDACT: set[str] = {
     "key",
     "master",
     "push_url",
+    "stream_source",
+    "stream_url",
     "timingPlanInfo",
 }
 
@@ -105,6 +107,16 @@ async def async_get_config_entry_diagnostics(
                 "arm_mode_seen": coordinator.detection_manager.state.arm_mode_seen,
             }
             if coordinator.detection_manager is not None
+            else {"status": "disabled"}
+        ),
+        "liveview": (
+            coordinator.liveview_proxy.stats().as_diagnostics_dict()
+            if getattr(coordinator, "liveview_proxy", None) is not None
+            else {"status": "disabled"}
+        ),
+        "snapshot_cache": (
+            coordinator.snapshot_cache.stats.as_dict()
+            if getattr(coordinator, "snapshot_cache", None) is not None
             else {"status": "disabled"}
         ),
         "status": async_redact_data(dict(data.status), TO_REDACT),

@@ -158,6 +158,71 @@ const DETAIL_FIELDS = [
 
 const DETAIL_KEYS = new Set(DETAIL_FIELDS.map(([key]) => key));
 
+const ALL_CARD_SECTIONS = [
+  "header",
+  "identify",
+  "preview",
+  "image",
+  "night",
+  "motion",
+  "ptz",
+  "details",
+];
+
+const PANE_ORDER = ["image", "night", "motion", "ptz", "details"];
+
+const PANE_TITLES = {
+  image: "Image",
+  night: "Night and light",
+  motion: "Motion",
+  ptz: "PTZ",
+};
+
+const PANE_SECTION_BY_KEY = new Map([
+  ["brightness", "image"],
+  ["contrast", "image"],
+  ["saturation", "image"],
+  ["reset_image_settings", "image"],
+  ["anti_flicker", "image"],
+  ["flip_mode", "image"],
+  ["osd", "image"],
+  ["clock_time_format", "image"],
+  ["clock_date_format", "image"],
+  ["day_night_mode", "night"],
+  ["night_mode", "night"],
+  ["ir_light_brightness", "night"],
+  ["spotlight", "night"],
+  ["hide_led", "night"],
+  ["local_motion", "motion"],
+  ["last_motion", "motion"],
+  ["humanoid_sensitivity", "motion"],
+  ["humanoid_frame", "motion"],
+  ["tracking", "motion"],
+  ["motion_arm", "motion"],
+  ["motion_alerts", "motion"],
+  ["motion_hold_seconds", "motion"],
+  ["ptz_up", "ptz"],
+  ["ptz_down", "ptz"],
+  ["ptz_left", "ptz"],
+  ["ptz_right", "ptz"],
+  ["ptz_stop", "ptz"],
+  ["preset1", "ptz"],
+  ["preset2", "ptz"],
+  ["preset3", "ptz"],
+  ["preset4", "ptz"],
+  ["preset5", "ptz"],
+  ["preset_set1", "ptz"],
+  ["preset_set2", "ptz"],
+  ["preset_set3", "ptz"],
+  ["preset_set4", "ptz"],
+  ["preset_set5", "ptz"],
+  ["patrol_horizontal", "ptz"],
+  ["patrol_vertical", "ptz"],
+  ["center", "ptz"],
+  ["default_preset", "ptz"],
+  ...DETAIL_FIELDS.map(([key]) => [key, "details"]),
+]);
+
 const FALLBACK_SUFFIX_MAP = [
   ["show_timestamp_on_video", "osd"],
   ["hide_status_led", "hide_led"],
@@ -237,6 +302,49 @@ function h(tag, attrs, ...children) {
     );
   }
   return el;
+}
+
+function syncChildList(parent, desired) {
+  const clean = desired.filter(Boolean);
+  const existing = Array.from(parent.children || []);
+  if (
+    existing.length === clean.length &&
+    existing.every((ch, idx) => ch === clean[idx])
+  ) {
+    return;
+  }
+  if (
+    typeof parent.insertBefore !== "function" ||
+    typeof parent.removeChild !== "function"
+  ) {
+    parent.replaceChildren(...clean);
+    return;
+  }
+  const desiredSet = new Set(clean);
+  for (const ch of existing) {
+    if (!desiredSet.has(ch)) {
+      parent.removeChild(ch);
+    }
+  }
+  for (let i = 0; i < clean.length; i += 1) {
+    const want = clean[i];
+    const current = (parent.children || [])[i] || null;
+    if (current !== want) {
+      parent.insertBefore(want, current);
+    }
+  }
+}
+
+function setBoolAttr(el, name, enabled) {
+  if (enabled) {
+    el.setAttribute(name, "");
+    el[name] = true;
+  } else {
+    if (typeof el.removeAttribute === "function") {
+      el.removeAttribute(name);
+    }
+    el[name] = false;
+  }
 }
 
 function formatOption(opt) {
@@ -573,6 +681,7 @@ class OkamLocalPanel extends HTMLElement {
     this._loadError = null;
     this._lastStatesRef = null;
     this._dragging = false;
+    this._draggingDeviceKey = null;
     this._activePtz = null;
     this._pendingRender = false;
     this._hasRendered = false;
@@ -582,7 +691,12 @@ class OkamLocalPanel extends HTMLElement {
     this._previewTsByEntity = new Map();
     this._previewLastBasisByEntity = new Map();
     this._detailsKeyByEntity = new Map();
+    this._entityTargets = new Map();
+    this._cardSlots = new Map();
+    this._renderedStructure = null;
+    this._dirtySectionsByDevice = new Map();
     this._visiblePreviews = new Set();
+    this._observedPreviewImgs = new Map();
     this._previewObserver = null;
     this._previewTimer = null;
     this._flashTimers = new Map();
@@ -624,6 +738,50 @@ class OkamLocalPanel extends HTMLElement {
     return false;
   }
 
+  _activeElementDeviceKey(el) {
+    if (!el) return null;
+    if (typeof el.getAttribute === "function") {
+      const direct = el.getAttribute("data-device-key");
+      if (direct) return direct;
+    }
+    if (typeof el.closest === "function") {
+      const card = el.closest("article.camera-block");
+      if (card && typeof card.getAttribute === "function") {
+        return card.getAttribute("data-device-key");
+      }
+    }
+    let cur = el.parentNode;
+    while (cur) {
+      if (typeof cur.getAttribute === "function") {
+        const k = cur.getAttribute("data-device-key");
+        if (k) return k;
+      }
+      cur = cur.parentNode;
+    }
+    return null;
+  }
+
+  _deferredDeviceKeys() {
+    const keys = new Set();
+    let global = false;
+    if (this._dragging) {
+      if (this._draggingDeviceKey) keys.add(this._draggingDeviceKey);
+      else global = true;
+    }
+    if (this._activePtz !== null) {
+      if (this._activePtz.deviceKey) keys.add(this._activePtz.deviceKey);
+      else global = true;
+    }
+    if (this._isSelectFocused() || this._isRenameInputFocused()) {
+      const k = this._activeElementDeviceKey(
+        this.shadowRoot && this.shadowRoot.activeElement
+      );
+      if (k) keys.add(k);
+      else global = true;
+    }
+    return { global, keys };
+  }
+
   _isRenderDeferred() {
     return Boolean(
       this._dragging ||
@@ -633,11 +791,84 @@ class OkamLocalPanel extends HTMLElement {
     );
   }
 
+  _markDeviceDirty(devKey, sections = ALL_CARD_SECTIONS) {
+    if (!devKey) return;
+    let set = this._dirtySectionsByDevice.get(devKey);
+    if (!set) {
+      set = new Set();
+      this._dirtySectionsByDevice.set(devKey, set);
+    }
+    for (const sec of sections) set.add(sec);
+  }
+
+  _markAllDirty(sections = ALL_CARD_SECTIONS) {
+    for (const dev of this._devices) {
+      this._markDeviceDirty(deviceKey(dev), sections);
+    }
+  }
+
+  _markEntityDirty(entityId, extraSection = null) {
+    const targets = this._entityTargets.get(entityId);
+    if (!targets || !targets.length) return;
+    for (const { devKey, section } of targets) {
+      this._markDeviceDirty(
+        devKey,
+        extraSection ? [section, extraSection] : [section]
+      );
+    }
+  }
+
+  _recordEntityDirty(dirtyByDevice, entityId) {
+    const targets = this._entityTargets.get(entityId);
+    if (!targets) return;
+    for (const { devKey, section } of targets) {
+      let set = dirtyByDevice.get(devKey);
+      if (!set) {
+        set = new Set();
+        dirtyByDevice.set(devKey, set);
+      }
+      set.add(section);
+    }
+  }
+
+  _mergeDirtySections(dirtyByDevice) {
+    for (const [devKey, sections] of dirtyByDevice.entries()) {
+      this._markDeviceDirty(devKey, sections);
+    }
+  }
+
   _requestRender() {
-    if (this._isRenderDeferred()) {
+    if (this._shouldStructuralRebuild()) {
+      if (this._isRenderDeferred()) {
+        this._pendingRender = true;
+      } else {
+        this._render();
+      }
+      return;
+    }
+    const { global, keys: deferredKeys } = this._deferredDeviceKeys();
+    if (global) {
       this._pendingRender = true;
-    } else {
+      return;
+    }
+    if (deferredKeys.size === 0) {
       this._render();
+      return;
+    }
+    let hasReadyDirty = false;
+    let hasDeferredDirty = false;
+    for (const devKey of this._dirtySectionsByDevice.keys()) {
+      if (deferredKeys.has(devKey)) {
+        hasDeferredDirty = true;
+      } else {
+        hasReadyDirty = true;
+      }
+    }
+    if (hasDeferredDirty) {
+      this._pendingRender = true;
+    }
+    if (hasReadyDirty) {
+      this._render({ skipDeviceKeys: deferredKeys });
     }
   }
 
@@ -689,23 +920,15 @@ class OkamLocalPanel extends HTMLElement {
   }
 
   _isPreviewVisible(entityId) {
-    if (!this._previewObserver) return true;
+    if (typeof IntersectionObserver !== "function") return true;
+    if (!this._previewObserver) return false;
     return this._visiblePreviews.has(entityId);
   }
 
-  _syncPreviewObservers() {
-    if (!this.shadowRoot) return;
-    const imgs = this.shadowRoot.querySelectorAll("img.preview-img");
+  _ensurePreviewObserver() {
     if (typeof IntersectionObserver !== "function") {
       this._previewObserver = null;
-      return;
-    }
-    if (!imgs.length) {
-      if (this._previewObserver && typeof this._previewObserver.disconnect === "function") {
-        this._previewObserver.disconnect();
-      }
-      this._visiblePreviews.clear();
-      return;
+      return null;
     }
     if (!this._previewObserver) {
       this._previewObserver = new IntersectionObserver(
@@ -727,15 +950,76 @@ class OkamLocalPanel extends HTMLElement {
         },
         { rootMargin: PREVIEW_IO_ROOT_MARGIN }
       );
-    } else if (typeof this._previewObserver.disconnect === "function") {
-      this._previewObserver.disconnect();
     }
+    return this._previewObserver;
+  }
+
+  _observePreviewImg(entityId, img) {
+    if (!entityId || !img) return;
+    const obs = this._ensurePreviewObserver();
+    if (!obs) return;
+    const prevImg = this._observedPreviewImgs.get(entityId);
+    if (prevImg === img) return;
+    if (prevImg && typeof obs.unobserve === "function") {
+      obs.unobserve(prevImg);
+    }
+    if (typeof obs.observe === "function") {
+      obs.observe(img);
+    }
+    this._observedPreviewImgs.set(entityId, img);
+  }
+
+  _unobservePreviewImg(entityId, img) {
+    if (entityId) {
+      this._visiblePreviews.delete(entityId);
+      if (this._observedPreviewImgs.get(entityId) === img) {
+        this._observedPreviewImgs.delete(entityId);
+      }
+    }
+    if (!this._previewObserver) return;
+    if (img && typeof this._previewObserver.unobserve === "function") {
+      this._previewObserver.unobserve(img);
+      if (
+        this._observedPreviewImgs.size === 0 &&
+        typeof this._previewObserver.disconnect === "function"
+      ) {
+        this._previewObserver.disconnect();
+      }
+    } else {
+      this._syncPreviewObservers();
+    }
+  }
+
+  _syncPreviewObservers() {
+    if (!this.shadowRoot) return;
+    const imgs = this.shadowRoot.querySelectorAll("img.preview-img");
+    if (typeof IntersectionObserver !== "function") {
+      this._previewObserver = null;
+      this._observedPreviewImgs.clear();
+      return;
+    }
+    if (!imgs.length) {
+      if (this._previewObserver && typeof this._previewObserver.disconnect === "function") {
+        this._previewObserver.disconnect();
+      }
+      this._visiblePreviews.clear();
+      this._observedPreviewImgs.clear();
+      return;
+    }
+    const obs = this._ensurePreviewObserver();
+    if (obs && typeof obs.disconnect === "function") {
+      obs.disconnect();
+    }
+    this._observedPreviewImgs.clear();
     const activeIds = new Set();
     for (const img of imgs) {
       const eid = img.getAttribute("data-entity-id");
-      if (eid) activeIds.add(eid);
-      if (typeof this._previewObserver.observe === "function") {
-        this._previewObserver.observe(img);
+      if (eid) {
+        activeIds.add(eid);
+        this._observedPreviewImgs.set(eid, img);
+      }
+      if (obs && typeof obs.observe === "function") {
+        obs.observe(img);
       }
     }
     for (const eid of Array.from(this._visiblePreviews)) {
@@ -743,20 +1027,31 @@ class OkamLocalPanel extends HTMLElement {
     }
   }
 
+  _findPreviewImg(entityId) {
+    for (const slot of this._cardSlots.values()) {
+      if (slot.previewImg && slot.previewEntityId === entityId) {
+        return slot.previewImg;
+      }
+    }
+    if (!this.shadowRoot) return null;
+    const imgs = this.shadowRoot.querySelectorAll("img.preview-img");
+    for (const img of imgs) {
+      if (img.getAttribute("data-entity-id") === entityId) return img;
+    }
+    return null;
+  }
+
   _updatePreviewImgInPlace(entityId, freshPic, now) {
     if (!this.shadowRoot || !isSafeImageUrl(freshPic)) return false;
     const hidden = typeof document !== "undefined" && Boolean(document.hidden);
-    const imgs = this.shadowRoot.querySelectorAll("img.preview-img");
-    for (const img of imgs) {
-      if (img.getAttribute("data-entity-id") !== entityId) continue;
-      img.setAttribute("data-base-src", freshPic);
-      if (!hidden && this._isPreviewVisible(entityId)) {
-        const ts = this._bumpPreviewTimestamp(entityId, now, true);
-        img.setAttribute("src", cacheBustedUrl(freshPic, ts));
-      }
-      return true;
+    const img = this._findPreviewImg(entityId);
+    if (!img) return false;
+    img.setAttribute("data-base-src", freshPic);
+    if (!hidden && this._isPreviewVisible(entityId)) {
+      const ts = this._bumpPreviewTimestamp(entityId, now, true);
+      img.setAttribute("src", cacheBustedUrl(freshPic, ts));
     }
-    return false;
+    return true;
   }
 
   // Home Assistant reassigns `panel.hass` whenever any entity state updates.
@@ -768,17 +1063,43 @@ class OkamLocalPanel extends HTMLElement {
     if (!this._registryLoaded && hass && !this._loading) {
       this._loadRegistries();
     }
-    if (!prev || this._trackedStatesChanged(prev.states, hass ? hass.states : null)) {
+    const adminChanged = Boolean(
+      prev &&
+        hass &&
+        Boolean(!prev.user || prev.user.is_admin !== false) !==
+          Boolean(!hass.user || hass.user.is_admin !== false)
+    );
+    if (
+      !prev ||
+      adminChanged ||
+      this._trackedStatesChanged(prev.states, hass ? hass.states : null)
+    ) {
       const now = Date.now();
+      const hidden = typeof document !== "undefined" && Boolean(document.hidden);
       const prevStates = prev && prev.states;
       const nextStates = hass && hass.states;
       let canPatchInPlace = Boolean(
-        this._hasRendered && this._registryLoaded && prevStates && nextStates
+        !adminChanged && this._hasRendered && this._registryLoaded && prevStates && nextStates
       );
       let onlyClosedDetails = Boolean(
-        this._hasRendered && this._registryLoaded && prevStates && nextStates
+        !adminChanged && this._hasRendered && this._registryLoaded && prevStates && nextStates
       );
       const changedPicEntities = [];
+      const dirtyByDevice = new Map();
+      let needsFullDirty = Boolean(
+        !this._hasRendered || !this._registryLoaded || !prevStates || !nextStates
+      );
+      if (adminChanged) {
+        for (const dev of this._devices) {
+          const dk = deviceKey(dev);
+          let set = dirtyByDevice.get(dk);
+          if (!set) {
+            set = new Set();
+            dirtyByDevice.set(dk, set);
+          }
+          set.add("identify");
+        }
+      }
       if (prevStates && nextStates) {
         const cameraIds = new Set(
           this._devices.map((d) => d.cameraEntityId).filter(Boolean)
@@ -787,9 +1108,10 @@ class OkamLocalPanel extends HTMLElement {
         for (const eid of this._trackedEntityIds) {
           if (prevStates[eid] !== nextStates[eid]) changedIds.push(eid);
         }
-        if (!changedIds.length) {
+        if (!changedIds.length && !adminChanged) {
           canPatchInPlace = false;
           onlyClosedDetails = false;
+          needsFullDirty = true;
         }
         for (const eid of changedIds) {
           const isCam = cameraIds.has(eid);
@@ -806,19 +1128,23 @@ class OkamLocalPanel extends HTMLElement {
                 ? nextStates[eid].attributes.entity_picture
                 : null;
             changedPicEntities.push([eid, pic]);
+            this._recordEntityDirty(dirtyByDevice, eid);
           } else if (isClosedDetail) {
             canPatchInPlace = false;
+            this._recordEntityDirty(dirtyByDevice, eid);
           } else {
             canPatchInPlace = false;
             onlyClosedDetails = false;
-            if (isCam) {
+            if (isCam && !hidden && this._isPreviewVisible(eid)) {
               this._bumpPreviewTimestamp(eid, now);
             }
+            this._recordEntityDirty(dirtyByDevice, eid);
           }
         }
       } else {
         canPatchInPlace = false;
         onlyClosedDetails = false;
+        needsFullDirty = true;
       }
 
       this._lastStatesRef = nextStates || null;
@@ -829,7 +1155,9 @@ class OkamLocalPanel extends HTMLElement {
         let allPatched = true;
         for (const [eid, pic] of changedPicEntities) {
           if (!this._updatePreviewImgInPlace(eid, pic, now)) {
-            this._bumpPreviewTimestamp(eid, now);
+            if (!hidden && this._isPreviewVisible(eid) && isSafeImageUrl(pic)) {
+              this._bumpPreviewTimestamp(eid, now);
+            }
             allPatched = false;
           }
         }
@@ -837,11 +1165,18 @@ class OkamLocalPanel extends HTMLElement {
           return;
         }
       } else if (changedPicEntities.length > 0) {
-        for (const [eid] of changedPicEntities) {
-          this._bumpPreviewTimestamp(eid, now);
+        for (const [eid, pic] of changedPicEntities) {
+          if (!hidden && this._isPreviewVisible(eid) && isSafeImageUrl(pic)) {
+            this._bumpPreviewTimestamp(eid, now);
+          }
         }
       }
 
+      if (needsFullDirty) {
+        this._markAllDirty();
+      } else {
+        this._mergeDirtySections(dirtyByDevice);
+      }
       this._requestRender();
     }
   }
@@ -886,6 +1221,14 @@ class OkamLocalPanel extends HTMLElement {
       this.shadowRoot.append(style, topbar, this._container);
     }
     this._render();
+    if (
+      this._renderedStructure &&
+      this._renderedStructure.mode === "cards" &&
+      !this._previewObserver &&
+      typeof IntersectionObserver === "function"
+    ) {
+      this._syncPreviewObservers();
+    }
     if (this._previewTimer !== null) {
       window.clearInterval(this._previewTimer);
     }
@@ -905,6 +1248,7 @@ class OkamLocalPanel extends HTMLElement {
     }
     this._previewObserver = null;
     this._visiblePreviews.clear();
+    this._observedPreviewImgs.clear();
     if (this._blurFlushTimer !== null) {
       window.clearTimeout(this._blurFlushTimer);
       this._blurFlushTimer = null;
@@ -918,14 +1262,22 @@ class OkamLocalPanel extends HTMLElement {
     window.removeEventListener("pointerup", this._onWindowRelease);
     window.removeEventListener("pointercancel", this._onWindowRelease);
     window.removeEventListener("blur", this._onWindowRelease);
-    this._stopActivePtz();
+    this._stopActivePtz(false);
     this._dragging = false;
+    this._draggingDeviceKey = null;
   }
 
   _refreshPreviewImages(nowOverride) {
     if (!this.shadowRoot) return;
     if (typeof document !== "undefined" && document.hidden) return;
-    const imgs = this.shadowRoot.querySelectorAll("img.preview-img");
+    let imgs = [];
+    if (this._cardSlots.size > 0) {
+      for (const slot of this._cardSlots.values()) {
+        if (slot.previewImg) imgs.push(slot.previewImg);
+      }
+    } else {
+      imgs = this.shadowRoot.querySelectorAll("img.preview-img");
+    }
     if (!imgs.length) return;
     const now = typeof nowOverride === "number" ? nowOverride : Date.now();
     for (const img of imgs) {
@@ -969,12 +1321,31 @@ class OkamLocalPanel extends HTMLElement {
   _updateTrackedEntityIds() {
     const ids = new Set();
     const detailsKeyByEntity = new Map();
+    const entityTargets = new Map();
+    const addTarget = (eid, devKey, section) => {
+      if (!eid || !devKey || !section) return;
+      let list = entityTargets.get(eid);
+      if (!list) {
+        list = [];
+        entityTargets.set(eid, list);
+      }
+      if (!list.some((t) => t.devKey === devKey && t.section === section)) {
+        list.push({ devKey, section });
+      }
+    };
     for (const dev of this._devices) {
-      const detailsIdKey = `${deviceKey(dev)}:details`;
-      if (dev.cameraEntityId) ids.add(dev.cameraEntityId);
+      const devKey = deviceKey(dev);
+      const detailsIdKey = `${devKey}:details`;
+      if (dev.cameraEntityId) {
+        ids.add(dev.cameraEntityId);
+        addTarget(dev.cameraEntityId, devKey, "preview");
+      }
       for (const [key, eid] of Object.entries(dev.byKey)) {
         if (!eid) continue;
         ids.add(eid);
+        const section = PANE_SECTION_BY_KEY.get(key);
+        if (section) addTarget(eid, devKey, section);
+        if (key === "spotlight") addTarget(eid, devKey, "identify");
         if (DETAIL_KEYS.has(key)) {
           detailsKeyByEntity.set(eid, detailsIdKey);
         }
@@ -982,6 +1353,7 @@ class OkamLocalPanel extends HTMLElement {
     }
     this._trackedEntityIds = Array.from(ids);
     this._detailsKeyByEntity = detailsKeyByEntity;
+    this._entityTargets = entityTargets;
   }
 
   _groupRegistryEntries(devMap, entities) {
@@ -1065,6 +1437,7 @@ class OkamLocalPanel extends HTMLElement {
       this._registryLoaded = true;
     } finally {
       this._loading = false;
+      this._markAllDirty();
       this._render();
     }
   }
@@ -1157,11 +1530,13 @@ class OkamLocalPanel extends HTMLElement {
     this._callService("light", wasOn ? "turn_off" : "turn_on", {
       entity_id: entityId,
     });
+    this._markEntityDirty(entityId, "identify");
     this._render();
     const timerId = window.setTimeout(() => {
       this._flashTimers.delete(entityId);
       this._flashingEntities.delete(entityId);
       this._restoreSpotlightState(entityId, wasOn, priorBrightness);
+      this._markEntityDirty(entityId, "identify");
       this._pendingRender = true;
       this._flushPendingRender();
     }, SPOTLIGHT_FLASH_MS);
@@ -1173,6 +1548,7 @@ class OkamLocalPanel extends HTMLElement {
     const trimmed = String(rawName || "").trim();
     if (!trimmed) {
       this._renameErrors.set(deviceId, "Enter a camera name.");
+      this._markDeviceDirty(deviceId, ["identify"]);
       this._render();
       return;
     }
@@ -1180,6 +1556,7 @@ class OkamLocalPanel extends HTMLElement {
     if (dev && dev.name === trimmed) {
       this._renameDrafts.delete(deviceId);
       if (this._renameErrors.delete(deviceId)) {
+        this._markDeviceDirty(deviceId, ["identify"]);
         this._render();
       }
       return;
@@ -1187,6 +1564,7 @@ class OkamLocalPanel extends HTMLElement {
     if (this._savingDeviceIds.has(deviceId)) return;
     this._savingDeviceIds.add(deviceId);
     this._renameErrors.delete(deviceId);
+    this._markDeviceDirty(deviceId, ["identify"]);
     this._render();
     try {
       await this._hass.callWS({
@@ -1198,6 +1576,7 @@ class OkamLocalPanel extends HTMLElement {
       this._renameDrafts.delete(deviceId);
       if (dev) dev.name = trimmed;
       if (this._loading) {
+        this._markDeviceDirty(deviceId, ["header", "identify", "preview"]);
         this._render();
       } else {
         await this._loadRegistries();
@@ -1215,6 +1594,7 @@ class OkamLocalPanel extends HTMLElement {
           ? "Admin permission required to rename cameras."
           : "Could not rename camera."
       );
+      this._markDeviceDirty(deviceId, ["identify"]);
       this._render();
     }
   }
@@ -1225,7 +1605,7 @@ class OkamLocalPanel extends HTMLElement {
       : null;
   }
 
-  _renderNumberRow(entityId, label, unit) {
+  _renderNumberRow(entityId, label, unit, devKey = null) {
     const st = this._stateObj(entityId);
     if (!st) return null;
     const unavailable = st.state === "unavailable";
@@ -1251,7 +1631,10 @@ class OkamLocalPanel extends HTMLElement {
       value: val,
       disabled: unavailable,
       onPointerdown: () => {
-        if (!unavailable) this._dragging = true;
+        if (!unavailable) {
+          this._dragging = true;
+          this._draggingDeviceKey = devKey || null;
+        }
       },
       onPointerup: () => {
         this._endDrag();
@@ -1278,7 +1661,7 @@ class OkamLocalPanel extends HTMLElement {
     );
   }
 
-  _renderSelectRow(entityId, label) {
+  _renderSelectRow(entityId, label, devKey = null) {
     const st = this._stateObj(entityId);
     if (!st) return null;
     const unavailable = st.state === "unavailable";
@@ -1308,6 +1691,7 @@ class OkamLocalPanel extends HTMLElement {
       "select",
       {
         disabled: unavailable,
+        "data-device-key": devKey || undefined,
         onChange: (ev) => {
           if (!ev.target.value) return;
           this._callService("select", "select_option", {
@@ -1365,7 +1749,7 @@ class OkamLocalPanel extends HTMLElement {
     );
   }
 
-  _renderSpotlight(entityId) {
+  _renderSpotlight(entityId, devKey = null) {
     const st = this._stateObj(entityId);
     if (!st) return null;
     const unavailable = st.state === "unavailable";
@@ -1418,7 +1802,10 @@ class OkamLocalPanel extends HTMLElement {
             value: pct,
             disabled: unavailable,
             onPointerdown: () => {
-              if (!unavailable) this._dragging = true;
+              if (!unavailable) {
+                this._dragging = true;
+                this._draggingDeviceKey = devKey || null;
+              }
             },
             onPointerup: () => {
               this._endDrag();
@@ -1444,7 +1831,7 @@ class OkamLocalPanel extends HTMLElement {
     return items;
   }
 
-  _stopActivePtz() {
+  _stopActivePtz(flush = true) {
     if (!this._activePtz) return;
     const { entityId, direction } = this._activePtz;
     this._activePtz = null;
@@ -1452,10 +1839,12 @@ class OkamLocalPanel extends HTMLElement {
       entity_id: entityId,
       direction,
     });
-    this._flushPendingRender();
+    if (flush) {
+      this._flushPendingRender();
+    }
   }
 
-  _renderPtzButton(targetEntityId, fallbackButtonId, direction, label) {
+  _renderPtzButton(targetEntityId, fallbackButtonId, direction, label, devKey = null) {
     const st = this._stateObj(fallbackButtonId);
     const unavailable = Boolean(st && st.state === "unavailable");
     const start = (ev) => {
@@ -1470,7 +1859,11 @@ class OkamLocalPanel extends HTMLElement {
             // Pointer capture optional; window listeners handle release fallback.
           }
         }
-        this._activePtz = { entityId: targetEntityId, direction };
+        this._activePtz = {
+          entityId: targetEntityId,
+          direction,
+          deviceKey: devKey || null,
+        };
         this._callService(DOMAIN, "ptz_move", {
           entity_id: targetEntityId,
           direction,
@@ -1495,7 +1888,7 @@ class OkamLocalPanel extends HTMLElement {
     );
   }
 
-  _renderDetails(idKey, summaryText, children, refreshOnOpen = false) {
+  _renderDetails(idKey, summaryText, children, refreshOnOpen = false, devKey = null) {
     const clean = children.flat().filter(Boolean);
     if (!clean.length) return null;
     const details = h(
@@ -1509,6 +1902,11 @@ class OkamLocalPanel extends HTMLElement {
           if (isOpen) {
             this._openDetails.add(idKey);
             if (refreshOnOpen && !wasOpen) {
+              if (devKey) {
+                this._markDeviceDirty(devKey, ["details"]);
+              } else {
+                this._markAllDirty(["details"]);
+              }
               this._requestRender();
             }
           } else {
@@ -1522,53 +1920,140 @@ class OkamLocalPanel extends HTMLElement {
     return details;
   }
 
-  _renderPane(title, items) {
-    const clean = items.flat().filter(Boolean);
-    if (!clean.length) return null;
-    return h("section", { className: "pane" }, h("h3", { textContent: title }), clean);
-  }
-
   _flushPendingRender() {
-    if (this._pendingRender && !this._isRenderDeferred()) {
+    if (!this._pendingRender) return;
+    if (this._shouldStructuralRebuild()) {
+      if (!this._isRenderDeferred()) {
+        this._pendingRender = false;
+        this._render();
+      }
+      return;
+    }
+    const { global, keys: deferredKeys } = this._deferredDeviceKeys();
+    if (global) return;
+    if (deferredKeys.size === 0) {
       this._pendingRender = false;
       this._render();
+      return;
+    }
+    let hasReadyDirty = false;
+    for (const devKey of this._dirtySectionsByDevice.keys()) {
+      if (!deferredKeys.has(devKey)) {
+        hasReadyDirty = true;
+        break;
+      }
+    }
+    if (hasReadyDirty) {
+      this._render({ skipDeviceKeys: deferredKeys });
     }
   }
 
   _endDrag() {
     this._dragging = false;
+    this._draggingDeviceKey = null;
     this._flushPendingRender();
   }
 
-  _renderDevice(dev) {
+  _deviceHasRenderableContent(dev) {
+    const camState = this._stateObj(dev.cameraEntityId);
+    const camPic =
+      camState && typeof camState.attributes.entity_picture === "string"
+        ? camState.attributes.entity_picture
+        : null;
+    if (isSafeImageUrl(camPic)) return true;
+    const b = dev.byKey || {};
+    for (const [key, eid] of Object.entries(b)) {
+      if (!eid) continue;
+      const st = this._stateObj(eid);
+      if (!st) continue;
+      if (key === "last_motion") {
+        const pic =
+          st.attributes && typeof st.attributes.entity_picture === "string"
+            ? st.attributes.entity_picture
+            : null;
+        if (isSafeImageUrl(pic)) return true;
+        continue;
+      }
+      return true;
+    }
+    return false;
+  }
+
+  _computeDesiredStructure() {
+    if (!this._hass) {
+      return { mode: "no-hass", loadError: "", devices: [], keys: [] };
+    }
+    if (this._loading && !this._devices.length) {
+      return { mode: "loading", loadError: "", devices: [], keys: [] };
+    }
+    const renderable = this._devices.filter((d) =>
+      this._deviceHasRenderableContent(d)
+    );
+    const loadError = this._loadError || "";
+    if (!renderable.length) {
+      return { mode: "empty", loadError, devices: [], keys: [] };
+    }
+    return {
+      mode: "cards",
+      loadError,
+      devices: renderable,
+      keys: renderable.map((d) => deviceKey(d)),
+    };
+  }
+
+  _structureMatches(prev, next) {
+    if (!prev || !next) return false;
+    if (prev.mode !== next.mode) return false;
+    if (prev.loadError !== next.loadError) return false;
+    if (prev.keys.length !== next.keys.length) return false;
+    for (let i = 0; i < prev.keys.length; i += 1) {
+      if (prev.keys[i] !== next.keys[i]) return false;
+    }
+    return true;
+  }
+
+  _shouldStructuralRebuild(desired = null) {
+    const next = desired || this._computeDesiredStructure();
+    return !this._structureMatches(this._renderedStructure, next);
+  }
+
+  _buildImagePaneItems(dev) {
     const b = dev.byKey;
     const devKey = deviceKey(dev);
-
-    // 1. Image pane
-    const imagePane = this._renderPane("Image", [
-      this._renderNumberRow(b.brightness, "Brightness"),
-      this._renderNumberRow(b.contrast, "Contrast"),
-      this._renderNumberRow(b.saturation, "Saturation"),
+    return [
+      this._renderNumberRow(b.brightness, "Brightness", undefined, devKey),
+      this._renderNumberRow(b.contrast, "Contrast", undefined, devKey),
+      this._renderNumberRow(b.saturation, "Saturation", undefined, devKey),
       b.reset_image_settings
         ? this._renderButtonRow(b.reset_image_settings, "Reset image settings")
         : null,
-      this._renderSelectRow(b.anti_flicker, "Anti-flicker"),
-      this._renderSelectRow(b.flip_mode, "Image rotation"),
+      this._renderSelectRow(b.anti_flicker, "Anti-flicker", devKey),
+      this._renderSelectRow(b.flip_mode, "Image rotation", devKey),
       this._renderSwitchRow(b.osd, "Show timestamp on video"),
-      this._renderSelectRow(b.clock_time_format, "Clock time format"),
-      this._renderSelectRow(b.clock_date_format, "Clock date format"),
-    ]);
+      this._renderSelectRow(b.clock_time_format, "Clock time format", devKey),
+      this._renderSelectRow(b.clock_date_format, "Clock date format", devKey),
+    ]
+      .flat()
+      .filter(Boolean);
+  }
 
-    // 2. Night and light pane
-    const nightPane = this._renderPane("Night and light", [
-      this._renderSelectRow(b.day_night_mode, "Night vision"),
-      this._renderSelectRow(b.night_mode, "Night light mode"),
-      this._renderNumberRow(b.ir_light_brightness, "IR light brightness", "%"),
-      this._renderSpotlight(b.spotlight),
+  _buildNightPaneItems(dev) {
+    const b = dev.byKey;
+    const devKey = deviceKey(dev);
+    return [
+      this._renderSelectRow(b.day_night_mode, "Night vision", devKey),
+      this._renderSelectRow(b.night_mode, "Night light mode", devKey),
+      this._renderNumberRow(b.ir_light_brightness, "IR light brightness", "%", devKey),
+      this._renderSpotlight(b.spotlight, devKey),
       this._renderSwitchRow(b.hide_led, "Hide status LED"),
-    ]);
+    ]
+      .flat()
+      .filter(Boolean);
+  }
 
-    // 3. Motion pane
+  _buildMotionPaneItems(dev) {
+    const b = dev.byKey;
+    const devKey = deviceKey(dev);
     const motionItems = [];
     const motionState = this._stateObj(b.local_motion);
     if (motionState) {
@@ -1606,16 +2091,19 @@ class OkamLocalPanel extends HTMLElement {
       );
     }
     motionItems.push(
-      this._renderSelectRow(b.humanoid_sensitivity, "Person sensitivity"),
+      this._renderSelectRow(b.humanoid_sensitivity, "Person sensitivity", devKey),
       this._renderSwitchRow(b.humanoid_frame, "Show person outline"),
       this._renderSwitchRow(b.tracking, "Person tracking"),
       this._renderSwitchRow(b.motion_arm, "Motion detection"),
-      this._renderSelectRow(b.motion_alerts, "Motion alerts"),
-      this._renderNumberRow(b.motion_hold_seconds, "Motion hold time", "s")
+      this._renderSelectRow(b.motion_alerts, "Motion alerts", devKey),
+      this._renderNumberRow(b.motion_hold_seconds, "Motion hold time", "s", devKey)
     );
-    const motionPane = this._renderPane("Motion", motionItems);
+    return motionItems.flat().filter(Boolean);
+  }
 
-    // 4. PTZ pane
+  _buildPtzPaneItems(dev) {
+    const b = dev.byKey;
+    const devKey = deviceKey(dev);
     const ptzItems = [];
     const ptzTarget = dev.cameraEntityId || dev.anyEntityId;
     const ptzUp = b.ptz_up && this._stateObj(b.ptz_up) ? b.ptz_up : null;
@@ -1630,9 +2118,13 @@ class OkamLocalPanel extends HTMLElement {
           "div",
           { className: "dpad" },
           h("div", { className: "empty" }),
-          ptzUp ? this._renderPtzButton(ptzTarget, ptzUp, "up", "Up") : h("div", { className: "empty" }),
+          ptzUp
+            ? this._renderPtzButton(ptzTarget, ptzUp, "up", "Up", devKey)
+            : h("div", { className: "empty" }),
           h("div", { className: "empty" }),
-          ptzLeft ? this._renderPtzButton(ptzTarget, ptzLeft, "left", "Left") : h("div", { className: "empty" }),
+          ptzLeft
+            ? this._renderPtzButton(ptzTarget, ptzLeft, "left", "Left", devKey)
+            : h("div", { className: "empty" }),
           ptzStop
             ? h(
                 "button",
@@ -1648,9 +2140,13 @@ class OkamLocalPanel extends HTMLElement {
                 "Stop"
               )
             : h("div", { className: "empty" }),
-          ptzRight ? this._renderPtzButton(ptzTarget, ptzRight, "right", "Right") : h("div", { className: "empty" }),
+          ptzRight
+            ? this._renderPtzButton(ptzTarget, ptzRight, "right", "Right", devKey)
+            : h("div", { className: "empty" }),
           h("div", { className: "empty" }),
-          ptzDown ? this._renderPtzButton(ptzTarget, ptzDown, "down", "Down") : h("div", { className: "empty" }),
+          ptzDown
+            ? this._renderPtzButton(ptzTarget, ptzDown, "down", "Down", devKey)
+            : h("div", { className: "empty" }),
           h("div", { className: "empty" })
         )
       );
@@ -1667,227 +2163,560 @@ class OkamLocalPanel extends HTMLElement {
       .filter(Boolean);
     if (saveBtns.length) {
       ptzItems.push(
-        this._renderDetails(`${devKey}:save_presets`, "Save presets", [
-          h("div", { className: "btn-row" }, saveBtns),
-        ])
+        this._renderDetails(
+          `${devKey}:save_presets`,
+          "Save presets",
+          [h("div", { className: "btn-row" }, saveBtns)],
+          false,
+          devKey
+        )
       );
     }
     ptzItems.push(
       this._renderSwitchRow(b.patrol_horizontal, "Horizontal patrol"),
       this._renderSwitchRow(b.patrol_vertical, "Vertical patrol"),
       b.center ? this._renderButtonRow(b.center, "Center camera") : null,
-      this._renderSelectRow(b.default_preset, "Default preset")
+      this._renderSelectRow(b.default_preset, "Default preset", devKey)
     );
-    const ptzPane = this._renderPane("PTZ", ptzItems);
+    return ptzItems.flat().filter(Boolean);
+  }
 
-    // 5. Details pane (collapsed)
-    const detailRows = DETAIL_FIELDS
-      .map(([k, label]) => {
-        const st = this._stateObj(b[k]);
-        if (!st) return null;
-        const unit = st.attributes.unit_of_measurement || "";
-        const val = `${st.state}${unit ? ` ${unit}` : ""}`;
-        return h(
-          "div",
-          { className: "row" },
-          h("span", { className: "label", textContent: label }),
-          h("span", { className: "value", textContent: val })
-        );
-      })
-      .filter(Boolean);
-    const detailsPane = detailRows.length
-      ? h(
-          "section",
-          { className: "pane" },
-          this._renderDetails(`${devKey}:details`, "Details", detailRows, true)
-        )
-      : null;
-
-    const header = h(
-      "div",
-      { className: "camera-header" },
-      h("h2", { textContent: dev.name }),
-      dev.id
-        ? h("a", {
-            className: "device-link",
-            href: `/config/devices/device/${encodeURIComponent(dev.id)}`,
-            textContent: "Live view & device",
-          })
-        : null
-    );
-
-    const camState = this._stateObj(dev.cameraEntityId);
-    const camPic =
-      camState && typeof camState.attributes.entity_picture === "string"
-        ? camState.attributes.entity_picture
-        : null;
-    let previewBlock = null;
-    if (isSafeImageUrl(camPic)) {
-      const now = Date.now();
-      const hidden = typeof document !== "undefined" && Boolean(document.hidden);
-      const eagerSrc =
-        typeof IntersectionObserver !== "function" ||
-        (!hidden && this._visiblePreviews.has(dev.cameraEntityId));
-      const ts =
-        eagerSrc &&
-        this._previewLastBasisByEntity.has(dev.cameraEntityId) &&
-        now >= this._previewDueAt(dev.cameraEntityId)
-          ? this._bumpPreviewTimestamp(dev.cameraEntityId, now, true)
-          : this._ensurePreviewEntry(dev.cameraEntityId, now);
-      const imgAttrs = {
-        className: "preview-img",
-        "data-entity-id": dev.cameraEntityId,
-        "data-base-src": camPic,
-        loading: "lazy",
-        alt: `${dev.name} preview`,
-      };
-      if (eagerSrc) {
-        imgAttrs.src = cacheBustedUrl(camPic, ts);
-      }
-      previewBlock = h(
+  _buildDetailRows(dev) {
+    const b = dev.byKey;
+    return DETAIL_FIELDS.map(([k, label]) => {
+      const st = this._stateObj(b[k]);
+      if (!st) return null;
+      const unit = st.attributes.unit_of_measurement || "";
+      const val = `${st.state}${unit ? ` ${unit}` : ""}`;
+      return h(
         "div",
-        { className: "preview-wrap" },
-        h("span", { className: "preview-label", textContent: "Preview" }),
-        h("img", imgAttrs)
+        { className: "row" },
+        h("span", { className: "label", textContent: label }),
+        h("span", { className: "value", textContent: val })
       );
-    }
+    }).filter(Boolean);
+  }
 
-    const identifyItems = [];
+  _createPreviewElements(dev, camPic) {
+    const now = Date.now();
+    const hidden = typeof document !== "undefined" && Boolean(document.hidden);
+    const eagerSrc =
+      typeof IntersectionObserver !== "function" ||
+      (!hidden && this._visiblePreviews.has(dev.cameraEntityId));
+    const ts =
+      eagerSrc &&
+      this._previewLastBasisByEntity.has(dev.cameraEntityId) &&
+      now >= this._previewDueAt(dev.cameraEntityId)
+        ? this._bumpPreviewTimestamp(dev.cameraEntityId, now, true)
+        : this._ensurePreviewEntry(dev.cameraEntityId, now);
+    const imgAttrs = {
+      className: "preview-img",
+      "data-entity-id": dev.cameraEntityId,
+      "data-base-src": camPic,
+      loading: "lazy",
+      alt: `${dev.name} preview`,
+    };
+    if (eagerSrc) {
+      imgAttrs.src = cacheBustedUrl(camPic, ts);
+    }
+    const img = h("img", imgAttrs);
+    const wrap = h(
+      "div",
+      { className: "preview-wrap" },
+      h("span", { className: "preview-label", textContent: "Preview" }),
+      img
+    );
+    return { wrap, img };
+  }
+
+  _createCardSlot(dev) {
+    const devKey = deviceKey(dev);
+    return {
+      key: devKey,
+      dev,
+      root: h("article", {
+        className: "camera-block",
+        "data-device-key": devKey,
+      }),
+      headerEl: null,
+      headerTitleEl: null,
+      headerLinkEl: null,
+      identifyEl: null,
+      renameGroupEl: null,
+      renameInputEl: null,
+      renameBtnEl: null,
+      renameErrorEl: null,
+      flashBtnEl: null,
+      previewWrap: null,
+      previewImg: null,
+      previewEntityId: null,
+      panesEl: null,
+      paneEls: {
+        image: null,
+        night: null,
+        motion: null,
+        ptz: null,
+        details: null,
+      },
+      detailsEl: null,
+      detailsInnerEl: null,
+    };
+  }
+
+  _patchHeader(slot, dev) {
+    if (!slot.headerEl) {
+      slot.headerTitleEl = h("h2", { textContent: dev.name });
+      slot.headerEl = h("div", { className: "camera-header" });
+    } else if (slot.headerTitleEl.textContent !== dev.name) {
+      slot.headerTitleEl.textContent = dev.name;
+    }
+    if (dev.id) {
+      const href = `/config/devices/device/${encodeURIComponent(dev.id)}`;
+      if (!slot.headerLinkEl) {
+        slot.headerLinkEl = h("a", {
+          className: "device-link",
+          href,
+          textContent: "Live view & device",
+        });
+      } else if (slot.headerLinkEl.getAttribute("href") !== href) {
+        slot.headerLinkEl.setAttribute("href", href);
+      }
+    } else {
+      slot.headerLinkEl = null;
+    }
+    syncChildList(slot.headerEl, [slot.headerTitleEl, slot.headerLinkEl]);
+  }
+
+  _patchIdentifyBar(slot, dev) {
     const canRename = Boolean(
       dev.id &&
         this._hass &&
         typeof this._hass.callWS === "function" &&
         (!this._hass.user || this._hass.user.is_admin !== false)
     );
+    const spotlightId = dev.byKey.spotlight;
+    const spotlightSt = spotlightId ? this._stateObj(spotlightId) : null;
+
+    if (!canRename && !spotlightSt) {
+      slot.identifyEl = null;
+      slot.renameGroupEl = null;
+      slot.renameInputEl = null;
+      slot.renameBtnEl = null;
+      slot.renameErrorEl = null;
+      slot.flashBtnEl = null;
+      return;
+    }
+
+    if (!slot.identifyEl) {
+      slot.identifyEl = h("div", { className: "identify-bar" });
+    }
+
     if (canRename) {
       const isSaving = this._savingDeviceIds.has(dev.id);
       const renameError = this._renameErrors.get(dev.id);
       const draftValue = this._renameDrafts.has(dev.id)
         ? this._renameDrafts.get(dev.id)
         : dev.name;
-      const nameInput = h("input", {
-        type: "text",
-        className: "rename-input",
-        value: draftValue,
-        maxlength: 64,
-        disabled: isSaving,
-        "aria-label": `Rename ${dev.name}`,
-        placeholder: "Camera name",
-        onInput: (ev) => {
-          if (ev.target.value === dev.name) {
-            this._renameDrafts.delete(dev.id);
-          } else {
-            this._renameDrafts.set(dev.id, ev.target.value);
-          }
-        },
-        onKeydown: (ev) => {
-          if (ev.key === "Enter") {
-            ev.preventDefault();
-            this._saveDeviceName(dev.id, nameInput.value);
-          }
-        },
-        onBlur: () => {
-          if (this._blurFlushTimer !== null) {
-            window.clearTimeout(this._blurFlushTimer);
-          }
-          // Defer flush briefly so tapping Save name while a render is pending
-          // completes click before DOM rebuild.
-          this._blurFlushTimer = window.setTimeout(() => {
-            this._blurFlushTimer = null;
-            this._flushPendingRender();
-          }, 120);
-        },
-      });
-      identifyItems.push(
-        h(
-          "div",
-          { className: "rename-group" },
-          nameInput,
-          h(
-            "button",
-            {
-              type: "button",
-              className: "ctrl-btn rename-btn",
-              disabled: isSaving,
-              onMousedown: (ev) => ev.preventDefault(),
-              onClick: () => this._saveDeviceName(dev.id, nameInput.value),
-            },
-            isSaving ? "Saving..." : "Save name"
-          )
-        )
-      );
-      if (renameError) {
-        identifyItems.push(
-          h("span", { className: "rename-error", textContent: renameError })
+      if (!slot.renameInputEl) {
+        const nameInput = h("input", {
+          type: "text",
+          className: "rename-input",
+          value: draftValue,
+          maxlength: 64,
+          disabled: isSaving,
+          "data-device-key": slot.key,
+          "aria-label": `Rename ${dev.name}`,
+          placeholder: "Camera name",
+          onInput: (ev) => {
+            const curDev = slot.dev;
+            if (!curDev || !curDev.id) return;
+            if (ev.target.value === curDev.name) {
+              this._renameDrafts.delete(curDev.id);
+            } else {
+              this._renameDrafts.set(curDev.id, ev.target.value);
+            }
+          },
+          onKeydown: (ev) => {
+            if (ev.key === "Enter") {
+              ev.preventDefault();
+              if (slot.dev && slot.dev.id) {
+                this._saveDeviceName(slot.dev.id, nameInput.value);
+              }
+            }
+          },
+          onBlur: () => {
+            if (this._blurFlushTimer !== null) {
+              window.clearTimeout(this._blurFlushTimer);
+            }
+            // Defer flush briefly so tapping Save name while a render is pending
+            // completes click before DOM update.
+            this._blurFlushTimer = window.setTimeout(() => {
+              this._blurFlushTimer = null;
+              this._flushPendingRender();
+            }, 120);
+          },
+        });
+        nameInput.value = draftValue;
+        const saveBtn = h("button", {
+          type: "button",
+          className: "ctrl-btn rename-btn",
+          disabled: isSaving,
+          textContent: isSaving ? "Saving..." : "Save name",
+          onMousedown: (ev) => ev.preventDefault(),
+          onClick: () => {
+            if (slot.dev && slot.dev.id) {
+              this._saveDeviceName(slot.dev.id, nameInput.value);
+            }
+          },
+        });
+        slot.renameInputEl = nameInput;
+        slot.renameBtnEl = saveBtn;
+        slot.renameGroupEl = h("div", { className: "rename-group" }, nameInput, saveBtn);
+      } else {
+        setBoolAttr(slot.renameInputEl, "disabled", isSaving);
+        const wantAria = `Rename ${dev.name}`;
+        if (slot.renameInputEl.getAttribute("aria-label") !== wantAria) {
+          slot.renameInputEl.setAttribute("aria-label", wantAria);
+        }
+        const isFocused = Boolean(
+          this.shadowRoot && this.shadowRoot.activeElement === slot.renameInputEl
         );
+        if (!isFocused) {
+          if (slot.renameInputEl.value !== draftValue) {
+            slot.renameInputEl.value = draftValue;
+          }
+          if (slot.renameInputEl.getAttribute("value") !== draftValue) {
+            slot.renameInputEl.setAttribute("value", draftValue);
+          }
+        }
+        setBoolAttr(slot.renameBtnEl, "disabled", isSaving);
+        slot.renameBtnEl.textContent = isSaving ? "Saving..." : "Save name";
       }
+      if (renameError) {
+        if (!slot.renameErrorEl) {
+          slot.renameErrorEl = h("span", {
+            className: "rename-error",
+            textContent: renameError,
+          });
+        } else {
+          slot.renameErrorEl.textContent = renameError;
+        }
+      } else {
+        slot.renameErrorEl = null;
+      }
+    } else {
+      slot.renameGroupEl = null;
+      slot.renameInputEl = null;
+      slot.renameBtnEl = null;
+      slot.renameErrorEl = null;
     }
-    const spotlightId = b.spotlight;
-    const spotlightSt = spotlightId ? this._stateObj(spotlightId) : null;
+
     if (spotlightSt) {
       const spotlightUnavailable = spotlightSt.state === "unavailable";
       const isFlashing = this._flashingEntities.has(spotlightId);
-      identifyItems.push(
-        h(
-          "button",
-          {
-            type: "button",
-            className: `ctrl-btn flash-btn${isFlashing ? " flashing" : ""}`,
-            disabled: spotlightUnavailable || isFlashing,
-            onClick: () => this._flashSpotlight(spotlightId),
+      const wantClass = `ctrl-btn flash-btn${isFlashing ? " flashing" : ""}`;
+      const wantText = isFlashing ? "Flashing..." : "Flash spotlight";
+      if (!slot.flashBtnEl) {
+        slot.flashBtnEl = h("button", {
+          type: "button",
+          className: wantClass,
+          disabled: spotlightUnavailable || isFlashing,
+          textContent: wantText,
+          onClick: () => {
+            const curId = slot.dev && slot.dev.byKey && slot.dev.byKey.spotlight;
+            if (curId) this._flashSpotlight(curId);
           },
-          isFlashing ? "Flashing..." : "Flash spotlight"
-        )
-      );
+        });
+      } else {
+        slot.flashBtnEl.className = wantClass;
+        setBoolAttr(slot.flashBtnEl, "disabled", spotlightUnavailable || isFlashing);
+        slot.flashBtnEl.textContent = wantText;
+      }
+    } else {
+      slot.flashBtnEl = null;
     }
-    const identifyBar = identifyItems.length
-      ? h("div", { className: "identify-bar" }, identifyItems)
-      : null;
 
-    const panes = [imagePane, nightPane, motionPane, ptzPane, detailsPane].filter(Boolean);
-    if (!panes.length && !previewBlock) return null;
-
-    return h(
-      "article",
-      { className: "camera-block" },
-      header,
-      identifyBar,
-      previewBlock,
-      panes.length ? h("div", { className: "panes" }, panes) : null
-    );
+    syncChildList(slot.identifyEl, [
+      slot.renameGroupEl,
+      slot.renameErrorEl,
+      slot.flashBtnEl,
+    ]);
   }
 
-  _render() {
-    if (!this._container) return;
+  _patchPreview(slot, dev, previewDirty) {
+    const camState = this._stateObj(dev.cameraEntityId);
+    const camPic =
+      camState && typeof camState.attributes.entity_picture === "string"
+        ? camState.attributes.entity_picture
+        : null;
+    const hasValidPic = isSafeImageUrl(camPic);
+
+    if (!hasValidPic) {
+      const change = slot.previewImg
+        ? {
+            removedEntityId: slot.previewEntityId,
+            removedImg: slot.previewImg,
+            addedEntityId: null,
+            addedImg: null,
+          }
+        : null;
+      slot.previewWrap = null;
+      slot.previewImg = null;
+      slot.previewEntityId = null;
+      return change;
+    }
+
+    if (slot.previewImg && slot.previewEntityId === dev.cameraEntityId) {
+      const wantAlt = `${dev.name} preview`;
+      if (slot.previewImg.getAttribute("alt") !== wantAlt) {
+        slot.previewImg.setAttribute("alt", wantAlt);
+      }
+      const prevBase = slot.previewImg.getAttribute("data-base-src");
+      if (previewDirty || prevBase !== camPic) {
+        slot.previewImg.setAttribute("data-base-src", camPic);
+        const hidden = typeof document !== "undefined" && Boolean(document.hidden);
+        if (!hidden && this._isPreviewVisible(dev.cameraEntityId)) {
+          const now = Date.now();
+          const ts = this._previewTsByEntity.has(dev.cameraEntityId)
+            ? this._previewTsByEntity.get(dev.cameraEntityId)
+            : this._bumpPreviewTimestamp(dev.cameraEntityId, now, true);
+          const nextUrl = cacheBustedUrl(camPic, ts);
+          if (slot.previewImg.getAttribute("src") !== nextUrl) {
+            slot.previewImg.setAttribute("src", nextUrl);
+          }
+        }
+      }
+      return null;
+    }
+
+    const removedEntityId = slot.previewImg ? slot.previewEntityId : null;
+    const removedImg = slot.previewImg || null;
+    const { wrap, img } = this._createPreviewElements(dev, camPic);
+    slot.previewWrap = wrap;
+    slot.previewImg = img;
+    slot.previewEntityId = dev.cameraEntityId;
+    return {
+      removedEntityId,
+      removedImg,
+      addedEntityId: dev.cameraEntityId,
+      addedImg: img,
+    };
+  }
+
+  _patchPane(slot, dev, paneName) {
+    if (paneName === "details") {
+      const detailRows = this._buildDetailRows(dev);
+      if (!detailRows.length) {
+        slot.paneEls.details = null;
+        slot.detailsEl = null;
+        slot.detailsInnerEl = null;
+        return;
+      }
+      if (slot.paneEls.details && slot.detailsEl && slot.detailsInnerEl) {
+        slot.detailsInnerEl.replaceChildren(...detailRows);
+        return;
+      }
+      const idKey = `${slot.key}:details`;
+      const inner = h("div", { className: "inner" }, detailRows);
+      const details = h(
+        "details",
+        {
+          className: "sub",
+          open: this._openDetails.has(idKey),
+          onToggle: (ev) => {
+            const isOpen = Boolean(ev.target && ev.target.open);
+            const wasOpen = this._openDetails.has(idKey);
+            if (isOpen) {
+              this._openDetails.add(idKey);
+              if (!wasOpen) {
+                this._markDeviceDirty(slot.key, ["details"]);
+                this._requestRender();
+              }
+            } else {
+              this._openDetails.delete(idKey);
+            }
+          },
+        },
+        h("summary", { textContent: "Details" }),
+        inner
+      );
+      slot.detailsEl = details;
+      slot.detailsInnerEl = inner;
+      slot.paneEls.details = h("section", { className: "pane" }, details);
+      return;
+    }
+
+    let items = [];
+    if (paneName === "image") items = this._buildImagePaneItems(dev);
+    else if (paneName === "night") items = this._buildNightPaneItems(dev);
+    else if (paneName === "motion") items = this._buildMotionPaneItems(dev);
+    else if (paneName === "ptz") items = this._buildPtzPaneItems(dev);
+
+    if (!items.length) {
+      slot.paneEls[paneName] = null;
+      return;
+    }
+    const title = PANE_TITLES[paneName];
+    if (slot.paneEls[paneName]) {
+      slot.paneEls[paneName].replaceChildren(
+        h("h3", { textContent: title }),
+        ...items
+      );
+    } else {
+      slot.paneEls[paneName] = h(
+        "section",
+        { className: "pane" },
+        h("h3", { textContent: title }),
+        items
+      );
+    }
+  }
+
+  _patchCardSlot(slot, dev, sections, manageObserver) {
+    slot.dev = dev;
+    const all = !sections;
+    let previewChange = null;
+    if (all || sections.has("header")) {
+      this._patchHeader(slot, dev);
+    }
+    if (all || sections.has("identify")) {
+      this._patchIdentifyBar(slot, dev);
+    }
+    if (all || sections.has("preview")) {
+      previewChange = this._patchPreview(
+        slot,
+        dev,
+        Boolean(sections && sections.has("preview"))
+      );
+    }
+    let touchedPanes = false;
+    for (const paneName of PANE_ORDER) {
+      if (all || sections.has(paneName)) {
+        this._patchPane(slot, dev, paneName);
+        touchedPanes = true;
+      }
+    }
+    if (touchedPanes) {
+      const activePanes = PANE_ORDER.map((name) => slot.paneEls[name]).filter(Boolean);
+      if (activePanes.length) {
+        if (!slot.panesEl) {
+          slot.panesEl = h("div", { className: "panes" });
+        }
+        syncChildList(slot.panesEl, activePanes);
+      } else {
+        slot.panesEl = null;
+      }
+    }
+    syncChildList(slot.root, [
+      slot.headerEl,
+      slot.identifyEl,
+      slot.previewWrap,
+      slot.panesEl,
+    ]);
+    if (manageObserver && previewChange) {
+      if (previewChange.removedImg) {
+        this._unobservePreviewImg(
+          previewChange.removedEntityId,
+          previewChange.removedImg
+        );
+      }
+      if (previewChange.addedImg) {
+        this._observePreviewImg(previewChange.addedEntityId, previewChange.addedImg);
+      }
+    }
+  }
+
+  _patchCard(devKey, sections) {
+    const slot = this._cardSlots.get(devKey);
+    if (!slot) return false;
+    const dev = this._devices.find((d) => deviceKey(d) === devKey);
+    if (!dev) return false;
+    this._patchCardSlot(slot, dev, sections, true);
+    return true;
+  }
+
+  _rebuildStructure(desired) {
+    this._cardSlots.clear();
+    this._observedPreviewImgs.clear();
+    this._dirtySectionsByDevice.clear();
     this._pendingRender = false;
-    this._hasRendered = true;
+    this._renderedStructure = {
+      mode: desired.mode,
+      loadError: desired.loadError,
+      keys: desired.keys.slice(),
+    };
     this._container.replaceChildren();
-    if (!this._hass) {
-      this._container.appendChild(h("div", { className: "notice", textContent: "Loading Home Assistant..." }));
+    if (desired.mode === "no-hass") {
+      this._container.appendChild(
+        h("div", { className: "notice", textContent: "Loading Home Assistant..." })
+      );
       this._syncPreviewObservers();
       return;
     }
-    if (this._loading && !this._devices.length) {
-      this._container.appendChild(h("div", { className: "notice", textContent: "Loading cameras..." }));
+    if (desired.mode === "loading") {
+      this._container.appendChild(
+        h("div", { className: "notice", textContent: "Loading cameras..." })
+      );
       this._syncPreviewObservers();
       return;
     }
-    if (this._loadError) {
-      this._container.appendChild(h("div", { className: "notice", textContent: this._loadError }));
+    if (desired.loadError) {
+      this._container.appendChild(
+        h("div", { className: "notice", textContent: desired.loadError })
+      );
     }
-    const cards = this._devices.map((d) => this._renderDevice(d)).filter(Boolean);
-    if (!cards.length) {
+    if (desired.mode === "empty") {
       this._container.appendChild(
         h("div", {
           className: "notice",
-          textContent: "No O-KAM Local cameras found. Add one under Settings -> Devices & services.",
+          textContent:
+            "No O-KAM Local cameras found. Add one under Settings -> Devices & services.",
         })
       );
       this._syncPreviewObservers();
       return;
     }
+    const cards = [];
+    for (const dev of desired.devices) {
+      const slot = this._createCardSlot(dev);
+      this._patchCardSlot(slot, dev, null, false);
+      this._cardSlots.set(slot.key, slot);
+      cards.push(slot.root);
+    }
     this._container.append(...cards);
     this._syncPreviewObservers();
+  }
+
+  _render(options = null) {
+    if (!this._container) return;
+    this._hasRendered = true;
+    const desired = this._computeDesiredStructure();
+    if (this._shouldStructuralRebuild(desired)) {
+      this._rebuildStructure(desired);
+      return;
+    }
+    if (desired.mode !== "cards") {
+      this._dirtySectionsByDevice.clear();
+      this._pendingRender = false;
+      return;
+    }
+    const skipDeviceKeys =
+      options && options.skipDeviceKeys ? options.skipDeviceKeys : null;
+    if (this._dirtySectionsByDevice.size === 0) {
+      for (const devKey of desired.keys) {
+        if (skipDeviceKeys && skipDeviceKeys.has(devKey)) continue;
+        this._patchCard(devKey, null);
+      }
+      this._pendingRender = false;
+      return;
+    }
+    const entries = Array.from(this._dirtySectionsByDevice.entries());
+    for (const [devKey, sections] of entries) {
+      if (skipDeviceKeys && skipDeviceKeys.has(devKey)) continue;
+      this._dirtySectionsByDevice.delete(devKey);
+      this._patchCard(devKey, sections);
+    }
+    this._pendingRender = this._dirtySectionsByDevice.size > 0;
   }
 }
 

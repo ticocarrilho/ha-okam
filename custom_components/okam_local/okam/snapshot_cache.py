@@ -1,0 +1,555 @@
+"""In-memory per-camera snapshot cache with TTL, single-flight coalescing, and grace."""
+
+from __future__ import annotations
+
+import asyncio
+import struct
+import time
+from collections import OrderedDict
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from enum import StrEnum
+
+from .event_parser import is_jpeg_magic
+from .placeholders import (
+    DEFAULT_PLACEHOLDER_HEIGHT,
+    DEFAULT_PLACEHOLDER_WIDTH,
+    render_placeholder_png,
+)
+
+DEFAULT_TTL_SECONDS = 10.0
+MAX_TTL_SECONDS = 30.0
+DEFAULT_GRACE_SECONDS = 300.0  # 5 minutes stale-on-error window
+DEFAULT_MAX_TOTAL_BYTES = 16 * 1024 * 1024  # 16 MiB cap
+
+_JPEG_SOF_MARKERS = frozenset(
+    {
+        0xC0,
+        0xC1,
+        0xC2,
+        0xC3,
+        0xC5,
+        0xC6,
+        0xC7,
+        0xC9,
+        0xCA,
+        0xCB,
+        0xCD,
+        0xCE,
+        0xCF,
+    }
+)
+_JPEG_STANDALONE_MARKERS = frozenset(
+    {0x01, 0xD0, 0xD1, 0xD2, 0xD3, 0xD4, 0xD5, 0xD6, 0xD7, 0xD8, 0xD9}
+)
+
+
+class CameraPowerState(StrEnum):
+    """Normalized power states for no-RTSP and battery cameras."""
+
+    AWAKE = "awake"
+    SLEEPING = "sleeping"
+    DEEP_SLEEP = "deep_sleep"
+    MICRO_POWER = "micro_power"
+    AOV_SLEEP = "aov_sleep"
+    WAKING = "waking"
+    OFFLINE = "offline"
+    POWERED_OFF = "powered_off"
+    LOW_BATTERY_OFF = "low_battery_off"
+    UNKNOWN = "unknown"
+
+
+SLEEPING_STATES = frozenset(
+    {
+        CameraPowerState.SLEEPING,
+        CameraPowerState.DEEP_SLEEP,
+        CameraPowerState.MICRO_POWER,
+        CameraPowerState.AOV_SLEEP,
+    }
+)
+UNREACHABLE_STATES = frozenset(
+    {
+        CameraPowerState.OFFLINE,
+        CameraPowerState.POWERED_OFF,
+        CameraPowerState.LOW_BATTERY_OFF,
+    }
+)
+
+
+def parse_jpeg_dimensions(data: bytes) -> tuple[int, int] | None:
+    """Parse `(width, height)` from a JPEG SOF segment, or return `None`."""
+    n = len(data)
+    if n < 4 or not is_jpeg_magic(data):
+        return None
+    i = 2
+    while i < n - 1:
+        if data[i] != 0xFF:
+            return None
+        while i < n and data[i] == 0xFF:
+            i += 1
+        if i >= n:
+            return None
+        marker = data[i]
+        i += 1
+        if marker in _JPEG_STANDALONE_MARKERS:
+            if marker == 0xD9:
+                return None
+            continue
+        if marker == 0xDA:
+            return None
+        if i + 2 > n:
+            return None
+        seg_len = struct.unpack_from(">H", data, i)[0]
+        if seg_len < 2 or i + seg_len > n:
+            return None
+        if marker in _JPEG_SOF_MARKERS:
+            if seg_len < 7 or i + 7 > n:
+                return None
+            height, width = struct.unpack_from(">HH", data, i + 3)
+            if width > 0 and height > 0:
+                return (width, height)
+            return None
+        i += seg_len
+    return None
+
+
+SnapshotGrabber = Callable[[], Awaitable[bytes | None]]
+
+
+@dataclass(frozen=True)
+class SnapshotEntry:
+    """Cached snapshot entry for one camera."""
+
+    camera_id: str
+    data: bytes = field(repr=False)
+    fetched_at: float
+    content_type: str = "image/jpeg"
+    width: int | None = None
+    height: int | None = None
+    source: str = "p2p_live"
+
+    @property
+    def byte_size(self) -> int:
+        return len(self.data)
+
+
+@dataclass(frozen=True)
+class SnapshotResult:
+    """Result returned by `SnapshotCache` lookups."""
+
+    data: bytes | None = field(repr=False)
+    content_type: str | None
+    source: str
+    stale: bool = False
+    age_seconds: float | None = None
+    width: int | None = None
+    height: int | None = None
+    coalesced: bool = False
+    error: str | None = None
+
+
+@dataclass
+class CacheStats:
+    """Sanitized counters for diagnostics (no image bytes or identifiers)."""
+
+    hits: int = 0
+    stale_hits: int = 0
+    misses: int = 0
+    coalesced_waiters: int = 0
+    grabs_started: int = 0
+    grabs_succeeded: int = 0
+    grabs_failed: int = 0
+    evictions: int = 0
+    oversized_rejected: int = 0
+    placeholders_served: int = 0
+    total_bytes: int = 0
+    entry_count: int = 0
+
+    def as_dict(self) -> dict[str, int]:
+        """Return a JSON-serializable copy of cache counters."""
+        return {
+            "hits": self.hits,
+            "stale_hits": self.stale_hits,
+            "misses": self.misses,
+            "coalesced_waiters": self.coalesced_waiters,
+            "grabs_started": self.grabs_started,
+            "grabs_succeeded": self.grabs_succeeded,
+            "grabs_failed": self.grabs_failed,
+            "evictions": self.evictions,
+            "oversized_rejected": self.oversized_rejected,
+            "placeholders_served": self.placeholders_served,
+            "total_bytes": self.total_bytes,
+            "entry_count": self.entry_count,
+        }
+
+
+class _InFlightGrab:
+    def __init__(
+        self, task: asyncio.Task[tuple[SnapshotEntry | None, str | None]]
+    ) -> None:
+        self.task = task
+
+
+class SnapshotCache:
+    """In-memory per-camera snapshot cache with single-flight coalescing."""
+
+    def __init__(
+        self,
+        *,
+        ttl_seconds: float = DEFAULT_TTL_SECONDS,
+        max_ttl_seconds: float = MAX_TTL_SECONDS,
+        grace_seconds: float = DEFAULT_GRACE_SECONDS,
+        max_total_bytes: int = DEFAULT_MAX_TOTAL_BYTES,
+        max_entry_bytes: int | None = None,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        if max_ttl_seconds <= 0:
+            raise ValueError("max_ttl_seconds must be positive")
+        if ttl_seconds < 0 or ttl_seconds > max_ttl_seconds:
+            raise ValueError(
+                f"ttl_seconds must be within [0, {max_ttl_seconds}], got {ttl_seconds}"
+            )
+        if grace_seconds < 0:
+            raise ValueError("grace_seconds must be non-negative")
+        if max_total_bytes <= 0:
+            raise ValueError("max_total_bytes must be positive")
+        entry_cap = max_total_bytes if max_entry_bytes is None else max_entry_bytes
+        if entry_cap <= 0 or entry_cap > max_total_bytes:
+            raise ValueError("max_entry_bytes must be in (0, max_total_bytes]")
+
+        self.ttl_seconds = float(ttl_seconds)
+        self.max_ttl_seconds = float(max_ttl_seconds)
+        self.grace_seconds = float(grace_seconds)
+        self.max_total_bytes = int(max_total_bytes)
+        self.max_entry_bytes = int(entry_cap)
+        self._clock = clock
+
+        self._entries: OrderedDict[str, SnapshotEntry] = OrderedDict()
+        self._total_bytes = 0
+        self._in_flight: dict[str, _InFlightGrab] = {}
+        self._clear_generation = 0
+        self.stats = CacheStats()
+
+    def _sync_stats_sizes(self) -> None:
+        self.stats.total_bytes = self._total_bytes
+        self.stats.entry_count = len(self._entries)
+
+    def _remove_entry(self, camera_id: str) -> SnapshotEntry | None:
+        removed = self._entries.pop(camera_id, None)
+        if removed is not None:
+            self._total_bytes -= removed.byte_size
+        return removed
+
+    def _evict_for(self, incoming_bytes: int, *, protect_id: str | None = None) -> None:
+        while (
+            self._total_bytes + incoming_bytes > self.max_total_bytes
+            and self._entries
+        ):
+            oldest_key = next(iter(self._entries))
+            if oldest_key == protect_id and len(self._entries) == 1:
+                break
+            if oldest_key == protect_id:
+                self._entries.move_to_end(oldest_key)
+                continue
+            self._remove_entry(oldest_key)
+            self.stats.evictions += 1
+
+    def put(
+        self,
+        camera_id: str,
+        data: bytes,
+        *,
+        content_type: str = "image/jpeg",
+        source: str = "p2p_live",
+        width: int | None = None,
+        height: int | None = None,
+        fetched_at: float | None = None,
+        require_jpeg: bool = True,
+    ) -> SnapshotEntry | None:
+        """Store a valid snapshot entry, evicting LRU entries as needed."""
+        if not data:
+            return None
+        if require_jpeg and content_type == "image/jpeg" and not is_jpeg_magic(data):
+            return None
+        size = len(data)
+        if size > self.max_entry_bytes:
+            self.stats.oversized_rejected += 1
+            return None
+
+        if width is None or height is None:
+            dims = (
+                parse_jpeg_dimensions(data) if content_type == "image/jpeg" else None
+            )
+            if dims is not None:
+                width, height = dims
+
+        timestamp = self._clock() if fetched_at is None else float(fetched_at)
+        entry = SnapshotEntry(
+            camera_id=camera_id,
+            data=bytes(data),
+            fetched_at=timestamp,
+            content_type=content_type,
+            width=width,
+            height=height,
+            source=source,
+        )
+        self._remove_entry(camera_id)
+        self._evict_for(entry.byte_size)
+        self._entries[camera_id] = entry
+        self._entries.move_to_end(camera_id)
+        self._total_bytes += entry.byte_size
+        self._sync_stats_sizes()
+        return entry
+
+    def invalidate(self, camera_id: str) -> bool:
+        removed = self._remove_entry(camera_id)
+        self._sync_stats_sizes()
+        return removed is not None
+
+    def clear(self) -> None:
+        self._clear_generation += 1
+        self._entries.clear()
+        self._total_bytes = 0
+        self._sync_stats_sizes()
+
+    def evict_expired(self) -> int:
+        """Drop entries older than `grace_seconds`."""
+        now = self._clock()
+        stale_ids = [
+            cam_id
+            for cam_id, entry in self._entries.items()
+            if (now - entry.fetched_at) > self.grace_seconds
+        ]
+        for cam_id in stale_ids:
+            self._remove_entry(cam_id)
+            self.stats.evictions += 1
+        self._sync_stats_sizes()
+        return len(stale_ids)
+
+    def get_entry(self, camera_id: str) -> SnapshotEntry | None:
+        return self._entries.get(camera_id)
+
+    def get_cached(self, camera_id: str, *, allow_stale: bool = True) -> SnapshotResult:
+        """Inspect cache without invoking any grabber or wake."""
+        entry = self._entries.get(camera_id)
+        if entry is None:
+            return SnapshotResult(data=None, content_type=None, source="none")
+        age = max(0.0, self._clock() - entry.fetched_at)
+        if age < self.ttl_seconds:
+            self._entries.move_to_end(camera_id)
+            self.stats.hits += 1
+            return SnapshotResult(
+                data=entry.data,
+                content_type=entry.content_type,
+                source="cache_fresh",
+                stale=False,
+                age_seconds=age,
+                width=entry.width,
+                height=entry.height,
+            )
+        if allow_stale and age <= self.grace_seconds:
+            self._entries.move_to_end(camera_id)
+            self.stats.stale_hits += 1
+            return SnapshotResult(
+                data=entry.data,
+                content_type=entry.content_type,
+                source="cache_stale",
+                stale=True,
+                age_seconds=age,
+                width=entry.width,
+                height=entry.height,
+            )
+        return SnapshotResult(
+            data=None, content_type=None, source="none", age_seconds=age
+        )
+
+    def _stale_fallback(self, camera_id: str, error: str | None) -> SnapshotResult:
+        entry = self._entries.get(camera_id)
+        if entry is not None:
+            age = max(0.0, self._clock() - entry.fetched_at)
+            if age <= self.grace_seconds:
+                self._entries.move_to_end(camera_id)
+                self.stats.stale_hits += 1
+                return SnapshotResult(
+                    data=entry.data,
+                    content_type=entry.content_type,
+                    source="cache_stale",
+                    stale=True,
+                    age_seconds=age,
+                    width=entry.width,
+                    height=entry.height,
+                    error=error,
+                )
+        return SnapshotResult(data=None, content_type=None, source="none", error=error)
+
+    async def get_or_fetch(
+        self,
+        camera_id: str,
+        grabber: SnapshotGrabber | None,
+        *,
+        allow_grab: bool = True,
+        require_jpeg: bool = True,
+        source: str = "p2p_live",
+        width: int | None = None,
+        height: int | None = None,
+    ) -> SnapshotResult:
+        """Return fresh cache hit, coalesce concurrent grabs, or fall back to stale."""
+        cached = self._entries.get(camera_id)
+        if cached is not None:
+            age = max(0.0, self._clock() - cached.fetched_at)
+            if age < self.ttl_seconds:
+                self._entries.move_to_end(camera_id)
+                self.stats.hits += 1
+                return SnapshotResult(
+                    data=cached.data,
+                    content_type=cached.content_type,
+                    source="cache_fresh",
+                    stale=False,
+                    age_seconds=age,
+                    width=cached.width,
+                    height=cached.height,
+                )
+
+        if not allow_grab or grabber is None:
+            return self._stale_fallback(camera_id, error=None)
+
+        in_flight = self._in_flight.get(camera_id)
+        is_waiter = in_flight is not None
+        if in_flight is None:
+            self.stats.misses += 1
+            self.stats.grabs_started += 1
+
+            grab_clear_gen = self._clear_generation
+
+            async def _run_grab() -> tuple[SnapshotEntry | None, str | None]:
+                try:
+                    raw = await grabber()
+                    if self._clear_generation != grab_clear_gen:
+                        return None, "cache cleared"
+                    if not raw:
+                        self.stats.grabs_failed += 1
+                        return None, "empty snapshot"
+                    if require_jpeg and not is_jpeg_magic(raw):
+                        self.stats.grabs_failed += 1
+                        return None, "invalid jpeg magic"
+                    entry = self.put(
+                        camera_id,
+                        raw,
+                        content_type="image/jpeg",
+                        source=source,
+                        width=width,
+                        height=height,
+                        require_jpeg=require_jpeg,
+                    )
+                    if entry is None:
+                        self.stats.grabs_failed += 1
+                        return None, "snapshot rejected by cache cap"
+                    self.stats.grabs_succeeded += 1
+                    return entry, None
+                except Exception as exc:  # noqa: BLE001
+                    self.stats.grabs_failed += 1
+                    return None, f"{type(exc).__name__}: {exc}"
+                finally:
+                    self._in_flight.pop(camera_id, None)
+
+            task = asyncio.create_task(_run_grab())
+            in_flight = _InFlightGrab(task)
+            self._in_flight[camera_id] = in_flight
+        else:
+            self.stats.coalesced_waiters += 1
+
+        entry, error = await asyncio.shield(in_flight.task)
+        if entry is not None:
+            age = max(0.0, self._clock() - entry.fetched_at)
+            return SnapshotResult(
+                data=entry.data,
+                content_type=entry.content_type,
+                source="live",
+                stale=False,
+                age_seconds=age,
+                width=entry.width,
+                height=entry.height,
+                coalesced=is_waiter,
+            )
+
+        fallback = self._stale_fallback(camera_id, error=error)
+        if is_waiter:
+            return SnapshotResult(
+                data=fallback.data,
+                content_type=fallback.content_type,
+                source=fallback.source,
+                stale=fallback.stale,
+                age_seconds=fallback.age_seconds,
+                width=fallback.width,
+                height=fallback.height,
+                coalesced=True,
+                error=fallback.error,
+            )
+        return fallback
+
+    async def resolve_for_state(
+        self,
+        camera_id: str,
+        power_state: CameraPowerState,
+        grabber: SnapshotGrabber | None = None,
+        *,
+        allow_wake: bool = False,
+        serve_stale_when_sleeping: bool = True,
+        placeholder_width: int = DEFAULT_PLACEHOLDER_WIDTH,
+        placeholder_height: int = DEFAULT_PLACEHOLDER_HEIGHT,
+    ) -> SnapshotResult:
+        """Apply snapshot serving policy without waking on passive refreshes."""
+        if power_state == CameraPowerState.AWAKE:
+            return await self.get_or_fetch(camera_id, grabber, allow_grab=True)
+
+        if power_state == CameraPowerState.WAKING:
+            self.stats.placeholders_served += 1
+            png = render_placeholder_png(
+                "waking", width=placeholder_width, height=placeholder_height
+            )
+            return SnapshotResult(
+                data=png,
+                content_type="image/png",
+                source="placeholder_waking",
+                width=placeholder_width,
+                height=placeholder_height,
+            )
+
+        if power_state in SLEEPING_STATES:
+            if allow_wake and grabber is not None:
+                return await self.get_or_fetch(camera_id, grabber, allow_grab=True)
+            cached = self.get_cached(camera_id, allow_stale=serve_stale_when_sleeping)
+            if cached.data is not None:
+                return cached
+            self.stats.placeholders_served += 1
+            png = render_placeholder_png(
+                "sleeping", width=placeholder_width, height=placeholder_height
+            )
+            return SnapshotResult(
+                data=png,
+                content_type="image/png",
+                source="placeholder_sleeping",
+                width=placeholder_width,
+                height=placeholder_height,
+            )
+
+        if power_state in UNREACHABLE_STATES:
+            cached = self.get_cached(camera_id, allow_stale=serve_stale_when_sleeping)
+            if cached.data is not None:
+                return cached
+            return SnapshotResult(data=None, content_type=None, source="none")
+
+        cached = self.get_cached(camera_id, allow_stale=serve_stale_when_sleeping)
+        if cached.data is not None:
+            return cached
+        self.stats.placeholders_served += 1
+        png = render_placeholder_png(
+            "sleeping", width=placeholder_width, height=placeholder_height
+        )
+        return SnapshotResult(
+            data=png,
+            content_type="image/png",
+            source="placeholder_sleeping",
+            width=placeholder_width,
+            height=placeholder_height,
+        )

@@ -53,7 +53,18 @@ go2rtc:
 
 ## Snapshots
 
-HA snapshots/thumbnails are served from the stream. With a full go2rtc, they come
-from go2rtc; with the built-in one, support depends on the Home Assistant
-installation (ffmpeg availability). Adding the streams to a full go2rtc, as above,
+For RTSP cameras, HA snapshots/thumbnails are served from the stream. With a full go2rtc,
+they come from go2rtc; with the built-in one, support depends on the Home Assistant
+installation (`ffmpeg` availability). Adding the streams to a full go2rtc, as above,
 is the reliable path.
+
+Cameras without a local RTSP server skip `go2rtc`. On classic-transport models, they instead use
+cached on-demand dashboard stills (10-second fresh cache with stale fallback up to 5 minutes on
+grab failure) and experimental on-demand live view **while the camera is awake** via a local
+loopback stream on the Home Assistant host. Both live view and JPEG snapshot conversion require
+`ffmpeg` on the Home Assistant host and degrade cleanly (disabling live view and returning no
+image) if `ffmpeg` is absent. Home Assistant's stream worker can keep the stream connection open
+for roughly 5 minutes after you close live view, so the camera stays awake for a few minutes after
+stopping playback. Home Assistant does not wake sleeping cameras, entities stay **unavailable**
+while asleep, and newer `HLP2P` no-RTSP cameras remain unavailable with no stream (see the
+[Setup guide](setup-guide.md#cameras-without-local-rtsp-experimental)).

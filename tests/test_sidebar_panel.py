@@ -715,6 +715,10 @@ panel.hass = {
   callWS,
 };
 assert.strictEqual(renderCalls, 6, "mixed pic-only + closed-details change must render");
+assert.ok(
+  imgA0.getAttribute("src").includes("/api/cam_a?token=mix"),
+  "mixed pic-only + closed-details change updates visible preview src"
+);
 
 // --- In-place entity_picture + access_token patch on rebuilt imgs ---
 const imgsRebuilt = panel.shadowRoot.querySelectorAll("img.preview-img");
@@ -782,9 +786,9 @@ panel.shadowRoot.activeElement = null;
 panel._flushPendingRender();
 assert.strictEqual(renderCalls, 1, "blur flush renders deferred open Details");
 assert.strictEqual(
-  panel.shadowRoot.querySelectorAll("input.rename-input")[0].getAttribute("value"),
+  panel.shadowRoot.querySelectorAll("input.rename-input")[0].value,
   "Front Porch",
-  "rename draft survives rebuild"
+  "rename draft survives incremental update"
 );
 
 // Non-admin hides rename UI
@@ -1022,6 +1026,1127 @@ assert.strictEqual(panelObserver.disconnected, true, "observer disconnected on u
             proc.returncode,
             0,
             f"Node panel harness failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+        )
+
+    def test_panel_js_incremental_per_card_patching(self) -> None:
+        js_path = _INTEGRATION_DIR / "www" / "okam-local-panel.js"
+        script = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const PANEL_PATH = process.argv[1];
+
+function createTestEnv({ withUnobserve = true, withIO = true } = {}) {
+  let fakeNow = 100000;
+  let lastObserver = null;
+  const defined = {};
+  const intervals = [];
+  const timeouts = [];
+  const windowListeners = {};
+
+  function containsNode(root, target) {
+    if (!root || !target) return false;
+    if (root === target) return true;
+    for (const ch of root.children || []) {
+      if (containsNode(ch, target)) return true;
+    }
+    return false;
+  }
+
+  function findShadowRoot(node) {
+    let cur = node;
+    while (cur) {
+      if (cur.tagName === "#shadow") return cur;
+      cur = cur.parentNode || null;
+    }
+    return null;
+  }
+
+  function maybeBlurDetached(node) {
+    const shadow = findShadowRoot(node);
+    if (shadow && shadow.activeElement && containsNode(node, shadow.activeElement)) {
+      shadow.activeElement = null;
+      shadow.blurEvents += 1;
+    }
+  }
+
+  class FakeEl {
+    constructor(tag) {
+      this.tagName = String(tag).toUpperCase();
+      this.attrs = {};
+      this.children = [];
+      this.parentNode = null;
+      this.className = "";
+      this.textContent = "";
+      this.listeners = {};
+      this.scrollTop = 0;
+      this.mutationCount = 0;
+      this.replaceChildrenCalls = 0;
+      this.classList = {
+        contains: (c) => (this.className || "").split(/\s+/).includes(c),
+      };
+    }
+    setAttribute(k, v) {
+      this.attrs[k] = String(v);
+      this.mutationCount += 1;
+    }
+    removeAttribute(k) {
+      delete this.attrs[k];
+      this.mutationCount += 1;
+    }
+    getAttribute(k) {
+      return Object.prototype.hasOwnProperty.call(this.attrs, k)
+        ? this.attrs[k]
+        : null;
+    }
+    addEventListener(ev, fn) {
+      (this.listeners[ev] ||= []).push(fn);
+    }
+    appendChild(ch) {
+      if (ch && ch.parentNode && ch.parentNode !== this && typeof ch.parentNode.removeChild === "function") {
+        ch.parentNode.removeChild(ch);
+      } else if (ch && ch.parentNode === this) {
+        const idx = this.children.indexOf(ch);
+        if (idx !== -1) this.children.splice(idx, 1);
+      }
+      if (ch && typeof ch === "object") ch.parentNode = this;
+      this.children.push(ch);
+      this.mutationCount += 1;
+      return ch;
+    }
+    append(...chs) {
+      for (const c of chs) this.appendChild(c);
+    }
+    removeChild(ch) {
+      const idx = this.children.indexOf(ch);
+      if (idx === -1) return ch;
+      maybeBlurDetached(ch);
+      this.children.splice(idx, 1);
+      if (ch && typeof ch === "object") ch.parentNode = null;
+      this.mutationCount += 1;
+      return ch;
+    }
+    insertBefore(newNode, refNode) {
+      if (newNode && newNode.parentNode) {
+        if (newNode.parentNode === this) {
+          const oldIdx = this.children.indexOf(newNode);
+          if (oldIdx !== -1) this.children.splice(oldIdx, 1);
+        } else if (typeof newNode.parentNode.removeChild === "function") {
+          newNode.parentNode.removeChild(newNode);
+        }
+      }
+      if (newNode && typeof newNode === "object") newNode.parentNode = this;
+      if (refNode === null || refNode === undefined) {
+        this.children.push(newNode);
+      } else {
+        const idx = this.children.indexOf(refNode);
+        if (idx === -1) this.children.push(newNode);
+        else this.children.splice(idx, 0, newNode);
+      }
+      this.mutationCount += 1;
+      return newNode;
+    }
+    replaceChildren(...chs) {
+      this.replaceChildrenCalls += 1;
+      for (const old of this.children) {
+        maybeBlurDetached(old);
+        if (old && typeof old === "object") old.parentNode = null;
+      }
+      this.children = [];
+      for (const c of chs) {
+        if (c && typeof c === "object") {
+          if (c.parentNode && c.parentNode !== this && typeof c.parentNode.removeChild === "function") {
+            c.parentNode.removeChild(c);
+          }
+          c.parentNode = this;
+        }
+        this.children.push(c);
+      }
+      this.mutationCount += 1;
+    }
+    closest(sel) {
+      const wantTag = sel.includes(".") ? sel.split(".")[0].toUpperCase() : sel.toUpperCase();
+      const wantCls = sel.includes(".") ? sel.split(".")[1] : null;
+      let cur = this;
+      while (cur) {
+        if (
+          cur.tagName === wantTag &&
+          (!wantCls || (cur.className || "").split(/\s+/).includes(wantCls))
+        ) {
+          return cur;
+        }
+        cur = cur.parentNode || null;
+      }
+      return null;
+    }
+    querySelectorAll(sel) {
+      const out = [];
+      const wantTag = sel.includes(".") ? sel.split(".")[0].toUpperCase() : sel.toUpperCase();
+      const wantCls = sel.includes(".") ? sel.split(".")[1] : null;
+      const walk = (node) => {
+        if (!node || typeof node !== "object") return;
+        if (
+          node.tagName === wantTag &&
+          (!wantCls || (node.className || "").split(/\s+/).includes(wantCls))
+        ) {
+          out.push(node);
+        }
+        for (const ch of node.children || []) walk(ch);
+      };
+      for (const ch of this.children) walk(ch);
+      return out;
+    }
+  }
+
+  class FakeShadow extends FakeEl {
+    constructor() {
+      super("#shadow");
+      this.activeElement = null;
+      this.blurEvents = 0;
+    }
+  }
+
+  class FakeHTMLElement {
+    constructor() {
+      this.shadowRoot = null;
+    }
+    attachShadow() {
+      this.shadowRoot = new FakeShadow();
+      return this.shadowRoot;
+    }
+    dispatchEvent() {}
+  }
+
+  class FakeIO {
+    constructor(cb, options) {
+      this.cb = cb;
+      this.options = options;
+      this.observed = [];
+      this.disconnected = false;
+      this.observeCalls = 0;
+      this.unobserveCalls = 0;
+      this.disconnectCalls = 0;
+      lastObserver = this;
+    }
+    observe(el) {
+      this.observeCalls += 1;
+      if (!this.observed.includes(el)) this.observed.push(el);
+    }
+    disconnect() {
+      this.disconnectCalls += 1;
+      this.disconnected = true;
+      this.observed = [];
+    }
+    emit(entries) {
+      this.cb(entries);
+    }
+  }
+  if (withUnobserve) {
+    FakeIO.prototype.unobserve = function unobserve(el) {
+      this.unobserveCalls += 1;
+      this.observed = this.observed.filter((x) => x !== el);
+    };
+  }
+
+  const sandbox = {
+    HTMLElement: FakeHTMLElement,
+    CustomEvent: class {},
+    customElements: {
+      get: (t) => defined[t],
+      define: (t, cls) => { defined[t] = cls; },
+    },
+    document: {
+      hidden: false,
+      createElement: (t) => new FakeEl(t),
+      createTextNode: (t) => ({
+        tagName: "#text",
+        textContent: String(t),
+        children: [],
+        parentNode: null,
+      }),
+    },
+    window: {
+      addEventListener: (ev, fn) => { (windowListeners[ev] ||= []).push(fn); },
+      removeEventListener: (ev, fn) => {
+        windowListeners[ev] = (windowListeners[ev] || []).filter((f) => f !== fn);
+      },
+      setInterval: (fn, ms) => { intervals.push({ fn, ms }); return intervals.length; },
+      clearInterval: () => {},
+      setTimeout: (fn, ms) => {
+        const id = timeouts.length + 1;
+        timeouts.push({ id, fn, ms, cleared: false });
+        return id;
+      },
+      clearTimeout: (id) => {
+        const entry = timeouts.find((t) => t.id === id);
+        if (entry) entry.cleared = true;
+      },
+    },
+    Date: { now: () => fakeNow },
+    console,
+    Math,
+    Number,
+    String,
+    Boolean,
+    Array,
+    Object,
+    Map,
+    Set,
+    Promise,
+    encodeURIComponent,
+  };
+  if (withIO) {
+    sandbox.IntersectionObserver = FakeIO;
+  }
+
+  const code = fs.readFileSync(PANEL_PATH, "utf8");
+  vm.runInNewContext(code, sandbox, { filename: PANEL_PATH });
+  const Panel = defined["okam-local-panel"];
+  assert.ok(Panel, "okam-local-panel element defined");
+
+  return {
+    Panel,
+    sandbox,
+    intervals,
+    timeouts,
+    windowListeners,
+    getNow: () => fakeNow,
+    setNow: (v) => { fakeNow = v; },
+    advanceNow: (dt) => { fakeNow += dt; },
+    getObserver: () => lastObserver,
+  };
+}
+
+function textContentOf(node) {
+  if (!node) return "";
+  if (node.tagName === "#text") return node.textContent || "";
+  return (node.textContent || "") + (node.children || []).map(textContentOf).join("");
+}
+
+function subtreeMutationSum(node) {
+  if (!node || typeof node !== "object") return 0;
+  let sum = node.mutationCount || 0;
+  for (const ch of node.children || []) sum += subtreeMutationSum(ch);
+  return sum;
+}
+
+function assertJsonEqual(actual, expected, msg) {
+  assert.strictEqual(JSON.stringify(actual), JSON.stringify(expected), msg);
+}
+
+async function main() {
+  const callService = () => Promise.resolve();
+  const callWS = () => Promise.resolve({});
+
+  // B1: Img node identity & src stability across same-card and unrelated-card updates + zero observer churn
+  {
+    const env = createTestEnv();
+    const panel = new env.Panel();
+    panel._devices = [
+      {
+        id: "dev_a",
+        name: "Cam A",
+        byKey: {
+          osd: "switch.cam_a_osd",
+          local_motion: "binary_sensor.cam_a_motion",
+          last_motion: "image.cam_a_last_motion",
+        },
+        cameraEntityId: "camera.cam_a_main",
+        anyEntityId: "camera.cam_a_main",
+      },
+      {
+        id: "dev_b",
+        name: "Cam B",
+        byKey: { osd: "switch.cam_b_osd", brightness: "number.cam_b_brightness" },
+        cameraEntityId: "camera.cam_b_main",
+        anyEntityId: "camera.cam_b_main",
+      },
+    ];
+    panel._registryLoaded = true;
+    panel._updateTrackedEntityIds();
+    panel.connectedCallback();
+    panel.hass = {
+      states: {
+        "camera.cam_a_main": { state: "idle", attributes: { entity_picture: "/api/cam_a?t=1" } },
+        "camera.cam_b_main": { state: "idle", attributes: { entity_picture: "/api/cam_b?t=1" } },
+        "switch.cam_a_osd": { state: "off", attributes: {} },
+        "binary_sensor.cam_a_motion": { state: "off", attributes: {} },
+        "image.cam_a_last_motion": { state: "2026-01-01", attributes: { entity_picture: "/api/motion_a?t=1" } },
+        "switch.cam_b_osd": { state: "off", attributes: {} },
+        "number.cam_b_brightness": { state: "50", attributes: { min: 0, max: 100, step: 1 } },
+      },
+      callService,
+      callWS,
+    };
+
+    const obs = env.getObserver();
+    const cards0 = panel.shadowRoot.querySelectorAll("article.camera-block");
+    const imgs0 = panel.shadowRoot.querySelectorAll("img.preview-img");
+    const motionImgA0 = panel.shadowRoot.querySelectorAll("img.motion-img")[0];
+    obs.emit([{ target: imgs0[0], isIntersecting: true }, { target: imgs0[1], isIntersecting: true }]);
+    const srcA0 = imgs0[0].getAttribute("src");
+    const srcB0 = imgs0[1].getAttribute("src");
+    assert.ok(srcA0 && srcB0);
+
+    let rebuilds = 0;
+    const patches = [];
+    const origRebuild = panel._rebuildStructure.bind(panel);
+    const origPatch = panel._patchCard.bind(panel);
+    panel._rebuildStructure = (...a) => { rebuilds += 1; return origRebuild(...a); };
+    panel._patchCard = (k, s) => { patches.push([k, s ? Array.from(s).sort() : null]); return origPatch(k, s); };
+
+    const containerReplaceBefore = panel._container.replaceChildrenCalls;
+    const cardAMutBefore = subtreeMutationSum(cards0[0]);
+    const obsDisconnectBefore = obs.disconnectCalls;
+    const obsObserveBefore = obs.observeCalls;
+
+    panel.hass = {
+      states: { ...panel._hass.states, "switch.cam_b_osd": { state: "on", attributes: {} } },
+      callService,
+      callWS,
+    };
+    assert.strictEqual(rebuilds, 0, "B1: unrelated update must not rebuild");
+    assert.deepStrictEqual(patches, [["dev_b", ["image"]]], "B1: only dev_b image patched");
+    assert.strictEqual(panel._container.replaceChildrenCalls, containerReplaceBefore);
+    assert.strictEqual(subtreeMutationSum(cards0[0]), cardAMutBefore, "B1: untouched Card A has 0 mutations");
+    assert.strictEqual(obs.disconnectCalls, obsDisconnectBefore);
+    assert.strictEqual(obs.observeCalls, obsObserveBefore);
+    const cards1 = panel.shadowRoot.querySelectorAll("article.camera-block");
+    const imgs1 = panel.shadowRoot.querySelectorAll("img.preview-img");
+    assert.strictEqual(cards1[0], cards0[0]);
+    assert.strictEqual(cards1[1], cards0[1]);
+    assert.strictEqual(imgs1[0], imgs0[0]);
+    assert.strictEqual(imgs1[1], imgs0[1]);
+    assert.strictEqual(imgs1[0].getAttribute("src"), srcA0);
+    assert.strictEqual(imgs1[1].getAttribute("src"), srcB0);
+
+    patches.length = 0;
+    const cardBMutBefore = subtreeMutationSum(cards0[1]);
+    panel.hass = {
+      states: { ...panel._hass.states, "switch.cam_a_osd": { state: "on", attributes: {} } },
+      callService,
+      callWS,
+    };
+    assert.strictEqual(rebuilds, 0);
+    assert.deepStrictEqual(patches, [["dev_a", ["image"]]]);
+    assert.strictEqual(subtreeMutationSum(cards0[1]), cardBMutBefore, "B1: untouched Card B has 0 mutations");
+    assert.strictEqual(panel.shadowRoot.querySelectorAll("img.preview-img")[0], imgs0[0]);
+    assert.strictEqual(imgs0[0].getAttribute("src"), srcA0);
+    assert.strictEqual(panel.shadowRoot.querySelectorAll("img.motion-img")[0], motionImgA0);
+    panel.disconnectedCallback();
+  }
+
+  // B2: 30-camera fleet dirty-card-only patch counting and zero collateral mutations
+  {
+    const env = createTestEnv();
+    const panel = new env.Panel();
+    const devs = [];
+    const states = {};
+    for (let i = 0; i < 30; i += 1) {
+      const cid = `camera.cam_${i}_main`;
+      const osd = `switch.cam_${i}_osd`;
+      devs.push({ id: `dev_${i}`, name: `Cam ${String(i).padStart(2, "0")}`, byKey: { osd }, cameraEntityId: cid, anyEntityId: cid });
+      states[cid] = { state: "idle", attributes: { entity_picture: `/api/cam_${i}?t=1` } };
+      states[osd] = { state: "off", attributes: {} };
+    }
+    panel._devices = devs;
+    panel._registryLoaded = true;
+    panel._updateTrackedEntityIds();
+    panel.connectedCallback();
+    panel.hass = { states, callService };
+
+    const cards0 = panel.shadowRoot.querySelectorAll("article.camera-block");
+    const imgs0 = panel.shadowRoot.querySelectorAll("img.preview-img");
+    assert.strictEqual(cards0.length, 30);
+    env.getObserver().emit(imgs0.slice(0, 4).map((target) => ({ target, isIntersecting: true })));
+    const visibleSrcs0 = imgs0.slice(0, 4).map((i) => i.getAttribute("src"));
+
+    let rebuilds = 0;
+    const patches = [];
+    const origRebuild = panel._rebuildStructure.bind(panel);
+    const origPatch = panel._patchCard.bind(panel);
+    panel._rebuildStructure = (...a) => { rebuilds += 1; return origRebuild(...a); };
+    panel._patchCard = (k, s) => { patches.push([k, Array.from(s)]); return origPatch(k, s); };
+
+    const mutBefore = cards0.map((c) => subtreeMutationSum(c));
+    panel.hass = {
+      states: { ...panel._hass.states, "switch.cam_12_osd": { state: "on", attributes: {} } },
+      callService,
+    };
+    assert.strictEqual(rebuilds, 0);
+    assert.deepStrictEqual(patches, [["dev_12", ["image"]]]);
+    for (let i = 0; i < 30; i += 1) {
+      if (i !== 12) {
+        assert.strictEqual(subtreeMutationSum(cards0[i]), mutBefore[i], `B2: card ${i} has 0 mutations`);
+      }
+      assert.strictEqual(panel.shadowRoot.querySelectorAll("img.preview-img")[i], imgs0[i]);
+    }
+    assert.deepStrictEqual(imgs0.slice(0, 4).map((i) => i.getAttribute("src")), visibleSrcs0);
+
+    patches.length = 0;
+    panel.hass = {
+      states: {
+        ...panel._hass.states,
+        "switch.cam_3_osd": { state: "on", attributes: {} },
+        "switch.cam_27_osd": { state: "on", attributes: {} },
+      },
+      callService,
+    };
+    assert.strictEqual(rebuilds, 0);
+    assert.deepStrictEqual(patches.map((p) => p[0]).sort(), ["dev_27", "dev_3"]);
+    panel.disconnectedCallback();
+  }
+
+  // B3: Rename & select focus + scroll stability across other-card updates + same-card deferral
+  {
+    const env = createTestEnv();
+    const panel = new env.Panel();
+    panel._devices = [
+      {
+        id: "dev_a",
+        name: "Cam A",
+        byKey: { osd: "switch.cam_a_osd", anti_flicker: "select.cam_a_flicker", cpu: "sensor.cam_a_cpu" },
+        cameraEntityId: "camera.cam_a_main",
+        anyEntityId: "camera.cam_a_main",
+      },
+      { id: "dev_b", name: "Cam B", byKey: { osd: "switch.cam_b_osd" }, cameraEntityId: "camera.cam_b_main", anyEntityId: "camera.cam_b_main" },
+    ];
+    panel._registryLoaded = true;
+    panel._updateTrackedEntityIds();
+    panel.connectedCallback();
+    panel.hass = {
+      states: {
+        "camera.cam_a_main": { state: "idle", attributes: { entity_picture: "/api/a?1" } },
+        "camera.cam_b_main": { state: "idle", attributes: { entity_picture: "/api/b?1" } },
+        "switch.cam_a_osd": { state: "off", attributes: {} },
+        "select.cam_a_flicker": { state: "50_hz", attributes: { options: ["50_hz", "60_hz"] } },
+        "sensor.cam_a_cpu": { state: "12", attributes: { unit_of_measurement: "%" } },
+        "switch.cam_b_osd": { state: "off", attributes: {} },
+      },
+      callService,
+      callWS,
+    };
+
+    const patches = [];
+    let rebuilds = 0;
+    const origRebuild = panel._rebuildStructure.bind(panel);
+    const origPatch = panel._patchCard.bind(panel);
+    panel._rebuildStructure = (...a) => { rebuilds += 1; return origRebuild(...a); };
+    panel._patchCard = (k, s) => { patches.push([k, s ? Array.from(s).sort() : null]); return origPatch(k, s); };
+
+    const renameInputA = panel.shadowRoot.querySelectorAll("input.rename-input")[0];
+    renameInputA.value = "Front Porch";
+    for (const fn of renameInputA.listeners.input || []) fn({ target: renameInputA });
+    panel.shadowRoot.activeElement = renameInputA;
+    panel._container.scrollTop = 1420;
+
+    panel.hass = {
+      states: { ...panel._hass.states, "switch.cam_b_osd": { state: "on", attributes: {} } },
+      callService,
+      callWS,
+    };
+    assert.strictEqual(rebuilds, 0);
+    assert.deepStrictEqual(patches, [["dev_b", ["image"]]]);
+    assert.strictEqual(panel.shadowRoot.activeElement, renameInputA);
+    assert.strictEqual(panel.shadowRoot.blurEvents, 0);
+    assert.strictEqual(renameInputA.value, "Front Porch");
+    assert.strictEqual(panel._container.scrollTop, 1420);
+    assert.strictEqual(panel._pendingRender, false);
+
+    patches.length = 0;
+    const detailsA = panel.shadowRoot.querySelectorAll("details.sub")[0];
+    detailsA.open = true;
+    for (const fn of detailsA.listeners.toggle || []) fn({ target: detailsA });
+    assert.strictEqual(patches.length, 0);
+    assert.strictEqual(panel._pendingRender, true);
+
+    panel.hass = {
+      states: {
+        ...panel._hass.states,
+        "switch.cam_a_osd": { state: "on", attributes: {} },
+        "switch.cam_b_osd": { state: "off", attributes: {} },
+      },
+      callService,
+      callWS,
+    };
+    assert.deepStrictEqual(patches, [["dev_b", ["image"]]]);
+    assert.strictEqual(panel._pendingRender, true);
+    assert.strictEqual(panel.shadowRoot.activeElement, renameInputA);
+
+    patches.length = 0;
+    panel.shadowRoot.activeElement = null;
+    panel._flushPendingRender();
+    assert.deepStrictEqual(patches, [["dev_a", ["details", "image"]]]);
+    assert.strictEqual(panel._pendingRender, false);
+    assert.strictEqual(panel.shadowRoot.querySelectorAll("input.rename-input")[0], renameInputA);
+    assert.strictEqual(renameInputA.value, "Front Porch");
+
+    const selectA = panel.shadowRoot.querySelectorAll("select")[0];
+    assert.strictEqual(selectA.getAttribute("data-device-key"), "dev_a");
+    panel.shadowRoot.activeElement = selectA;
+    patches.length = 0;
+    panel.hass = {
+      states: { ...panel._hass.states, "switch.cam_b_osd": { state: "on", attributes: {} } },
+      callService,
+      callWS,
+    };
+    assert.deepStrictEqual(patches, [["dev_b", ["image"]]]);
+    assert.strictEqual(panel.shadowRoot.activeElement, selectA);
+    assert.strictEqual(panel.shadowRoot.blurEvents, 0);
+    panel.disconnectedCallback();
+  }
+
+  // B4: Details open/close patches only that card + save_presets details state persists
+  {
+    const env = createTestEnv();
+    const panel = new env.Panel();
+    panel._devices = [
+      {
+        id: "dev_a",
+        name: "Cam A",
+        byKey: {
+          cpu: "sensor.cam_a_cpu",
+          preset_set1: "button.cam_a_preset_set1",
+          patrol_horizontal: "switch.cam_a_patrol_h",
+        },
+        cameraEntityId: "camera.cam_a_main",
+        anyEntityId: "camera.cam_a_main",
+      },
+      {
+        id: "dev_b",
+        name: "Cam B",
+        byKey: { cpu: "sensor.cam_b_cpu" },
+        cameraEntityId: "camera.cam_b_main",
+        anyEntityId: "camera.cam_b_main",
+      },
+    ];
+    panel._registryLoaded = true;
+    panel._updateTrackedEntityIds();
+    panel.connectedCallback();
+    panel.hass = {
+      states: {
+        "camera.cam_a_main": { state: "idle", attributes: { entity_picture: "/api/a?1" } },
+        "camera.cam_b_main": { state: "idle", attributes: { entity_picture: "/api/b?1" } },
+        "sensor.cam_a_cpu": { state: "15", attributes: { unit_of_measurement: "%" } },
+        "sensor.cam_b_cpu": { state: "20", attributes: { unit_of_measurement: "%" } },
+        "button.cam_a_preset_set1": { state: "unknown", attributes: {} },
+        "switch.cam_a_patrol_h": { state: "off", attributes: {} },
+      },
+      callService,
+    };
+
+    const patches = [];
+    const origPatch = panel._patchCard.bind(panel);
+    panel._patchCard = (k, s) => { patches.push([k, Array.from(s)]); return origPatch(k, s); };
+
+    const allDetails0 = panel.shadowRoot.querySelectorAll("details.sub");
+    const savePresetsDetails = allDetails0.find((d) => textContentOf(d).includes("Save presets"));
+    const cardBDetails = allDetails0.find((d) => textContentOf(d).includes("20 %"));
+    savePresetsDetails.open = true;
+    for (const fn of savePresetsDetails.listeners.toggle || []) fn({ target: savePresetsDetails });
+
+    panel.hass = {
+      states: { ...panel._hass.states, "switch.cam_a_patrol_h": { state: "on", attributes: {} } },
+      callService,
+    };
+    assert.deepStrictEqual(patches, [["dev_a", ["ptz"]]]);
+    const savePresetsAfter = panel.shadowRoot
+      .querySelectorAll("details.sub")
+      .find((d) => textContentOf(d).includes("Save presets"));
+    assert.strictEqual(savePresetsAfter.getAttribute("open"), "");
+
+    patches.length = 0;
+    panel.hass = {
+      states: { ...panel._hass.states, "sensor.cam_b_cpu": { state: "88", attributes: { unit_of_measurement: "%" } } },
+      callService,
+    };
+    assert.strictEqual(patches.length, 0);
+    const cardAEl = panel.shadowRoot.querySelectorAll("article.camera-block")[0];
+    const cardAMutBefore = subtreeMutationSum(cardAEl);
+    cardBDetails.open = true;
+    for (const fn of cardBDetails.listeners.toggle || []) fn({ target: cardBDetails });
+    assert.deepStrictEqual(patches, [["dev_b", ["details"]]]);
+    assert.strictEqual(subtreeMutationSum(cardAEl), cardAMutBefore);
+    assert.ok(textContentOf(cardBDetails).includes("88 %"));
+    panel.disconnectedCallback();
+  }
+
+  // B5: Device add, remove, and reorder trigger structural rebuild and observer resync
+  {
+    const env = createTestEnv();
+    const panel = new env.Panel();
+    const devA = { id: "dev_a", name: "Cam A", byKey: { osd: "switch.a_osd" }, cameraEntityId: "camera.a", anyEntityId: "camera.a" };
+    const devB = { id: "dev_b", name: "Cam B", byKey: { osd: "switch.b_osd" }, cameraEntityId: "camera.b", anyEntityId: "camera.b" };
+    const devC = { id: "dev_c", name: "Cam C", byKey: { osd: "switch.c_osd" }, cameraEntityId: "camera.c", anyEntityId: "camera.c" };
+
+    panel._devices = [devA, devB];
+    panel._registryLoaded = true;
+    panel._updateTrackedEntityIds();
+    panel.connectedCallback();
+    panel.hass = {
+      states: {
+        "camera.a": { state: "idle", attributes: { entity_picture: "/api/a?1" } },
+        "camera.b": { state: "idle", attributes: { entity_picture: "/api/b?1" } },
+        "camera.c": { state: "idle", attributes: { entity_picture: "/api/c?1" } },
+        "switch.a_osd": { state: "off", attributes: {} },
+        "switch.b_osd": { state: "off", attributes: {} },
+        "switch.c_osd": { state: "off", attributes: {} },
+      },
+      callService,
+    };
+
+    const obs = env.getObserver();
+    const imgs0 = panel.shadowRoot.querySelectorAll("img.preview-img");
+    obs.emit(imgs0.map((target) => ({ target, isIntersecting: true })));
+
+    let rebuilds = 0;
+    const origRebuild = panel._rebuildStructure.bind(panel);
+    panel._rebuildStructure = (...a) => { rebuilds += 1; return origRebuild(...a); };
+
+    panel._devices = [devA, devB, devC];
+    panel._updateTrackedEntityIds();
+    panel._render();
+    assert.strictEqual(rebuilds, 1);
+    assert.strictEqual(obs.observed.length, 3);
+
+    panel._devices = [devA, devC];
+    panel._updateTrackedEntityIds();
+    panel._render();
+    assert.strictEqual(rebuilds, 2);
+    assert.strictEqual(obs.observed.length, 2);
+    assert.strictEqual(panel._visiblePreviews.has("camera.b"), false);
+
+    panel._devices = [devC, devA];
+    panel._updateTrackedEntityIds();
+    panel._render();
+    assert.strictEqual(rebuilds, 3);
+    assert.deepStrictEqual(
+      panel.shadowRoot.querySelectorAll("article.camera-block").map((el) => el.getAttribute("data-device-key")),
+      ["dev_c", "dev_a"]
+    );
+
+    panel._devices = [];
+    panel._updateTrackedEntityIds();
+    panel._render();
+    assert.strictEqual(rebuilds, 4);
+    assert.strictEqual(obs.disconnected, true);
+    assert.strictEqual(panel._visiblePreviews.size, 0);
+    panel.disconnectedCallback();
+  }
+
+  // B6: Registry reload same order preserves roots/imgs; rename resort rebuilds; unauthorized error patches single card
+  {
+    const env = createTestEnv();
+    const panel = new env.Panel();
+    let devNameA = "Cam A";
+    let rejectRename = false;
+    const ws = (msg) => {
+      if (msg.type === "config/device_registry/list") {
+        return Promise.resolve([
+          { id: "dev_a", name: "Cam A", name_by_user: devNameA },
+          { id: "dev_b", name: "Cam B", name_by_user: "Cam B" },
+        ]);
+      }
+      if (msg.type === "config/entity_registry/list") {
+        return Promise.resolve([
+          { platform: "okam_local", device_id: "dev_a", entity_id: "camera.a_main", unique_id: "u1_main" },
+          { platform: "okam_local", device_id: "dev_a", entity_id: "switch.a_osd", unique_id: "u1_osd" },
+          { platform: "okam_local", device_id: "dev_b", entity_id: "camera.b_main", unique_id: "u2_main" },
+          { platform: "okam_local", device_id: "dev_b", entity_id: "switch.b_osd", unique_id: "u2_osd" },
+        ]);
+      }
+      if (msg.type === "config/device_registry/update") {
+        if (rejectRename) return Promise.reject({ code: "unauthorized" });
+        if (msg.device_id === "dev_a") devNameA = msg.name_by_user;
+        return Promise.resolve({});
+      }
+      return Promise.resolve({});
+    };
+
+    panel.connectedCallback();
+    panel.hass = {
+      states: {
+        "camera.a_main": { state: "idle", attributes: { entity_picture: "/api/a?1" } },
+        "camera.b_main": { state: "idle", attributes: { entity_picture: "/api/b?1" } },
+        "switch.a_osd": { state: "off", attributes: {} },
+        "switch.b_osd": { state: "off", attributes: {} },
+      },
+      callService,
+      callWS: ws,
+    };
+    await new Promise((r) => setImmediate(r));
+
+    const rootA0 = panel.shadowRoot.querySelectorAll("article.camera-block")[0];
+    const imgA0 = panel.shadowRoot.querySelectorAll("img.preview-img")[0];
+    const rootB0 = panel.shadowRoot.querySelectorAll("article.camera-block")[1];
+    env.getObserver().emit([{ target: imgA0, isIntersecting: true }]);
+    const srcA0 = imgA0.getAttribute("src");
+
+    let rebuilds = 0;
+    const origRebuild = panel._rebuildStructure.bind(panel);
+    panel._rebuildStructure = (...a) => { rebuilds += 1; return origRebuild(...a); };
+
+    await panel._saveDeviceName("dev_a", "Cam A2");
+    assert.strictEqual(rebuilds, 0);
+    assert.strictEqual(panel.shadowRoot.querySelectorAll("article.camera-block")[0], rootA0);
+    assert.strictEqual(panel.shadowRoot.querySelectorAll("img.preview-img")[0], imgA0);
+    assert.strictEqual(imgA0.getAttribute("src"), srcA0);
+    assert.strictEqual(imgA0.getAttribute("alt"), "Cam A2 preview");
+    assert.strictEqual(panel.shadowRoot.querySelectorAll("h2")[0].textContent, "Cam A2");
+
+    // Unauthorized rename error updates only dev_a identify bar
+    rejectRename = true;
+    const cardBMutBefore = subtreeMutationSum(rootB0);
+    await panel._saveDeviceName("dev_a", "Denied");
+    assert.strictEqual(rebuilds, 0);
+    assert.strictEqual(subtreeMutationSum(rootB0), cardBMutBefore);
+    assert.ok(textContentOf(rootA0).includes("Admin permission required to rename cameras."));
+    rejectRename = false;
+
+    // Rename causing alphabetical resort triggers structural rebuild
+    await panel._saveDeviceName("dev_a", "Zeta Cam");
+    assert.strictEqual(rebuilds, 1);
+    assert.deepStrictEqual(
+      panel.shadowRoot.querySelectorAll("h2").map((el) => el.textContent),
+      ["Cam B", "Zeta Cam"]
+    );
+
+    // Admin flag toggle hides/shows rename inputs in place without structural rebuild
+    const cardsAfterSort = panel.shadowRoot.querySelectorAll("article.camera-block");
+    panel.hass = { ...panel._hass, user: { is_admin: false } };
+    assert.strictEqual(rebuilds, 1);
+    assert.strictEqual(panel.shadowRoot.querySelectorAll("input.rename-input").length, 0);
+    assert.strictEqual(panel.shadowRoot.querySelectorAll("article.camera-block")[0], cardsAfterSort[0]);
+    panel.hass = { ...panel._hass, user: { is_admin: true } };
+    assert.strictEqual(rebuilds, 1);
+    assert.strictEqual(panel.shadowRoot.querySelectorAll("input.rename-input").length, 2);
+    panel.disconnectedCallback();
+  }
+
+  // B7: Preview disappear/reappear patches single card + IO unobserve & fallback
+  for (const withUnobserve of [true, false]) {
+    const env = createTestEnv({ withUnobserve });
+    const panel = new env.Panel();
+    panel._devices = [
+      { id: "dev_a", name: "Cam A", byKey: { osd: "switch.a_osd" }, cameraEntityId: "camera.a", anyEntityId: "camera.a" },
+      { id: "dev_b", name: "Cam B", byKey: { osd: "switch.b_osd" }, cameraEntityId: "camera.b", anyEntityId: "camera.b" },
+    ];
+    panel._registryLoaded = true;
+    panel._updateTrackedEntityIds();
+    panel.connectedCallback();
+    panel.hass = {
+      states: {
+        "camera.a": { state: "idle", attributes: { entity_picture: "/api/a?1" } },
+        "camera.b": { state: "idle", attributes: { entity_picture: "/api/b?1" } },
+        "switch.a_osd": { state: "off", attributes: {} },
+        "switch.b_osd": { state: "off", attributes: {} },
+      },
+      callService,
+    };
+    const obs = env.getObserver();
+    const imgA0 = panel.shadowRoot.querySelectorAll("img.preview-img")[0];
+    const imgB0 = panel.shadowRoot.querySelectorAll("img.preview-img")[1];
+    obs.emit([{ target: imgA0, isIntersecting: true }, { target: imgB0, isIntersecting: true }]);
+
+    let rebuilds = 0;
+    const origRebuild = panel._rebuildStructure.bind(panel);
+    panel._rebuildStructure = (...a) => { rebuilds += 1; return origRebuild(...a); };
+
+    panel.hass = {
+      states: { ...panel._hass.states, "camera.a": { state: "idle", attributes: { entity_picture: null } } },
+      callService,
+    };
+    assert.strictEqual(rebuilds, 0);
+    assert.strictEqual(panel.shadowRoot.querySelectorAll("img.preview-img").length, 1);
+    assert.strictEqual(panel.shadowRoot.querySelectorAll("img.preview-img")[0], imgB0);
+    assert.strictEqual(obs.observed.length, 1);
+    assert.strictEqual(obs.observed[0], imgB0);
+    if (withUnobserve) assert.strictEqual(obs.unobserveCalls, 1);
+
+    panel.hass = {
+      states: { ...panel._hass.states, "camera.a": { state: "idle", attributes: { entity_picture: "/api/a?2" } } },
+      callService,
+    };
+    assert.strictEqual(rebuilds, 0);
+    const imgsBack = panel.shadowRoot.querySelectorAll("img.preview-img");
+    assert.strictEqual(imgsBack.length, 2);
+    assert.strictEqual(imgsBack[1], imgB0);
+    assert.strictEqual(obs.observed.length, 2);
+    panel.disconnectedCallback();
+  }
+
+  // B8: Disconnect & reconnect re-attaches observer without rebuilding roots + restores spotlight flash
+  {
+    const env = createTestEnv();
+    const panel = new env.Panel();
+    const calls = [];
+    const trackingService = (domain, service, data) => {
+      calls.push({ domain, service, data });
+      return Promise.resolve();
+    };
+    panel._devices = [
+      { id: "dev_a", name: "Cam A", byKey: { osd: "switch.a_osd", spotlight: "light.a_spot" }, cameraEntityId: "camera.a", anyEntityId: "camera.a" },
+    ];
+    panel._registryLoaded = true;
+    panel._updateTrackedEntityIds();
+    panel.connectedCallback();
+    panel.hass = {
+      states: {
+        "camera.a": { state: "idle", attributes: { entity_picture: "/api/a?1" } },
+        "switch.a_osd": { state: "off", attributes: {} },
+        "light.a_spot": { state: "on", attributes: { brightness: 180 } },
+      },
+      callService: trackingService,
+    };
+    const root0 = panel.shadowRoot.querySelectorAll("article.camera-block")[0];
+    const img0 = panel.shadowRoot.querySelectorAll("img.preview-img")[0];
+    const obs1 = env.getObserver();
+    obs1.emit([{ target: img0, isIntersecting: true }]);
+    const src0 = img0.getAttribute("src");
+
+    // Start spotlight flash then disconnect -> must clear timer and restore prior state+brightness
+    panel._flashSpotlight("light.a_spot");
+    calls.length = 0;
+    panel.disconnectedCallback();
+    assertJsonEqual(calls[0], { domain: "light", service: "turn_on", data: { entity_id: "light.a_spot", brightness: 180 } });
+    assert.strictEqual(obs1.disconnected, true);
+    assert.strictEqual(panel._previewObserver, null);
+    assert.strictEqual(panel._visiblePreviews.size, 0);
+
+    let rebuilds = 0;
+    const origRebuild = panel._rebuildStructure.bind(panel);
+    panel._rebuildStructure = (...a) => { rebuilds += 1; return origRebuild(...a); };
+
+    panel.connectedCallback();
+    assert.strictEqual(rebuilds, 0);
+    assert.strictEqual(panel.shadowRoot.querySelectorAll("article.camera-block")[0], root0);
+    assert.strictEqual(panel.shadowRoot.querySelectorAll("img.preview-img")[0], img0);
+    const obs2 = env.getObserver();
+    assert.notStrictEqual(obs2, obs1);
+    assert.strictEqual(obs2.observed.length, 1);
+    obs2.emit([{ target: img0, isIntersecting: true }]);
+    env.advanceNow(25000);
+    panel._refreshPreviewImages();
+    assert.notStrictEqual(img0.getAttribute("src"), src0);
+    panel.disconnectedCallback();
+  }
+
+  // B9: Preview refresh stays strictly gated by visibility+due timers interleaved with control patches
+  {
+    const env = createTestEnv();
+    const panel = new env.Panel();
+    panel._devices = [
+      { id: "dev_a", name: "Cam A", byKey: { osd: "switch.a_osd" }, cameraEntityId: "camera.a", anyEntityId: "camera.a" },
+      { id: "dev_b", name: "Cam B", byKey: { osd: "switch.b_osd" }, cameraEntityId: "camera.b", anyEntityId: "camera.b" },
+    ];
+    panel._registryLoaded = true;
+    panel._updateTrackedEntityIds();
+    panel.connectedCallback();
+    env.setNow(200000);
+    panel.hass = {
+      states: {
+        "camera.a": { state: "idle", attributes: { entity_picture: "/api/a?1" } },
+        "camera.b": { state: "idle", attributes: { entity_picture: "/api/b?1" } },
+        "switch.a_osd": { state: "off", attributes: {} },
+        "switch.b_osd": { state: "off", attributes: {} },
+      },
+      callService,
+    };
+    const imgs = panel.shadowRoot.querySelectorAll("img.preview-img");
+    panel._bumpPreviewTimestamp("camera.a", 200000, false);
+    panel._bumpPreviewTimestamp("camera.b", 200000, false);
+    env.getObserver().emit([{ target: imgs[0], isIntersecting: true }, { target: imgs[1], isIntersecting: false }]);
+    const srcA0 = imgs[0].getAttribute("src");
+    assert.ok(srcA0);
+    assert.strictEqual(imgs[1].getAttribute("src"), null);
+
+    for (let i = 1; i <= 5; i += 1) {
+      env.advanceNow(1000);
+      panel.hass = {
+        states: {
+          ...panel._hass.states,
+          "switch.a_osd": { state: i % 2 ? "on" : "off", attributes: {} },
+          "switch.b_osd": { state: i % 2 ? "on" : "off", attributes: {} },
+        },
+        callService,
+      };
+      panel._refreshPreviewImages();
+      assert.strictEqual(imgs[0].getAttribute("src"), srcA0);
+      assert.strictEqual(imgs[1].getAttribute("src"), null);
+    }
+    env.setNow(210000);
+    panel._refreshPreviewImages();
+    assert.notStrictEqual(imgs[0].getAttribute("src"), srcA0);
+    assert.strictEqual(imgs[1].getAttribute("src"), null);
+    panel.disconnectedCallback();
+  }
+
+  // B10: Reconnect with rotated tokens does not fetch offscreen previews; PTZ disconnect does not leak observer
+  {
+    const env = createTestEnv();
+    const panel = new env.Panel();
+    const calls = [];
+    const trackingService = (domain, service, data) => {
+      calls.push({ domain, service, data });
+      return Promise.resolve();
+    };
+    panel._devices = [
+      {
+        id: "dev_a",
+        name: "Cam A",
+        byKey: { osd: "switch.a_osd", ptz_up: "button.a_ptz_up" },
+        cameraEntityId: "camera.a",
+        anyEntityId: "camera.a",
+      },
+      {
+        id: "dev_b",
+        name: "Cam B",
+        byKey: { osd: "switch.b_osd" },
+        cameraEntityId: "camera.b",
+        anyEntityId: "camera.b",
+      },
+    ];
+    panel._registryLoaded = true;
+    panel._updateTrackedEntityIds();
+    panel.connectedCallback();
+    env.setNow(300000);
+    panel.hass = {
+      states: {
+        "camera.a": { state: "idle", attributes: { entity_picture: "/api/a?1" } },
+        "camera.b": { state: "idle", attributes: { entity_picture: "/api/b?1" } },
+        "switch.a_osd": { state: "off", attributes: {} },
+        "switch.b_osd": { state: "off", attributes: {} },
+        "button.a_ptz_up": { state: "unknown", attributes: {} },
+      },
+      callService: trackingService,
+    };
+    const imgs = panel.shadowRoot.querySelectorAll("img.preview-img");
+    env.getObserver().emit([
+      { target: imgs[0], isIntersecting: true },
+      { target: imgs[1], isIntersecting: false },
+    ]);
+    const srcA0 = imgs[0].getAttribute("src");
+    assert.ok(srcA0);
+    assert.strictEqual(imgs[1].getAttribute("src"), null);
+
+    // Hold PTZ + queue a pending structural rebuild, then disconnect -> ptz_stop fires without leaking an observer
+    const ptzBtn = panel.shadowRoot.querySelectorAll("button.ctrl-btn").find((b) => textContentOf(b) === "Up");
+    for (const fn of ptzBtn.listeners.pointerdown || []) {
+      fn({ preventDefault: () => {}, pointerId: 1, currentTarget: ptzBtn });
+    }
+    panel._pendingRender = true;
+    calls.length = 0;
+    panel.disconnectedCallback();
+    assertJsonEqual(calls[0], { domain: "okam_local", service: "ptz_stop", data: { entity_id: "camera.a", direction: "up" } });
+    assert.strictEqual(panel._previewObserver, null, "disconnect during active PTZ must not recreate observer");
+
+    // While disconnected, camera tokens rotate
+    panel.hass = {
+      states: {
+        ...panel._hass.states,
+        "camera.a": { state: "idle", attributes: { entity_picture: "/api/a?2", access_token: "t2" } },
+        "camera.b": { state: "idle", attributes: { entity_picture: "/api/b?2", access_token: "tb2" } },
+      },
+      callService: trackingService,
+    };
+    assert.strictEqual(imgs[0].getAttribute("src"), srcA0, "detached hass update must not mutate camA src");
+    assert.strictEqual(imgs[1].getAttribute("src"), null, "detached hass update must not assign offscreen camB src");
+
+    // Reconnect: _render() before observer re-attach must NOT assign src to offscreen camB or mutate camA src
+    panel.connectedCallback();
+    assert.strictEqual(imgs[0].getAttribute("src"), srcA0, "reconnect must not mutate camA src before IO");
+    assert.strictEqual(imgs[0].getAttribute("data-base-src"), "/api/a?2");
+    assert.strictEqual(imgs[1].getAttribute("src"), null, "reconnect must not eagerly fetch offscreen camB");
+    assert.strictEqual(imgs[1].getAttribute("data-base-src"), "/api/b?2");
+
+    // Mixed picOnly + unrelated switch on offscreen camB that already had a stale src must not push out dueAt
+    const obs2 = env.getObserver();
+    obs2.emit([{ target: imgs[0], isIntersecting: true }, { target: imgs[1], isIntersecting: true }]);
+    panel._bumpPreviewTimestamp("camera.b", 300000, false);
+    const srcB1 = imgs[1].getAttribute("src");
+    assert.ok(srcB1 && srcB1.includes("/api/b?2"));
+    obs2.emit([{ target: imgs[1], isIntersecting: false }]);
+    env.setNow(320000);
+    panel.hass = {
+      states: {
+        ...panel._hass.states,
+        "camera.b": { state: "idle", attributes: { entity_picture: "/api/b?3", access_token: "tb3" } },
+        "switch.a_osd": { state: "on", attributes: {} },
+      },
+      callService: trackingService,
+    };
+    assert.strictEqual(imgs[1].getAttribute("src"), srcB1, "offscreen camB src stays unchanged during mixed tick");
+    assert.strictEqual(imgs[1].getAttribute("data-base-src"), "/api/b?3");
+    // Scrolling camB back into view 1s later refreshes immediately (basis was not falsely bumped to 320000)
+    obs2.emit([{ target: imgs[1], isIntersecting: true }]);
+    env.setNow(321000);
+    panel._refreshPreviewImages();
+    assert.ok(imgs[1].getAttribute("src").includes("/api/b?3"), "offscreen camB refreshes promptly once visible again");
+    panel.disconnectedCallback();
+  }
+
+  // B11: Camera entity swap (sub -> main) on existing device patches preview & observer without structural rebuild
+  {
+    const env = createTestEnv();
+    const panel = new env.Panel();
+    panel._devices = [
+      { id: "dev_a", name: "Cam A", byKey: { osd: "switch.a_osd" }, cameraEntityId: "camera.a_sub", anyEntityId: "camera.a_sub" },
+    ];
+    panel._registryLoaded = true;
+    panel._updateTrackedEntityIds();
+    panel.connectedCallback();
+    panel.hass = {
+      states: {
+        "camera.a_sub": { state: "idle", attributes: { entity_picture: "/api/a_sub?1" } },
+        "camera.a_main": { state: "idle", attributes: { entity_picture: "/api/a_main?1" } },
+        "switch.a_osd": { state: "off", attributes: {} },
+      },
+      callService,
+    };
+    const root0 = panel.shadowRoot.querySelectorAll("article.camera-block")[0];
+    const imgSub = panel.shadowRoot.querySelectorAll("img.preview-img")[0];
+    const obs = env.getObserver();
+    obs.emit([{ target: imgSub, isIntersecting: true }]);
+
+    let rebuilds = 0;
+    const origRebuild = panel._rebuildStructure.bind(panel);
+    panel._rebuildStructure = (...a) => { rebuilds += 1; return origRebuild(...a); };
+
+    panel._devices = [
+      { id: "dev_a", name: "Cam A", byKey: { osd: "switch.a_osd" }, cameraEntityId: "camera.a_main", anyEntityId: "camera.a_main" },
+    ];
+    panel._updateTrackedEntityIds();
+    panel._markAllDirty();
+    panel._render();
+
+    assert.strictEqual(rebuilds, 0, "B11: swapping camera entity on existing device must not rebuild structure");
+    assert.strictEqual(panel.shadowRoot.querySelectorAll("article.camera-block")[0], root0);
+    const imgsAfter = panel.shadowRoot.querySelectorAll("img.preview-img");
+    assert.strictEqual(imgsAfter.length, 1);
+    assert.strictEqual(imgsAfter[0].getAttribute("data-entity-id"), "camera.a_main");
+    assert.strictEqual(obs.observed.length, 1);
+    assert.strictEqual(obs.observed[0], imgsAfter[0]);
+    assert.strictEqual(panel._visiblePreviews.has("camera.a_sub"), false);
+    panel.disconnectedCallback();
+  }
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+        proc = subprocess.run(
+            ["node", "-e", script, str(js_path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"Node incremental patching harness failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
         )
 
     async def test_boot_refresh_semaphore_bounds_concurrency_to_4(self) -> None:

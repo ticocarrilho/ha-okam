@@ -118,6 +118,8 @@ class OkamCoordinator(DataUpdateCoordinator[OkamData]):
         self.platforms: list = []
         self.detection_manager = None
         self.detection_start_task = None
+        self.liveview_proxy = None
+        self.snapshot_cache = None
         self._suppress_reload_count: int = 0
 
     def update_entry_without_reload(
@@ -382,6 +384,14 @@ class OkamCoordinator(DataUpdateCoordinator[OkamData]):
 
     def close(self) -> None:
         self.cancel_ptz_timer()
+        proxy = self.liveview_proxy
+        self.liveview_proxy = None
+        if proxy is not None:
+            proxy.teardown_now()
+        cache = self.snapshot_cache
+        self.snapshot_cache = None
+        if cache is not None:
+            cache.clear()
         with self._lock:
             self._drop_session()
 
