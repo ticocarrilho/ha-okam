@@ -127,6 +127,10 @@ async def async_get_config_entry_diagnostics(
         },
         "coordinator": {
             "last_update_success": coordinator.last_update_success,
+            "base_interval_seconds": (
+                coordinator._base_update_interval.total_seconds()
+                if hasattr(coordinator, "_base_update_interval") else None
+            ),
             "update_interval_seconds": (
                 interval.total_seconds() if interval is not None else None
             ),

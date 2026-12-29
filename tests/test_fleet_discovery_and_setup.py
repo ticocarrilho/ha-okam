@@ -1113,9 +1113,15 @@ class TestConfigFlowPhase1(unittest.IsolatedAsyncioTestCase):
 
 class TestPollDephasing(unittest.TestCase):
     def test_poll_offset_deterministic_spread_and_minimum_interval(self) -> None:
+        import asyncio
+
         coord_mod, const_mod = _load_coordinator_mod()
         min_interval = datetime.timedelta(seconds=const_mod.POLL_INTERVAL_SECONDS)
 
+        async def _run_executor(fn, *args):
+            return fn(*args)
+
+        fake_hass = types.SimpleNamespace(async_add_executor_job=_run_executor)
         entry = _FakeEntry("entry-abc", {"host": "198.51.100.10"})
         creds = Credentials(
             host="198.51.100.10",
@@ -1123,10 +1129,26 @@ class TestPollDephasing(unittest.TestCase):
             user_id="123",
             vuid="VUID-ABC",
         )
-        c1 = coord_mod.OkamCoordinator(MagicMock(), entry, creds)
-        c2 = coord_mod.OkamCoordinator(MagicMock(), entry, creds)
+        c1 = coord_mod.OkamCoordinator(fake_hass, entry, creds)
+        c2 = coord_mod.OkamCoordinator(fake_hass, entry, creds)
         self.assertEqual(c1.update_interval, c2.update_interval)
         self.assertGreaterEqual(c1.update_interval, min_interval)
+
+        other = coord_mod.OkamCoordinator(fake_hass, _FakeEntry("entry-xyz", {}), creds)
+        self.assertNotEqual(c1._poll_offset_seconds, other._poll_offset_seconds)
+        self.assertLess(c1._poll_offset_seconds, min(60, min_interval.total_seconds() / 4))
+
+        # Executor _poll() must not mutate update_interval; async path applies it.
+        with patch.object(c2, "_fill_poll", side_effect=lambda d: setattr(d, "siren_status", "1")):
+            c2._poll()
+            self.assertEqual(c2.update_interval, c1.update_interval)
+
+        c2 = coord_mod.OkamCoordinator(fake_hass, entry, creds)
+        with patch.object(c2, "_fill_poll"):
+            asyncio.run(c2._async_update_data())
+            self.assertEqual(c2.update_interval, c1.update_interval)
+            asyncio.run(c2._async_update_data())
+            self.assertEqual(c2.update_interval, min_interval)
 
         # 30 cameras should have well-distributed intervals >= POLL_INTERVAL_SECONDS
         intervals = set()
@@ -1138,7 +1160,7 @@ class TestPollDephasing(unittest.TestCase):
                 user_id="123",
                 vuid=f"VUID-{i:03d}",
             )
-            c = coord_mod.OkamCoordinator(MagicMock(), e, cr)
+            c = coord_mod.OkamCoordinator(fake_hass, e, cr)
             self.assertGreaterEqual(c.update_interval, min_interval)
             self.assertLess(
                 c.update_interval,
@@ -1147,12 +1169,12 @@ class TestPollDephasing(unittest.TestCase):
             intervals.add(c.update_interval)
         self.assertGreaterEqual(len(intervals), 25)
 
-        # Siren fast-poll flips to 3s and returns to the de-phased base interval
+        # Siren fast-poll flips to 3s and returns to the base interval on the async path
         with patch.object(c1, "_fill_poll", side_effect=lambda d: setattr(d, "siren_status", "1")):
-            c1._poll()
+            asyncio.run(c1._async_update_data())
         self.assertEqual(c1.update_interval, datetime.timedelta(seconds=3))
         with patch.object(c1, "_fill_poll", side_effect=lambda d: setattr(d, "siren_status", "0")):
-            c1._poll()
+            asyncio.run(c1._async_update_data())
         self.assertEqual(c1.update_interval, c1._base_update_interval)
 
 

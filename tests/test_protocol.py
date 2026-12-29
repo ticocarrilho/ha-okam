@@ -878,8 +878,9 @@ class TestValidationAndResilience(unittest.TestCase):
                 self.status = status
                 self._raw = json.dumps(body).encode("utf-8")
 
-            def read(self) -> bytes:
-                return self._raw
+            def read1(self, n: int) -> bytes:
+                chunk, self._raw = self._raw[:n], self._raw[n:]
+                return chunk
 
             def __enter__(self) -> _FakeResp:
                 return self
@@ -1017,7 +1018,7 @@ class TestValidationAndResilience(unittest.TestCase):
         secret_acct = "private-user@example.com"
         with (
             self.assertLogs(cloud_import._LOGGER.name, level="DEBUG") as cm,
-            patch("urllib.request.urlopen", return_value=_FakeResp(200, ["not", "a", "dict"])),
+            patch("urllib.request.urlopen", side_effect=lambda *_a, **_kw: _FakeResp(200, ["not", "a", "dict"])),
         ):
             with self.assertRaises(cloud_import.OkamCloudError) as ctx_nondict:
                 cloud_import._resolve_accounts(secret_acct)
@@ -1025,7 +1026,7 @@ class TestValidationAndResilience(unittest.TestCase):
         self.assertIn("non-object JSON body", str(ctx_nondict.exception))
         self.assertFalse(any(secret_acct in line for line in cm.output))
 
-        with patch("urllib.request.urlopen", return_value=_FakeResp(200, {})):
+        with patch("urllib.request.urlopen", side_effect=lambda *_a, **_kw: _FakeResp(200, {})):
             with self.assertRaises(cloud_import.OkamCloudUserNotFound):
                 cloud_import._resolve_accounts(secret_acct)
 
@@ -1052,8 +1053,9 @@ class TestValidationAndResilience(unittest.TestCase):
                 self.status = status
                 self._raw = json.dumps(body).encode("utf-8")
 
-            def read(self) -> bytes:
-                return self._raw
+            def read1(self, n: int) -> bytes:
+                chunk, self._raw = self._raw[:n], self._raw[n:]
+                return chunk
 
             def __enter__(self) -> _FakeResp:
                 return self
@@ -1155,8 +1157,9 @@ class TestValidationAndResilience(unittest.TestCase):
                 self.status = status
                 self._raw = json.dumps(body).encode("utf-8")
 
-            def read(self) -> bytes:
-                return self._raw
+            def read1(self, n: int) -> bytes:
+                chunk, self._raw = self._raw[:n], self._raw[n:]
+                return chunk
 
             def __enter__(self) -> _FakeResp:
                 return self
@@ -1680,6 +1683,121 @@ class TestOkamSessionReliability(unittest.TestCase):
             b"GET /get_status.cgi?a=2&", expect="deviceid", grace=0.02
         )
         self.assertIn("deviceid='V-1'", body)
+
+    def test_cloud_http_json_shrinks_socket_timeout_per_read_on_one_deadline(self) -> None:
+        import types
+
+        from okam import cloud_import
+
+        clock = [500.0]
+        seen_timeouts: list[float] = []
+
+        class _FakeSock:
+            def settimeout(self, val: float) -> None:
+                seen_timeouts.append(val)
+
+        class _TrickleResp:
+            def __init__(self) -> None:
+                self.status = 200
+                self.fp = types.SimpleNamespace(raw=types.SimpleNamespace(_sock=_FakeSock()))
+                self._chunks = [b'{"ok":', b"true}", b""]
+
+            def read1(self, _n: int) -> bytes:
+                chunk = self._chunks.pop(0)
+                if chunk:
+                    clock[0] += 0.3
+                return chunk
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return None
+
+        def _urlopen(_req, timeout=10.0):
+            clock[0] += 0.2  # connect + headers consume 0.2s of outer budget
+            return _TrickleResp()
+
+        with (
+            patch.object(cloud_import.time, "monotonic", side_effect=lambda: clock[0]),
+            patch("urllib.request.urlopen", side_effect=_urlopen),
+        ):
+            status, body = cloud_import._http_json("https://api-1.eye4.cn/test", timeout=1.0)
+        self.assertEqual(status, 200)
+        self.assertEqual(body, {"ok": True})
+        self.assertEqual(len(seen_timeouts), 3)
+        self.assertAlmostEqual(seen_timeouts[0], 0.8, places=5)
+        self.assertAlmostEqual(seen_timeouts[1], 0.5, places=5)
+        self.assertAlmostEqual(seen_timeouts[2], 0.2, places=5)
+
+        # If trickle exceeds the single outer deadline, fail with OkamCloudError.
+        clock2 = [600.0]
+
+        class _SlowTrickleResp(_TrickleResp):
+            def read1(self, _n: int) -> bytes:
+                clock2[0] += 0.6
+                return b"{"
+
+        with (
+            patch.object(cloud_import.time, "monotonic", side_effect=lambda: clock2[0]),
+            patch("urllib.request.urlopen", return_value=_SlowTrickleResp()),
+        ):
+            with self.assertRaises(cloud_import.OkamCloudError):
+                cloud_import._http_json("https://api-1.eye4.cn/test", timeout=1.0)
+
+    def test_nvr_client_uses_single_outer_deadline_across_login_and_command(self) -> None:
+        from okam import nvr
+
+        clock = [300.0]
+        seen_settimeouts: list[float] = []
+        session_key = nvr.derive_session_key(42)
+        login_reply = nvr.build_frame(
+            nvr.CMD_LOGIN, b'{"key":42}', nvr.NVR_LOGIN_KEY, ssrc=0
+        )
+        cmd_reply = nvr.build_frame(
+            nvr.CMD_GET_OSD,
+            b'{"alias":"Cam","NameEnable":1,"DateEnable":1,"eNamePos":3,"eDatePos":0}',
+            session_key,
+            ssrc=0,
+        )
+        stream = bytearray(login_reply + cmd_reply)
+
+        class _FakeSock:
+            def settimeout(self, val: float) -> None:
+                seen_settimeouts.append(val)
+
+            def sendall(self, _data: bytes) -> None:
+                clock[0] += 0.2
+
+            def recv(self, n: int) -> bytes:
+                clock[0] += 0.1
+                out = bytes(stream[:n])
+                del stream[:n]
+                return out
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return None
+
+        def _connect(_addr, timeout=3.0):
+            seen_settimeouts.append(timeout)
+            clock[0] += 0.3
+            return _FakeSock()
+
+        client = nvr.OkamNvrClient("camera.invalid", timeout=2.0)
+        with (
+            patch.object(nvr.time, "monotonic", side_effect=lambda: clock[0]),
+            patch.object(nvr.socket, "create_connection", side_effect=_connect),
+        ):
+            osd = client.get_osd()
+        self.assertEqual(osd.alias, "Cam")
+        # Every subsequent timeout must strictly shrink from the single outer 2.0s deadline.
+        self.assertAlmostEqual(seen_settimeouts[0], 2.0, places=5)
+        self.assertLess(seen_settimeouts[-1], 1.3)
+        for prev, curr in zip(seen_settimeouts, seen_settimeouts[1:]):
+            self.assertLessEqual(curr, prev)
 
 
 if __name__ == "__main__":

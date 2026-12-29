@@ -13,6 +13,9 @@ import hashlib
 import http.client
 import os
 import re
+import socket
+import threading
+import time
 from xml.sax.saxutils import escape
 
 ONVIF_PORT = 10080
@@ -44,6 +47,13 @@ def _wsse_header(username: str, password: str) -> str:
     )
 
 
+def _remaining(deadline: float, label: str = "ONVIF request") -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError(f"{label} deadline expired")
+    return remaining
+
+
 def _soap_post(
     host: str,
     path: str,
@@ -53,6 +63,9 @@ def _soap_post(
     port: int = ONVIF_PORT,
     timeout: float = 4.0,
 ) -> tuple[int, str]:
+    if timeout <= 0:
+        raise TimeoutError("ONVIF request deadline expired")
+    deadline = time.monotonic() + timeout
     envelope = (
         '<?xml version="1.0" encoding="UTF-8"?>'
         '<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope">'
@@ -61,16 +74,54 @@ def _soap_post(
         "</s:Envelope>"
     ).encode("utf-8")
     conn = http.client.HTTPConnection(host, port, timeout=timeout)
+    timed_out = threading.Event()
+
+    def interrupt() -> None:
+        timed_out.set()
+        sock = getattr(conn, "sock", None)
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+    # Start one outer watchdog before connect so connect + request + response
+    # share a single budget even if data trickles in. Native getaddrinfo may
+    # still outlive the Python timeout on unresponsive resolvers.
+    watchdog = threading.Timer(timeout, interrupt)
+    watchdog.daemon = True
+    watchdog.start()
     try:
+        conn.connect()
+        remaining = _remaining(deadline)
+        if timed_out.is_set():
+            raise TimeoutError("ONVIF request deadline expired")
+        sock = getattr(conn, "sock", None)
+        if sock is not None:
+            sock.settimeout(remaining)
         conn.request(
             "POST",
             path,
             body=envelope,
             headers={"Content-Type": "application/soap+xml; charset=utf-8"},
         )
-        resp = conn.getresponse()
-        return resp.status, resp.read().decode("utf-8", "replace")
+        remaining = _remaining(deadline, "ONVIF response")
+        if sock is not None:
+            sock.settimeout(remaining)
+        with conn.getresponse() as resp:
+            remaining = _remaining(deadline, "ONVIF response")
+            if sock is not None:
+                sock.settimeout(remaining)
+            raw = resp.read(1024 * 1024)
+            if timed_out.is_set():
+                raise TimeoutError("ONVIF response deadline expired")
+            return resp.status, raw.decode("utf-8", "replace")
+    except http.client.HTTPException as err:
+        if timed_out.is_set():
+            raise TimeoutError("ONVIF response deadline expired") from err
+        raise OSError("ONVIF response interrupted") from err
     finally:
+        watchdog.cancel()
         conn.close()
 
 
@@ -90,7 +141,7 @@ class OnvifPtzClient:
         self.port = port
         self._profile_token: str | None = None
 
-    def get_profile_token(self) -> str:
+    def get_profile_token(self, timeout: float = 4.0) -> str:
         if self._profile_token:
             return self._profile_token
         status, text = _soap_post(
@@ -100,6 +151,7 @@ class OnvifPtzClient:
             self.username,
             self.password,
             self.port,
+            timeout=timeout,
         )
         if status in (401, 403):
             raise RuntimeError(f"ONVIF authentication failed (HTTP {status})")
@@ -111,7 +163,7 @@ class OnvifPtzClient:
         self._profile_token = "Profile_0"
         return self._profile_token
 
-    def move(self, direction: str, speed: float = 0.5) -> bool:
+    def move(self, direction: str, speed: float = 0.5, timeout: float = 4.0) -> bool:
         vectors = {
             "up": (0.0, speed),
             "down": (0.0, -speed),
@@ -120,8 +172,9 @@ class OnvifPtzClient:
         }
         if direction not in vectors:
             raise ValueError(f"invalid direction: {direction}")
+        deadline = time.monotonic() + timeout
         x, y = vectors[direction]
-        token = escape(self.get_profile_token())
+        token = escape(self.get_profile_token(timeout=_remaining(deadline)))
         body = (
             '<ContinuousMove xmlns="http://www.onvif.org/ver20/ptz/wsdl">'
             f"<ProfileToken>{token}</ProfileToken>"
@@ -131,12 +184,19 @@ class OnvifPtzClient:
             "</ContinuousMove>"
         )
         status, _ = _soap_post(
-            self.host, _PTZ_PATH, body, self.username, self.password, self.port
+            self.host,
+            _PTZ_PATH,
+            body,
+            self.username,
+            self.password,
+            self.port,
+            timeout=_remaining(deadline),
         )
         return status == 200
 
-    def stop(self) -> bool:
-        token = escape(self.get_profile_token())
+    def stop(self, timeout: float = 4.0) -> bool:
+        deadline = time.monotonic() + timeout
+        token = escape(self.get_profile_token(timeout=_remaining(deadline)))
         body = (
             '<Stop xmlns="http://www.onvif.org/ver20/ptz/wsdl">'
             f"<ProfileToken>{token}</ProfileToken>"
@@ -144,6 +204,12 @@ class OnvifPtzClient:
             "</Stop>"
         )
         status, _ = _soap_post(
-            self.host, _PTZ_PATH, body, self.username, self.password, self.port
+            self.host,
+            _PTZ_PATH,
+            body,
+            self.username,
+            self.password,
+            self.port,
+            timeout=_remaining(deadline),
         )
         return status == 200

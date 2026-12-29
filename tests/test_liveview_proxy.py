@@ -1889,3 +1889,51 @@ class TestCameraLiveViewAndCacheWiring(unittest.IsolatedAsyncioTestCase):
         finally:
             mgr.teardown_now()
             await srv.close()
+
+
+def test_global_snapshot_lru_and_oversize_delivery():
+    budget = GlobalSnapshotBudget(max_total_bytes=8)
+    first, second, third = (
+        SnapshotCache(global_budget=budget, max_total_bytes=5, max_entry_bytes=4)
+        for _ in range(3)
+    )
+    first.put("a", b"aaaa", require_jpeg=False)
+    second.put("b", b"bbbb", require_jpeg=False)
+    assert first.get_cached("a").data == b"aaaa"
+    third.put("c", b"cccc", require_jpeg=False)
+    assert second.get_entry("b") is None
+    assert first.get_entry("a") is not None
+
+    # Direct put() rejects both oversize bands consistently (not stored).
+    assert first.put("mid_put", b"123456", require_jpeg=False) is None
+    assert first.put("big_put", b"1234567890", require_jpeg=False) is None
+    assert first.stats.oversized_rejected == 2
+
+    # get_or_fetch() delivers BOTH oversize bands uncached with accurate metrics:
+    # band 1: max_entry_bytes < size <= budget.max_total_bytes (6 bytes)
+    # band 2: size > budget.max_total_bytes (10 bytes)
+    async def grab_mid():
+        return b"123456"
+
+    async def grab_big():
+        return b"1234567890"
+
+    res_mid = asyncio.run(first.get_or_fetch("mid", grab_mid, require_jpeg=False))
+    assert res_mid.data == b"123456"
+    assert res_mid.source == "live"
+    assert first.get_entry("mid") is None
+
+    res_big = asyncio.run(first.get_or_fetch("big", grab_big, require_jpeg=False))
+    assert res_big.data == b"1234567890"
+    assert res_big.source == "live"
+    assert first.get_entry("big") is None
+
+    assert first.stats.oversized_rejected == 4
+    assert first.stats.grabs_succeeded == 2
+    assert first.stats.grabs_failed == 0
+    stats = second.stats.as_dict()
+    assert stats["global_grabs_succeeded"] == 2
+    assert stats["global_grabs_failed"] == 0
+    assert stats["global_total_bytes"] == stats["global_max_total_bytes"] == 8
+    assert stats["global_evictions"] == stats["evictions"] == 1
+    assert stats["global_entry_count"] == 2

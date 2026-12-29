@@ -14,6 +14,7 @@ import hashlib
 import logging
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -32,17 +33,18 @@ from .okam.session import Credentials, OkamError, OkamSession, SessionConfig
 _LOGGER = logging.getLogger(__name__)
 _SESSION_IDLE_TTL = 20.0  # camera drops idle P2P sessions well before 30s
 PTZ_STOP_TIMEOUT = 2.0
-_POLL_DEPHASE_MAX_SECONDS = 10.0
+_SESSION_OPERATION_TIMEOUT = 25.0
+_POLL_DEPHASE_MAX_SECONDS = min(60.0, POLL_INTERVAL_SECONDS / 4)
 
 
 def _poll_offset_seconds(entry: ConfigEntry | None, creds: Credentials) -> float:
     """Return a stable, deterministic poll offset in [0.0, _POLL_DEPHASE_MAX_SECONDS).
 
-    Derived from vuid/entry_id (falling back to transport_uid or host) so a fleet
+    Derived from entry_id/vuid (falling back to transport_uid or host) so a fleet
     of cameras does not poll in lockstep while keeping intervals >= POLL_INTERVAL_SECONDS.
     """
     entry_id = getattr(entry, "entry_id", "") if entry is not None else ""
-    identity = str(creds.vuid or entry_id or creds.transport_uid or creds.host)
+    identity = str(entry_id or creds.vuid or creds.transport_uid or creds.host)
     digest = hashlib.sha256(identity.encode("utf-8")).digest()
     bucket = int.from_bytes(digest[:4], "big") % 1000
     return (bucket / 1000.0) * _POLL_DEPHASE_MAX_SECONDS
@@ -57,6 +59,13 @@ def _parse_guard_preset(raw: str | None) -> str | None:
     except ValueError:
         return None
     return str(val) if 0 <= val <= 16 else None
+
+
+@dataclass
+class _SessionWatch:
+    deadline: float
+    abort_gen: int
+    triggered: bool = False
 
 
 @dataclass
@@ -90,14 +99,19 @@ class OkamCoordinator(DataUpdateCoordinator[OkamData]):
     ) -> None:
         self._poll_offset_seconds = _poll_offset_seconds(entry, creds)
         self._base_update_interval = datetime.timedelta(
-            seconds=POLL_INTERVAL_SECONDS + self._poll_offset_seconds
+            seconds=POLL_INTERVAL_SECONDS
+        )
+        # Offset only the first scheduled refresh after setup. Recurring polls
+        # then keep their configured period without accumulating phase drift.
+        self._initial_interval = self._base_update_interval + datetime.timedelta(
+            seconds=self._poll_offset_seconds
         )
         super().__init__(
             hass,
             _LOGGER,
             config_entry=entry,
             name=f"okam-{creds.host}",
-            update_interval=self._base_update_interval,
+            update_interval=self._initial_interval,
         )
         self.creds = creds
         self.client = OkamClient(creds)
@@ -113,7 +127,11 @@ class OkamCoordinator(DataUpdateCoordinator[OkamData]):
         # client (max 4, shared with the app) and slots leak for a while after
         # a socket closes. Reusing one session avoids exhausting the slots that
         # previously starved polls (28s latencies) and commands (no frames).
+        self._session_lock = threading.Lock()
         self._session: OkamSession | None = None
+        self._abort_gen = 0
+        self._stuck_count = 0
+        self._active_watch: _SessionWatch | None = None
         self._last_activity: float = 0.0
         self._poll_count = 0
         self._heavy = False
@@ -181,6 +199,35 @@ class OkamCoordinator(DataUpdateCoordinator[OkamData]):
         """True once close() has marked this coordinator closed."""
         return self._closed
 
+    @property
+    def session_stuck(self) -> bool:
+        """True while at least one session watchdog has fired and awaits unwind."""
+        with self._session_lock:
+            return self._stuck_count > 0
+
+    def _abort_active_session(self) -> None:
+        with self._session_lock:
+            self._abort_gen += 1
+            session = self._session
+        abort_fn = getattr(session, "abort", None)
+        if callable(abort_fn):
+            abort_fn()
+
+    def _is_watch_aborted_locked(self, watch: _SessionWatch | None) -> bool:
+        if watch is None:
+            return False
+        return (
+            watch.triggered
+            or self._abort_gen != watch.abort_gen
+            or time.monotonic() >= watch.deadline
+        )
+
+    def _is_watch_aborted(self, watch: _SessionWatch | None) -> bool:
+        if watch is None:
+            return False
+        with self._session_lock:
+            return self._is_watch_aborted_locked(watch)
+
     def _get_async_gate(self) -> asyncio.Lock:
         """Return a per-entry asyncio.Lock bound to the active event loop."""
         loop = asyncio.get_running_loop()
@@ -189,9 +236,11 @@ class OkamCoordinator(DataUpdateCoordinator[OkamData]):
             self._async_gate_loop = loop
         return self._async_gate
 
-    def _ensure_session(self) -> OkamSession:
+    def _ensure_session(self, watch: _SessionWatch | None = None) -> OkamSession:
         if self._closed:
             raise OkamError("O-KAM coordinator is closed")
+        if self._is_watch_aborted(watch):
+            raise OkamError("Camera session operation timed out")
         if self._session is not None and (
             time.monotonic() - self._last_activity > _SESSION_IDLE_TTL
         ):
@@ -200,34 +249,125 @@ class OkamCoordinator(DataUpdateCoordinator[OkamData]):
             session = OkamSession(
                 self.creds, SessionConfig(request_timeout=2.5, retries=2)
             )
-            session.__enter__()
-            if self._closed:
-                session.__exit__()
-                raise OkamError("O-KAM coordinator is closed")
-            self._session = session
+            with self._session_lock:
+                if self._closed or self._is_watch_aborted_locked(watch):
+                    raise OkamError(
+                        "O-KAM coordinator is closed"
+                        if self._closed
+                        else "Camera session operation timed out"
+                    )
+                self._session = session  # Publish before discovery so abort can wake it.
+            try:
+                session.__enter__()
+            except BaseException:
+                with self._session_lock:
+                    if self._session is session:
+                        self._session = None
+                raise
+            if self._closed or self._is_watch_aborted(watch):
+                self._drop_session()
+                raise OkamError(
+                    "O-KAM coordinator is closed"
+                    if self._closed
+                    else "Camera session operation timed out"
+                )
         return self._session
 
     def _drop_session(self) -> None:
-        if self._session is not None:
-            try:
-                self._session.__exit__()
-            finally:
-                self._session = None
+        with self._session_lock:
+            session = self._session
+            self._session = None
+        if session is not None:
+            session.__exit__()
 
-    def _call(self, fn):
+    @contextmanager
+    def _watch_session(self, timeout: float):
+        # Start the watchdog before acquiring _lock so an emergency stop or slow
+        # poll cannot block indefinitely behind a stuck session holding _lock.
+        guard = threading.Lock()
+        finished = False
+        with self._session_lock:
+            watch = _SessionWatch(
+                deadline=time.monotonic() + timeout,
+                abort_gen=self._abort_gen,
+            )
+
+        def abort() -> None:
+            with guard:
+                if finished:
+                    return
+                watch.triggered = True
+                with self._session_lock:
+                    self._stuck_count += 1
+                    self._abort_gen += 1
+                    session = self._session
+            _LOGGER.warning(
+                "Persistent camera session stuck after %.2fs, aborting", timeout
+            )
+            abort_fn = getattr(session, "abort", None)
+            if callable(abort_fn):
+                abort_fn()
+
+        timer = threading.Timer(timeout, abort)
+        timer.daemon = True
+        timer.start()
+        try:
+            yield watch
+        finally:
+            with guard:
+                finished = True
+                timer.cancel()
+                triggered = watch.triggered
+            if triggered:
+                with self._session_lock:
+                    self._stuck_count = max(0, self._stuck_count - 1)
+                raise OkamError("Camera session operation timed out") from None
+
+    def _call(self, fn, timeout=None):
+        if self._active_watch is not None and timeout is None:
+            return self._call_with_retry(fn, self._active_watch)
+        with self._watch_session(
+            timeout if timeout is not None else _SESSION_OPERATION_TIMEOUT
+        ) as watch:
+            try:
+                return self._call_with_retry(fn, watch)
+            finally:
+                if self._is_watch_aborted(watch):
+                    self._drop_session()
+
+    def _call_with_retry(self, fn, watch: _SessionWatch | None = None):
         """Run fn(client, session) on the persistent session, reconnecting once."""
         for attempt in (1, 2):
             if self._closed:
                 raise OkamError("O-KAM coordinator is closed")
+            if self._is_watch_aborted(watch):
+                raise OkamError("Camera session operation timed out")
             try:
-                session = self._ensure_session()
+                session = self._ensure_session(watch)
+                if self._is_watch_aborted(watch):
+                    raise OkamError("Session expired")
                 res = fn(self.client, session)
                 self._last_activity = time.monotonic()
                 return res
             except OkamError:
                 self._drop_session()
-                if self._closed or attempt == 2:
+                if self._closed or self._is_watch_aborted(watch) or attempt == 2:
                     raise
+
+    def _check_poll_not_aborted(self) -> None:
+        if self._closed:
+            raise OkamError("O-KAM coordinator is closed")
+        if self._is_watch_aborted(self._active_watch):
+            raise OkamError("Camera session operation timed out")
+
+    def _poll_nvr_timeout(self) -> float:
+        self._check_poll_not_aborted()
+        if self._active_watch is None:
+            return 2.0
+        remaining = self._active_watch.deadline - time.monotonic()
+        if remaining <= 0:
+            raise OkamError("Camera session operation timed out")
+        return min(2.0, remaining)
 
     def _fill_poll(self, data: OkamData) -> None:
         data.status = self._call(lambda client, s: client.get_status(s).raw)
@@ -256,7 +396,9 @@ class OkamCoordinator(DataUpdateCoordinator[OkamData]):
             data.osd = self.data.osd
             if self.is_coexist and self._heavy:
                 try:
-                    data.osd = OkamNvrClient(self.creds.host, timeout=2.0).get_osd()
+                    data.osd = OkamNvrClient(
+                        self.creds.host, timeout=self._poll_nvr_timeout()
+                    ).get_osd()
                 except NvrError:
                     pass
             return
@@ -264,29 +406,32 @@ class OkamCoordinator(DataUpdateCoordinator[OkamData]):
             data.camera_params = self._call(
                 lambda client, s: client.get_camera_params(s))
         except OkamError:
+            self._check_poll_not_aborted()
             data.camera_params = dict(self.data.camera_params)
         try:
             ls = self._call(lambda client, s: client.light_state(s))
             data.light_on = ls.on
             data.siren_status = ls.siren_status
         except OkamError:
+            self._check_poll_not_aborted()
             data.light_on = data.status.get("manual_light_status") == "1"
         try:
             data.whiteled = int(self._call(lambda client, s: client.request(
                 s, "get_whiteled_value.cgi", [], expect="whiteled")
             ).get("whiteled", "100"))
         except (OkamError, ValueError):
+            self._check_poll_not_aborted()
             data.whiteled = 100
         try:
             data.tracking_enable = self._call(
                 lambda client, s: client.tracking_status(s)).get("enable", "0")
         except OkamError:
-            pass
+            self._check_poll_not_aborted()
         try:
             data.hide_led_disable = self._call(
                 lambda client, s: client.hide_led_status(s)).get("hide_led_disable", "0")
         except OkamError:
-            pass
+            self._check_poll_not_aborted()
         try:
             pd_cfg = self._call(lambda client, s: client.pd_config_status(s))
             data.humanoid_frame = pd_cfg.get("bHumanoidFrame", "0")
@@ -295,6 +440,7 @@ class OkamCoordinator(DataUpdateCoordinator[OkamData]):
             else:
                 data.humanoid_sensitive = self.data.humanoid_sensitive
         except OkamError:
+            self._check_poll_not_aborted()
             data.humanoid_sensitive = self.data.humanoid_sensitive
         try:
             clock_fmt = self._call(
@@ -305,6 +451,7 @@ class OkamCoordinator(DataUpdateCoordinator[OkamData]):
                 mode_val if mode_val in ("0", "1") else self.data.clock_12h_mode
             )
         except OkamError:
+            self._check_poll_not_aborted()
             data.clock_12h_mode = self.data.clock_12h_mode
         if status_guard is not None:
             data.guard_preset = status_guard
@@ -317,6 +464,7 @@ class OkamCoordinator(DataUpdateCoordinator[OkamData]):
                     else self.data.guard_preset
                 )
             except OkamError:
+                self._check_poll_not_aborted()
                 data.guard_preset = self.data.guard_preset
         else:
             data.guard_preset = self.data.guard_preset
@@ -337,12 +485,14 @@ class OkamCoordinator(DataUpdateCoordinator[OkamData]):
             else:
                 data.ir_led_brightness = self.data.ir_led_brightness
         except OkamError:
+            self._check_poll_not_aborted()
             data.ir_led_brightness = self.data.ir_led_brightness
         try:
             armed, ssid = self._call(lambda client, s: client.motion_and_wifi_params(s))
             data.motion_armed = armed if armed is not None else self.data.motion_armed
             data.wifi_ssid = ssid if ssid is not None else self.data.wifi_ssid
         except OkamError:
+            self._check_poll_not_aborted()
             data.motion_armed = self.data.motion_armed
             data.wifi_ssid = self.data.wifi_ssid
         if data.status.get("haveWifi") != "0":
@@ -357,9 +507,12 @@ class OkamCoordinator(DataUpdateCoordinator[OkamData]):
                 rssi = self._call(_read_wifi_rssi)
                 data.wifi_rssi = rssi if rssi is not None else self.data.wifi_rssi
             except OkamError:
+                self._check_poll_not_aborted()
                 data.wifi_rssi = self.data.wifi_rssi
         try:
-            data.osd = OkamNvrClient(self.creds.host, timeout=2.0).get_osd()
+            data.osd = OkamNvrClient(
+                self.creds.host, timeout=self._poll_nvr_timeout()
+            ).get_osd()
         except NvrError:
             data.osd = self.data.osd
 
@@ -376,19 +529,22 @@ class OkamCoordinator(DataUpdateCoordinator[OkamData]):
         )
         self._force_heavy = False
         data = OkamData()
-        with self._lock:
-            if self._closed:
-                raise OkamError("O-KAM coordinator is closed")
-            self._fill_poll(data)
+        with self._watch_session(_SESSION_OPERATION_TIMEOUT) as watch:
+            with self._lock:
+                if self._closed:
+                    raise OkamError("O-KAM coordinator is closed")
+                if self._is_watch_aborted(watch):
+                    self._drop_session()
+                    raise OkamError("Camera session operation timed out")
+                self._active_watch = watch
+                try:
+                    self._fill_poll(data)
+                finally:
+                    self._active_watch = None
+                    if self._is_watch_aborted(watch):
+                        self._drop_session()
         data.ircut = data.camera_params.get("ircut", "0")
         data.night_mode = data.camera_params.get("night_vision_mode", "0")
-        # adaptive polling: while the siren is sounding, poll fast so the
-        # switch flips promptly when the camera auto-stops it (~10s, vendor
-        # firmware). Otherwise normal 30s cadence.
-        fast = datetime.timedelta(seconds=3)
-        self.update_interval = (
-            fast if data.siren_status == "1" else self._base_update_interval
-        )
         _LOGGER.debug(
             "poll result for %s: light=%s whiteled=%s ircut=%s night=%s "
             "tracking=%s motion=%s siren=%s cpu=%s",
@@ -397,6 +553,18 @@ class OkamCoordinator(DataUpdateCoordinator[OkamData]):
             data.siren_status, data.status.get("sys_cpu"),
         )
         return data
+
+    def _apply_update_interval(self, data: OkamData) -> None:
+        # Adaptive polling: while the siren is sounding, poll fast so the
+        # switch flips promptly when the camera auto-stops it (~10s, vendor
+        # firmware). Otherwise normal 30s cadence after the first staggered run.
+        fast = datetime.timedelta(seconds=3)
+        if data.siren_status == "1":
+            self.update_interval = fast
+        elif self._poll_count == 1:
+            self.update_interval = self._initial_interval
+        else:
+            self.update_interval = self._base_update_interval
 
     async def _admit(self, gate, operation):
         """Wait cancellably, then transfer the lock to the executor job owner."""
@@ -428,6 +596,7 @@ class OkamCoordinator(DataUpdateCoordinator[OkamData]):
             data = await self._admit(
                 self._get_async_gate(), lambda: self.hass.async_add_executor_job(self._poll)
             )
+            self._apply_update_interval(data)
             # HA adopts the returned snapshot synchronously on this event loop.
             if version != self._osd_version:
                 data.osd = self.data.osd
@@ -439,15 +608,35 @@ class OkamCoordinator(DataUpdateCoordinator[OkamData]):
 
     # -- command helpers for entities (run in executor) -----------------------
 
-    def run(self, fn) -> None:
+    def run(self, fn, timeout=None) -> None:
         """Run a client command on the persistent session (executor context)."""
-        with self._lock:
-            self._call(fn)
+        with self._watch_session(
+            timeout if timeout is not None else _SESSION_OPERATION_TIMEOUT
+        ) as watch:
+            with self._lock:
+                if self._is_watch_aborted(watch):
+                    self._drop_session()
+                    raise OkamError("Camera session operation timed out")
+                try:
+                    self._call_with_retry(fn, watch)
+                finally:
+                    if self._is_watch_aborted(watch):
+                        self._drop_session()
 
-    def run_returning(self, fn):
+    def run_returning(self, fn, timeout=None):
         """Run fn(client, session) under the session lock and return its result."""
-        with self._lock:
-            return self._call(fn)
+        with self._watch_session(
+            timeout if timeout is not None else _SESSION_OPERATION_TIMEOUT
+        ) as watch:
+            with self._lock:
+                if self._is_watch_aborted(watch):
+                    self._drop_session()
+                    raise OkamError("Camera session operation timed out")
+                try:
+                    return self._call_with_retry(fn, watch)
+                finally:
+                    if self._is_watch_aborted(watch):
+                        self._drop_session()
 
     async def async_call(self, fn):
         """Run fn(client, session) under the session lock from async context."""
@@ -457,6 +646,7 @@ class OkamCoordinator(DataUpdateCoordinator[OkamData]):
         )
 
     def close(self) -> None:
+        self._closed = True
         self.cancel_ptz_timer()
         proxy = self.liveview_proxy
         self.liveview_proxy = None
@@ -466,9 +656,15 @@ class OkamCoordinator(DataUpdateCoordinator[OkamData]):
         self.snapshot_cache = None
         if cache is not None:
             cache.clear()
-        with self._lock:
-            self._closed = True
-            self._drop_session()
+        if self._lock.acquire(blocking=False):
+            try:
+                self._drop_session()
+            finally:
+                self._lock.release()
+        else:
+            self._abort_active_session()
+            with self._lock:
+                self._drop_session()
 
     def cancel_ptz_timer(self) -> None:
         if self._ptz_stop_unsub is not None:
@@ -587,28 +783,46 @@ class OkamCoordinator(DataUpdateCoordinator[OkamData]):
         task = self._pending_stops.get(key)
         if task is not None and not task.done():
             return await self._wait_for_stop(task)
-        task = asyncio.create_task(operation())
+        marked_stuck = False
+        timer = None
+
+        async def _run_stop():
+            nonlocal marked_stuck
+            try:
+                return await operation()
+            finally:
+                if timer is not None:
+                    timer.cancel()
+                current = asyncio.current_task()
+                if self._pending_stops.get(key) is current:
+                    del self._pending_stops[key]
+                self.ptz_stops.discard(current)
+                self._timed_out_stops.discard(current)
+                if marked_stuck:
+                    marked_stuck = False
+                    with self._session_lock:
+                        self._stuck_count = max(0, self._stuck_count - 1)
+
+        task = asyncio.create_task(_run_stop())
         self._pending_stops[key] = task
         self.ptz_stops.add(task)
 
-        def finished(done):
-            if self._pending_stops.get(key) is done:
-                del self._pending_stops[key]
-            self.ptz_stops.discard(done)
-            if not done.cancelled():
-                done.exception()
-            self._timed_out_stops.discard(done)
-
         def warn_if_pending():
+            nonlocal marked_stuck
             if not task.done():
                 self._timed_out_stops.add(task)
                 _LOGGER.warning(
                     "PTZ stop timed out over %s. Movement blocked until completion.", transport
                 )
+                if transport == "P2P":
+                    if not marked_stuck:
+                        marked_stuck = True
+                        with self._session_lock:
+                            self._stuck_count += 1
+                    self._abort_active_session()
 
         timer = asyncio.get_running_loop().call_later(PTZ_STOP_TIMEOUT, warn_if_pending)
-        task.add_done_callback(finished)
-        task.add_done_callback(lambda _: timer.cancel())
+        task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
         return await self._wait_for_stop(task)
 
     async def _wait_for_stop(self, task):
@@ -621,7 +835,9 @@ class OkamCoordinator(DataUpdateCoordinator[OkamData]):
         async def emergency():
             try:
                 await self._admit(
-                    self._emergency_gate, lambda: self.hass.async_add_executor_job(self.run, fn)
+                    self._emergency_gate, lambda: self.hass.async_add_executor_job(
+                        self.run, fn, PTZ_STOP_TIMEOUT
+                    )
                 )
             except OkamError as err:
                 raise HomeAssistantError("P2P stop failed") from err
@@ -634,7 +850,9 @@ class OkamCoordinator(DataUpdateCoordinator[OkamData]):
     async def _send_onvif_stop(self) -> None:
         """Run ONVIF Stop (used in Keep-App coexistence mode)."""
         try:
-            ok = await self.hass.async_add_executor_job(self._onvif_client().stop)
+            ok = await self.hass.async_add_executor_job(
+                self._onvif_client().stop, PTZ_STOP_TIMEOUT
+            )
         except (OSError, RuntimeError) as err:
             raise HomeAssistantError(f"ONVIF PTZ stop failed: {err}") from err
         if not ok:

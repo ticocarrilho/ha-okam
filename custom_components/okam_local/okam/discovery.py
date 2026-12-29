@@ -439,6 +439,7 @@ def local_primary_subnet() -> str | None:
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
             # UDP connect selects the outbound interface without sending packets.
+            sock.settimeout(0.5)
             sock.connect(("192.0.2.1", 80))
             subnet = _usable_ipv4_subnet(sock.getsockname()[0])
             if subnet:
@@ -446,6 +447,7 @@ def local_primary_subnet() -> str | None:
     except OSError:
         pass
     try:
+        # Native system resolver calls have no Python socket deadline.
         for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
             subnet = _usable_ipv4_subnet(str(info[4][0]))
             if subnet:

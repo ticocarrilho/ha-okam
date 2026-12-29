@@ -22,9 +22,7 @@ import logging
 import re
 import secrets
 import threading
-import time
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import replace
 from typing import Any
 from urllib.parse import urlparse
 
@@ -35,7 +33,7 @@ from homeassistant.data_entry_flow import FlowResult, section
 from homeassistant.helpers import selector
 from homeassistant.helpers.network import NoURLAvailableError, get_url
 
-from . import drop_qr_svg, ensure_qr_view, store_qr_svg
+from . import cloud_matching, drop_qr_svg, ensure_qr_view, store_qr_svg, wifi_migration
 from .bulk_setup import (
     DEFAULT_BULK_STAGGER_SECONDS,
     DEFAULT_CLASSIFY_CONCURRENCY,
@@ -54,6 +52,20 @@ from .bulk_setup import (
     format_pppp_fingerprint_suffix,
     summarize_bulk_results,
 )
+from .cloud_matching import _assess_cloud_match_identity as _assess_cloud_match_identity
+from .cloud_matching import _cloud_candidate_creds as _cloud_candidate_creds
+from .cloud_matching import _CloudIdentityConflict as _CloudIdentityConflict
+from .cloud_matching import _dedupe_unmatched_cloud_nicknames as _dedupe_unmatched_cloud_nicknames
+from .cloud_matching import _extract_live_device_ids as _extract_live_device_ids
+from .cloud_matching import _is_auth_rejection as _is_auth_rejection
+from .cloud_matching import _is_eye4_auth_required_error as _is_eye4_auth_required_error
+from .cloud_matching import _is_transport_unreachable_error as _is_transport_unreachable_error
+from .cloud_matching import _prioritize_cloud_candidates as _prioritize_cloud_candidates
+from .cloud_matching import _read_status_and_webpwd as _read_status_and_webpwd
+from .cloud_matching import _record_matches_transport_uid as _record_matches_transport_uid
+from .cloud_matching import _sanitize_cloud_nickname as _sanitize_cloud_nickname
+from .cloud_matching import _StagedCloudCamera as _StagedCloudCamera
+from .cloud_matching import _uid_matches_transport_uid as _uid_matches_transport_uid
 from .const import (
     CONF_DETECTION_HOLD_SECONDS,
     CONF_DEVICE_PASSWORD,
@@ -88,6 +100,11 @@ from .const import (
     DOMAIN,
     FLEET_DISCOVERY_UNIQUE_ID,
 )
+from .credential_store import _credentials_saved as _credentials_saved
+from .credential_store import _entry_creds as _entry_creds
+from .credential_store import _resolve_camera_entry as _resolve_camera_entry
+from .credential_store import _save_credentials as _save_credentials
+from .flow_validation import MAX_HOST_CHARS, MAX_NAME_CHARS, _validate_text_length
 from .okam import adopt as okam_adopt
 from .okam.cipher import DEFAULT_P2P_KEY, normalize_p2p_key
 from .okam.cloud_import import (
@@ -121,7 +138,7 @@ from .okam.discovery import (
     merge_discovery_with_fingerprints,
     parse_subnet_cidr,
 )
-from .okam.hlp2p import parse_transport_uid, probe_hlp2p
+from .okam.hlp2p import probe_hlp2p
 from .okam.qr import build_wifi_qr_payload
 from .okam.session import (
     Credentials,
@@ -139,6 +156,22 @@ from .qr_session import (
     async_stop_active_qr_sessions,
     ensure_qr_session_started,
 )
+from .wifi_migration import _THREE_OCTET_RE as _THREE_OCTET_RE
+from .wifi_migration import (
+    WIFI_RECOVERY_SUBNET_DISCOVERY_TIMEOUT_SECONDS as WIFI_RECOVERY_SUBNET_DISCOVERY_TIMEOUT_SECONDS,
+)
+from .wifi_migration import WIFI_RECOVERY_TIMEOUT_SECONDS as WIFI_RECOVERY_TIMEOUT_SECONDS
+from .wifi_migration import (
+    WIFI_REDISCOVERY_INITIAL_WAIT_SECONDS as WIFI_REDISCOVERY_INITIAL_WAIT_SECONDS,
+)
+from .wifi_migration import (
+    WIFI_REDISCOVERY_RETRY_WAIT_SECONDS as WIFI_REDISCOVERY_RETRY_WAIT_SECONDS,
+)
+from .wifi_migration import WIFI_REDISCOVERY_TIMEOUT_SECONDS as WIFI_REDISCOVERY_TIMEOUT_SECONDS
+from .wifi_migration import _is_plausible_camera_ipv4 as _is_plausible_camera_ipv4
+from .wifi_migration import _normalize_declared_subnet as _normalize_declared_subnet
+from .wifi_migration import _parse_wifi_recovery_target as _parse_wifi_recovery_target
+from .wifi_migration import _prioritize_candidates as _prioritize_candidates
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -149,8 +182,7 @@ _LOGGER = logging.getLogger(__name__)
 # accept, but still finite. Applied at the voluptuous schema layer; the
 # human-readable reason surfaces via the ``invalid_<field>`` error strings.
 
-MAX_HOST_CHARS = 253  # DNS name max (RFC 1035)
-MAX_NAME_CHARS = 64
+
 MAX_PASSWORD_CHARS = 64  # RTSP / plaintext / cloud / owner / WiFi passwords
 MAX_ACCOUNT_CHARS = 128  # cloud email or username
 MAX_ID_CHARS = 64  # user_id, VUID
@@ -166,17 +198,6 @@ _MANUAL_TRANSPORT_RESOLVE_TIMEOUT = 3.0
 def _limited_text(max_chars: int, *, optional: bool = False) -> Any:
     """Voluptuous validator serializable by HA frontend: str with length cap."""
     return vol.All(str, vol.Length(min=0 if optional else 1, max=max_chars))
-
-
-def _validate_text_length(
-    value: str, max_chars: int, *, allow_empty: bool = False
-) -> bool:
-    """Runtime length and control-character guard (schemas are UI hints)."""
-    if not value:
-        return allow_empty
-    return len(value) <= max_chars and all(
-        ord(ch) >= 0x20 and ord(ch) != 0x7F for ch in value
-    )
 
 
 _SESSION_DEFAULTS_KEY = "_okam_session_defaults"
@@ -603,12 +624,6 @@ def _render_qr_svgs(payload: str) -> tuple[str, bytes]:
     return inline_uri, buf_full.getvalue()
 
 
-def _is_auth_rejection(err: Exception) -> bool:
-    """Return True if an OkamError indicates the camera rejected the request."""
-    msg = str(err)
-    return bool(re.search(r"\bresult\s*=\s*-\d+", msg))
-
-
 def _probe_factory_state_with_key(
     host: str,
     transport_uid: str = "",
@@ -677,511 +692,67 @@ def _probe_factory_state(host: str, transport_uid: str = "", observations=None) 
     return state, detected_tuid
 
 
-def _is_transport_unreachable_error(err: Exception) -> bool:
-    """Return True only when an error proves the transport handshake failed.
-
-    Mid-session request timeouts (such as 'no response frames received' or
-    'no HLP2P response') occur after discovery/session open already succeeded
-    and do not prove the transport is unreachable.
-    """
-    if _is_auth_rejection(err):
-        return False
-    if isinstance(err, OSError):
-        return True
-    text = str(err).lower()
-    if "camera rejected request" in text:
-        return False
-    return any(
-        marker in text
-        for marker in (
-            "no discovery response",
-            "no hlp2p discovery response",
-            "hlp2p session open failed",
-            "hlp2p requires a valid transport uid",
-            "cannot reach",
-        )
-    )
-
 
 # Strong references for shielded single-camera adoption and detached persistence
 # tasks so cancelling the config-flow request cannot discard rotated credentials.
 _IN_FLIGHT_ADOPTIONS: set[asyncio.Task[Any]] = set()
 
 
-def _resolve_camera_entry(hass, creds, fingerprint):
-    """Require every stored field to agree, including across DHCP changes."""
-    expected = {
-        CONF_VUID: creds.vuid,
-        CONF_TRANSPORT_UID: creds.transport_uid,
-        CONF_PPP_FINGERPRINT: format_pppp_fingerprint_key(fingerprint),
-    }
-    stable = set(filter(None, expected.values()))
-    matches = []
-    for entry in hass.config_entries.async_entries(DOMAIN):
-        data = entry.data
-        actual = {key: data.get(key) for key in expected}
-        actual[CONF_PPP_FINGERPRINT] = format_pppp_fingerprint_key(
-            data.get(CONF_PPP_FINGERPRINT) or ""
-        )
-        unique = getattr(entry, "unique_id", None)
-        if unique == data.get(CONF_HOST):
-            unique = None
-        # Cross-field overlap identifies potential conflicts only. A host
-        # alone is sufficient solely for entries without stable identifiers.
-        if data.get(CONF_HOST) != creds.host and not stable.intersection(
-            [unique, *actual.values()]
-        ):
-            continue
-        if (unique and unique not in stable) or any(
-            value and value != expected[key] for key, value in actual.items()
-        ):
-            raise ValueError("Conflicting or incomplete camera identity")
-        matches.append(entry)
-    if len(matches) > 1:
-        raise ValueError("Multiple matching camera entries")
-    return matches[0] if matches else None
-
-
-def _credentials_saved(entry, data):
-    return (
-        CONF_LOGIN_TOKEN not in entry.options
-        and CONF_RTSP_PASSWORD not in entry.options
-        and all(entry.data.get(k) == v for k, v in data.items())
+def _open_cloud_probe_session(*args, **kwargs):
+    return cloud_matching._open_cloud_probe_session(
+        *args,
+        OkamSession=OkamSession,
+        **kwargs,
     )
 
 
-async def _save_credentials(hass, entry, resolve, title, data, options, attempts=2):
-    """Verify effective credentials before allowing setup or reload."""
-    manager = hass.config_entries
-    entry_id = entry.entry_id
-    unique_id = getattr(entry, "unique_id", None)
-    keys = (CONF_HOST, CONF_VUID, CONF_TRANSPORT_UID, CONF_PPP_FINGERPRINT)
-    original = {key: entry.data.get(key) for key in keys}
-
-    def matches():
-        if getattr(entry, "unique_id", None) != unique_id or any(
-            entry.data.get(key) not in (original[key], data.get(key)) for key in keys
-        ):
-            return False
-        try:
-            return resolve() is entry and entry.entry_id == entry_id
-        except ValueError:
-            return False
-
-    async def fail_closed():
-        disabler = getattr(config_entries, "ConfigEntryDisabler", None)
-        for _ in range(2):
-            if getattr(entry, "disabled_by", None) is not None:
-                break
-            try:
-                await manager.async_set_disabled_by(entry_id, getattr(disabler, "USER", "user"))
-            except Exception:
-                continue
-        confirmed = getattr(entry, "disabled_by", None) is not None and any(
-            candidate is entry for candidate in manager.async_entries(DOMAIN)
-        )
-        _LOGGER.warning("Credential repair failed. Entry %s.",
-                        "confirmed disabled" if confirmed else "state unknown")
-        raise RuntimeError("Check entry storage and retry pairing") from None
-
-    for _ in range(attempts):
-        if not matches():
-            await fail_closed()
-        try:
-            changed = manager.async_update_entry(
-                entry, title=title, data=dict(data), options=dict(options)
-            )
-        except Exception:
-            continue
-        if not matches():
-            await fail_closed()
-        if _credentials_saved(entry, data):
-            break
-    else:
-        await fail_closed()
-    if getattr(entry, "disabled_by", None) is not None:
-        try:
-            await manager.async_set_disabled_by(entry_id, None)
-        except Exception:
-            await fail_closed()
-        if not matches() or entry.disabled_by is not None or not _credentials_saved(entry, data):
-            await fail_closed()
-    elif not (changed and getattr(entry, "update_listeners", ())):
-        await manager.async_reload(entry.entry_id)
-
-
-class _CloudIdentityConflict(Exception):
-    """Raised when an authenticated cloud-record probe contradicts camera identity."""
-
-
-def _is_eye4_auth_required_error(err: Exception) -> bool:
-    """Return True when the camera rejected get_status with result=-2."""
-    return bool(re.search(r"\bresult\s*=\s*-2\b", str(err)))
-
-
-def _read_status_and_webpwd(
-    client: OkamClient,
-    session: OkamSession,
-    fallback_vuid: str,
-    *,
-    authenticate_creds: Credentials | None = None,
-    identity_check: Callable[[dict[str, str]], str] | None = None,
-) -> tuple[dict[str, str], str, str] | None:
-    """Read get_status (result 0/ok) and best-effort WebPwd from get_params.cgi.
-
-    Strictly read-only: never calls enable_rtsp_onvif or any set_* CGI.
-    When ``authenticate_creds`` is supplied (reused unauthenticated probe
-    session), defers ``eye4_authentication.cgi`` until ``get_status`` succeeds.
-    When ``identity_check`` returns ``"conflict"``, raises
-    ``_CloudIdentityConflict`` before sending ``eye4_authentication.cgi`` or
-    ``get_params.cgi``.
-    """
-    status_vars = client.get_status(session).raw
-    if not is_ok_result(status_vars):
-        return None
-    if identity_check is not None and identity_check(status_vars) == "conflict":
-        raise _CloudIdentityConflict()
-    live_vuid = (
-        status_vars.get("realdeviceid")
-        or status_vars.get("deviceid")
-        or fallback_vuid
-    )
-    detected_rtsp = ""
-    try:
-        if (
-            authenticate_creds is not None
-            and authenticate_creds.login_token
-            and authenticate_creds.user_id
-        ):
-            auth_fn = getattr(session, "authenticate_eye4", None)
-            if callable(auth_fn):
-                auth_fn(authenticate_creds)
-        params_vars = client.request(session, "get_params.cgi", [], expect="result=")
-        detected_rtsp = params_vars.get("WebPwd", "").strip()
-    except OkamError:
-        pass
-    return status_vars, live_vuid, detected_rtsp
-
-
-def _sanitize_cloud_nickname(raw: str, fallback: str = "") -> str:
-    """Normalize a cloud camera nickname so it always passes entry validation."""
-    for candidate in (raw, fallback, "O-KAM Camera"):
-        cleaned = "".join(
-            ch if (ord(ch) >= 0x20 and ord(ch) != 0x7F) else " "
-            for ch in (candidate or "")
-        )
-        cleaned = " ".join(cleaned.split())
-        if cleaned:
-            return cleaned[:MAX_NAME_CHARS].rstrip() or "O-KAM Camera"
-    return "O-KAM Camera"
-
-
-@dataclass
-class _StagedCloudCamera:
-    """In-memory staged match between an O-KAM cloud record and a LAN host."""
-
-    host: str
-    nickname: str
-    cloud_uid: str
-    owner_password: str = field(repr=False)
-    user_id: str
-    login_token: str = field(repr=False)
-    transport_uid: str = ""
-    live_vuid: str = ""
-    detected_rtsp_password: str = field(default="", repr=False)
-    ppp_fingerprint: str = ""
-    p2p_key: str = ""
-    live_device_ids: tuple[str, ...] | None = None
-    verified_transport: bool = False
-
-
-def _dedupe_unmatched_cloud_nicknames(
-    candidates: list[CloudCameraRecord],
-    claimed_uids: set[str] | None = None,
-) -> list[str]:
-    """Return unmatched cloud nicknames, deduplicated by physical camera UID."""
-    claimed = claimed_uids or set()
-    seen_uids: set[str] = set()
-    out: list[str] = []
-    for cam in candidates:
-        uid = cam.uid.strip()
-        if uid in claimed or uid in seen_uids:
-            continue
-        seen_uids.add(uid)
-        out.append(_sanitize_cloud_nickname(cam.nickname, cam.uid))
-    return out
-
-
-def _uid_matches_transport_uid(cloud_uid: str, transport_uid: str) -> bool:
-    """True when cloud_uid matches transport_uid directly or by HLP2P prefix+number."""
-    c_uid = (cloud_uid or "").strip()
-    t_uid = (transport_uid or "").strip()
-    if not c_uid or not t_uid:
-        return False
-    if c_uid.upper() == t_uid.upper():
-        return True
-    c_parsed = parse_transport_uid(c_uid)
-    t_parsed = parse_transport_uid(t_uid)
-    return c_parsed is not None and c_parsed == t_parsed
-
-
-def _extract_live_device_ids(status_vars: dict[str, str]) -> tuple[str, ...]:
-    """Return deduplicated non-empty realdeviceid/deviceid values from get_status."""
-    seen: list[str] = []
-    for key in ("realdeviceid", "deviceid"):
-        val = status_vars.get(key)
-        if isinstance(val, str):
-            cleaned = val.strip()
-            if cleaned and cleaned not in seen:
-                seen.append(cleaned)
-    return tuple(seen)
-
-
-def _record_matches_transport_uid(cam: CloudCameraRecord, transport_uid: str) -> bool:
-    """True when a cloud record's UID or resolved transport_uid matches transport_uid."""
-    return _uid_matches_transport_uid(cam.uid, transport_uid) or (
-        bool(cam.transport_uid)
-        and _uid_matches_transport_uid(cam.transport_uid, transport_uid)
+def _probe_cloud_candidate_on_session(*args, **kwargs):
+    return cloud_matching._probe_cloud_candidate_on_session(
+        *args,
+        OkamClient=OkamClient,
+        **kwargs,
     )
 
 
-def _assess_cloud_match_identity(
-    cam: CloudCameraRecord,
-    transport_uid: str,
-    status_vars: dict[str, str],
-    all_candidates: Sequence[CloudCameraRecord],
-) -> str:
-    """Classify identity confidence of an authenticated cloud-record probe.
-
-    Returns:
-    - ``"conflict"`` when the camera's transport UID or reported device ID
-      contradicts this record (for example, disagrees with the record's own
-      resolved transport UID or matches a different account record).
-    - ``"verified"`` when the record matches the discovered transport UID or
-      a live device ID reported by ``get_status.cgi``.
-    - ``"compatible"`` when auth succeeded without conflict, preserving
-      differing-ID firmware families (virtual UIDs or legacy PPPP devices
-      where ``realdeviceid`` differs from the cloud UID).
-    """
-    tuid = (transport_uid or "").strip()
-    live_ids = _extract_live_device_ids(status_vars)
-    cam_uid = cam.uid.strip()
-
-    if tuid:
-        if cam.transport_uid and not _uid_matches_transport_uid(cam.transport_uid, tuid):
-            return "conflict"
-        if (
-            parse_transport_uid(cam_uid) is not None
-            and parse_transport_uid(tuid) is not None
-            and not _uid_matches_transport_uid(cam_uid, tuid)
-        ):
-            return "conflict"
-
-    matches_self_live = any(_record_matches_transport_uid(cam, lid) for lid in live_ids)
-    matches_self_tuid = bool(tuid) and _record_matches_transport_uid(cam, tuid)
-    observed = {value.upper() for value in live_ids}
-    for other in all_candidates:
-        if other.uid.strip() == cam_uid:
-            continue
-        # Prefix and number discard the suffix. Only a complete identifier
-        # can attribute an observation to a competing record.
-        competing = {other.uid.strip().upper(), (other.transport_uid or "").strip().upper()}
-        if (
-            observed & competing
-            or (not live_ids and not matches_self_tuid)
-            or (
-                not live_ids and tuid.upper() not in {
-                    cam_uid.upper(), (cam.transport_uid or "").strip().upper()
-                }
-                and _record_matches_transport_uid(other, tuid)
-            )
-            or (tuid and tuid.upper() == (other.transport_uid or "").strip().upper())
-            or (parse_transport_uid(tuid) is not None and tuid.upper() in competing)
-        ):
-            return "conflict"
-
-    if matches_self_live or matches_self_tuid:
-        return "verified"
-    return "compatible"
-
-
-def _prioritize_cloud_candidates(
-    candidates: list[CloudCameraRecord],
-    transport_uid: str,
-) -> list[CloudCameraRecord]:
-    """Order cloud records whose UID matches transport_uid first.
-
-    Prioritizes verified transport-UID correspondence before fallback probes.
-    """
-    tuid = (transport_uid or "").strip()
-    if not tuid:
-        return list(candidates)
-    direct = [c for c in candidates if _record_matches_transport_uid(c, tuid)]
-    others = [c for c in candidates if not _record_matches_transport_uid(c, tuid)]
-    return direct + others
-
-
-def _cloud_candidate_creds(
-    host: str,
-    cam: CloudCameraRecord,
-    transport_uid: str,
-    p2p_key: str = "",
-    *,
-    owner_password: str | None = None,
-) -> Credentials:
-    """Build per-candidate Credentials for read-only cloud matching."""
-    return Credentials(
-        host=host,
-        owner_password=cam.owner_password if owner_password is None else owner_password,
-        user_id=cam.user_id,
-        login_token=cam.login_token,
-        device_password=DEFAULT_DEVICE_PASSWORD,
-        vuid=cam.uid,
-        transport_uid=transport_uid,
-        p2p_key=normalize_p2p_key(cam.p2p_key or p2p_key),
+def _try_cloud_candidate_readonly_or_raise(*args, **kwargs):
+    return cloud_matching._try_cloud_candidate_readonly_or_raise(
+        *args,
+        OkamClient=OkamClient,
+        OkamSession=OkamSession,
+        **kwargs,
     )
 
 
-def _open_cloud_probe_session(
-    host: str,
-    transport_uid: str = "",
-    p2p_key: str = DEFAULT_P2P_KEY,
-) -> OkamSession:
-    """Open an unauthenticated probe OkamSession (skips eye4_authentication at open)."""
-    creds = Credentials(
-        host=host,
-        owner_password="",
-        user_id="",
-        login_token="",
-        device_password=DEFAULT_DEVICE_PASSWORD,
-        vuid="",
-        transport_uid=transport_uid,
-        p2p_key=normalize_p2p_key(p2p_key),
+async def _async_match_cloud_cameras(*args, **kwargs):
+    return await cloud_matching._async_match_cloud_cameras(
+        *args,
+        _open_cloud_probe_session=_open_cloud_probe_session,
+        _probe_cloud_candidate_on_session=_probe_cloud_candidate_on_session,
+        _try_cloud_candidate_readonly_or_raise=_try_cloud_candidate_readonly_or_raise,
+        _safe_probe_hlp2p=_safe_probe_hlp2p,
+        **kwargs,
     )
-    session = OkamSession(
-        creds,
-        SessionConfig(discovery_timeout=2.5, request_timeout=4.0, retries=1),
+
+
+def _recover_camera_host(*args, **kwargs):
+    return wifi_migration._recover_camera_host(
+        *args,
+        _verify_camera_host=_verify_camera_host,
+        _safe_discover_subnet=_safe_discover_subnet,
+        **kwargs,
     )
-    return session.__enter__()
 
 
-def _probe_cloud_candidate_on_session(
-    host: str,
-    cam: CloudCameraRecord,
-    transport_uid: str,
-    session: OkamSession,
-    candidates: Sequence[CloudCameraRecord] = (),
-) -> _StagedCloudCamera | None:
-    """Probe one cloud candidate on an already-open unauthenticated session.
-
-    Iterates ``cam.candidate_passwords()`` and sends per-candidate credentials
-    via OkamClient._base(); eye4_authentication.cgi and get_params.cgi are
-    deferred until get_status returns result 0/ok. Auth rejections (result=-1)
-    continue on the same session; result=-2 propagates for dedicated fallback.
-    """
-    session_key = normalize_p2p_key(getattr(session, "p2p_key", DEFAULT_P2P_KEY))
-    for candidate_pwd in cam.candidate_passwords():
-        creds = _cloud_candidate_creds(
-            host,
-            cam,
-            transport_uid,
-            p2p_key=session_key,
-            owner_password=candidate_pwd,
-        )
-        client = OkamClient(creds)
-        try:
-            harvested = _read_status_and_webpwd(
-                client,
-                session,
-                cam.uid,
-                authenticate_creds=creds,
-                identity_check=lambda sv: _assess_cloud_match_identity(
-                    cam, transport_uid, sv, candidates
-                ),
-            )
-        except _CloudIdentityConflict:
-            return None
-        except (OkamError, OSError) as err:
-            if _is_eye4_auth_required_error(err):
-                raise
-            if _is_auth_rejection(err):
-                continue
-            raise
-        if harvested is None:
-            continue
-        status_vars, live_vuid, detected_rtsp = harvested
-        return _StagedCloudCamera(
-            host=host,
-            nickname=_sanitize_cloud_nickname(cam.nickname, cam.uid),
-            cloud_uid=cam.uid.strip(),
-            owner_password=candidate_pwd,
-            user_id=cam.user_id,
-            login_token=cam.login_token,
-            transport_uid=transport_uid,
-            live_vuid=live_vuid,
-            detected_rtsp_password=detected_rtsp,
-            p2p_key="" if transport_uid else session_key,
-            live_device_ids=_extract_live_device_ids(status_vars),
-        )
-    return None
-
-
-def _try_cloud_candidate_readonly_or_raise(
-    host: str,
-    cam: CloudCameraRecord,
-    transport_uid: str,
-    p2p_key: str = "",
-    candidates: Sequence[CloudCameraRecord] = (),
-) -> _StagedCloudCamera | None:
-    """Authenticate one cloud record on a dedicated session; propagate transport errors."""
-    for candidate_pwd in cam.candidate_passwords():
-        creds = _cloud_candidate_creds(
-            host,
-            cam,
-            transport_uid,
-            p2p_key=p2p_key,
-            owner_password=candidate_pwd,
-        )
-        client = OkamClient(creds)
-        try:
-            with OkamSession(
-                creds,
-                SessionConfig(discovery_timeout=2.5, request_timeout=4.0, retries=1),
-            ) as session:
-                harvested = _read_status_and_webpwd(
-                    client,
-                    session,
-                    cam.uid,
-                    identity_check=lambda sv: _assess_cloud_match_identity(
-                        cam, transport_uid, sv, candidates
-                    ),
-                )
-                if harvested is None:
-                    continue
-                status_vars, live_vuid, detected_rtsp = harvested
-                session_key = normalize_p2p_key(
-                    getattr(session, "p2p_key", creds.p2p_key)
-                )
-                return _StagedCloudCamera(
-                    host=host,
-                    nickname=_sanitize_cloud_nickname(cam.nickname, cam.uid),
-                    cloud_uid=cam.uid.strip(),
-                    owner_password=candidate_pwd,
-                    user_id=cam.user_id,
-                    login_token=cam.login_token,
-                    transport_uid=transport_uid,
-                    live_vuid=live_vuid,
-                    detected_rtsp_password=detected_rtsp,
-                    p2p_key="" if transport_uid else session_key,
-                    live_device_ids=_extract_live_device_ids(status_vars),
-                )
-        except _CloudIdentityConflict:
-            return None
-        except (OkamError, OSError) as err:
-            if _is_auth_rejection(err):
-                continue
-            raise
-    return None
+def _rediscover_after_wifi_change(*args, **kwargs):
+    return wifi_migration._rediscover_after_wifi_change(
+        *args,
+        _verify_camera_host=_verify_camera_host,
+        _safe_discover_subnet=_safe_discover_subnet,
+        _safe_discover=_safe_discover,
+        _safe_discover_hlp2p=_safe_discover_hlp2p,
+        local_primary_subnet=local_primary_subnet,
+        **kwargs,
+    )
 
 
 def _try_cloud_candidate_readonly(
@@ -1205,427 +776,6 @@ def _safe_probe_hlp2p(host: str, timeout: float = 1.5) -> str:
         return (probe_hlp2p(host, timeout=timeout) or "").strip()
     except OSError:
         return ""
-
-
-async def _async_match_cloud_cameras(
-    hass: Any,
-    hosts: list[str],
-    hlp2p_uids: dict[str, str],
-    candidates: list[CloudCameraRecord],
-    *,
-    account_records: Sequence[CloudCameraRecord] | None = None,
-    max_concurrency: int = DEFAULT_CLASSIFY_CONCURRENCY,
-    progress_cb: Callable[[int, int], None] | None = None,
-    ppp_fingerprints: dict[str, str] | None = None,
-    ppp_keys: dict[str, str] | None = None,
-) -> tuple[
-    list[_StagedCloudCamera],
-    list[str],
-    list[tuple[str, str]],
-    dict[str, str],
-]:
-    """Read-only tiered matching of LAN hosts to cloud camera records.
-
-    Tiers:
-    1. Direct transport_uid == cloud uid (strip-compared) tried first.
-    2. Per-host probe_hlp2p when transport_uid is missing.
-    3. Fallback read-only auth probe per remaining host over unclaimed records.
-
-    Efficiency guards for read-only matching:
-    - Dynamic claimed pruning: skips records already claimed by concurrent hosts
-      before every attempt (with collision-retry rounds retained).
-    - Dead-transport skip: caches unreachable (no-response) transports per host;
-      auth rejections never mark a transport unreachable.
-    - PPPP session reuse: opens at most one unauthenticated OkamSession per
-      (host, "") and sends per-candidate credentials via OkamClient._base(),
-      deferring eye4_authentication.cgi + get_params.cgi until get_status
-      returns result 0/ok (falling back to a dedicated session on result=-2).
-      HLP2P keeps per-candidate authenticated sessions.
-
-    Authentication is necessary but identity conflicts veto a match. Never calls enable_rtsp_onvif or set_*.
-    Optional `progress_cb(done, total)` is invoked as hosts resolve.
-    Returns (matched, unmatched_cloud_nicknames, unmatched_hosts, updated_uids).
-    """
-    ordered_hosts = sorted(set(hosts))
-    total_hosts = len(ordered_hosts)
-    resolved_hosts: set[str] = set()
-
-    def _report_progress(host: str | None = None) -> None:
-        if progress_cb is None:
-            return
-        if host is not None:
-            resolved_hosts.add(host)
-        progress_cb(min(len(resolved_hosts), total_hosts), total_hosts)
-
-    sem = asyncio.Semaphore(max(1, max_concurrency))
-    updated_uids = dict(hlp2p_uids)
-    tried_pairs: dict[str, set[tuple[str, str, str]]] = {}
-    dead_transports: dict[str, set[str]] = {}
-    hlp2p_fallback_probed: set[str] = set()
-    matched_by_host: dict[str, _StagedCloudCamera] = {}
-    claimed_uids: set[str] = set()
-
-    account = account_records if account_records is not None else candidates
-
-    def _staged_identity_status(
-        cam: CloudCameraRecord, tuid: str, hit: _StagedCloudCamera
-    ) -> str:
-        ids = hit.live_device_ids
-        if ids is None:
-            ids = (hit.live_vuid,) if hit.live_vuid else ()
-        status_vars: dict[str, str] = {}
-        if ids:
-            status_vars["realdeviceid"] = ids[0]
-            if len(ids) > 1:
-                status_vars["deviceid"] = ids[1]
-        hit.verified_transport = bool(tuid) and _record_matches_transport_uid(cam, tuid)
-        return _assess_cloud_match_identity(cam, tuid, status_vars, account)
-
-    async def _try_hlp2p_candidates(
-        host: str, tuid: str, pool: list[CloudCameraRecord]
-    ) -> _StagedCloudCamera | None:
-        dead = dead_transports.setdefault(host, set())
-        if tuid in dead:
-            return None
-        tried = tried_pairs.setdefault(host, set())
-        for cam in pool:
-            cuid = cam.uid.strip()
-            key = (cuid, cam.user_id, tuid)
-            if tuid in dead:
-                break
-            if cuid in claimed_uids or key in tried:
-                continue
-            try:
-                hit = await hass.async_add_executor_job(
-                    _try_cloud_candidate_readonly_or_raise, host, cam, tuid, "", account
-                )
-            except (OkamError, OSError) as err:
-                if _is_transport_unreachable_error(err):
-                    dead.add(tuid)
-                    break
-                tried.add(key)
-                continue
-            if hit is not None:
-                if _staged_identity_status(cam, tuid, hit) == "conflict":
-                    tried.add(key)
-                    continue
-                if hit.cloud_uid in claimed_uids:
-                    tried.add(key)
-                    continue
-                return hit
-            tried.add(key)
-        return None
-
-    async def _try_pppp_candidates(
-        host: str, pool: list[CloudCameraRecord]
-    ) -> _StagedCloudCamera | None:
-        dead = dead_transports.setdefault(host, set())
-        if "" in dead:
-            return None
-        tried = tried_pairs.setdefault(host, set())
-        host_p2p_key = (ppp_keys or {}).get(host, "")
-        initial_p2p_key = host_p2p_key or next(
-            (c.p2p_key for c in pool if c.p2p_key), ""
-        )
-        session: OkamSession | None = None
-        use_dedicated = False
-
-        async def _close_session() -> None:
-            nonlocal session
-            if session is not None:
-                closing = session
-                session = None
-                try:
-                    await hass.async_add_executor_job(
-                        closing.__exit__, None, None, None
-                    )
-                except Exception:  # noqa: BLE001 - best-effort socket close
-                    pass
-
-        try:
-            for cam in pool:
-                cuid = cam.uid.strip()
-                key = (cuid, cam.user_id, "")
-                if "" in dead:
-                    break
-                if cuid in claimed_uids or key in tried:
-                    continue
-                if use_dedicated:
-                    try:
-                        hit = await hass.async_add_executor_job(
-                            _try_cloud_candidate_readonly_or_raise,
-                            host, cam, "", host_p2p_key, account,
-                        )
-                    except (OkamError, OSError) as err:
-                        if _is_transport_unreachable_error(err):
-                            dead.add("")
-                            break
-                        tried.add(key)
-                        continue
-                else:
-                    if session is None:
-                        try:
-                            if initial_p2p_key and initial_p2p_key != DEFAULT_P2P_KEY:
-                                session = await hass.async_add_executor_job(
-                                    _open_cloud_probe_session,
-                                    host,
-                                    "",
-                                    initial_p2p_key,
-                                )
-                            else:
-                                session = await hass.async_add_executor_job(
-                                    _open_cloud_probe_session, host, ""
-                                )
-                        except (OkamError, OSError) as err:
-                            if _is_transport_unreachable_error(err):
-                                dead.add("")
-                                break
-                            tried.add(key)
-                            continue
-                    # Re-check claimed_uids after the session-open await.
-                    if cuid in claimed_uids:
-                        continue
-                    try:
-                        hit = await hass.async_add_executor_job(
-                            _probe_cloud_candidate_on_session, host, cam, "", session, account
-                        )
-                    except (OkamError, OSError) as err:
-                        if _is_eye4_auth_required_error(err):
-                            # Close unauthenticated session first so we never hold
-                            # two simultaneous P2P slots on the same camera, and
-                            # keep using dedicated authenticated sessions for this host.
-                            await _close_session()
-                            use_dedicated = True
-                            try:
-                                hit = await hass.async_add_executor_job(
-                                    _try_cloud_candidate_readonly_or_raise,
-                                    host, cam, "", host_p2p_key, account,
-                                )
-                            except (OkamError, OSError) as fallback_err:
-                                if _is_transport_unreachable_error(fallback_err):
-                                    dead.add("")
-                                    break
-                                tried.add(key)
-                                continue
-                        elif _is_auth_rejection(err):
-                            tried.add(key)
-                            continue
-                        elif _is_transport_unreachable_error(err):
-                            await _close_session()
-                            dead.add("")
-                            break
-                        else:
-                            # Mid-session drop/timeout (e.g. camera closed the reused
-                            # session after failed auth attempts or UDP packet loss):
-                            # reopen once and retry this candidate before giving up.
-                            await _close_session()
-                            try:
-                                if initial_p2p_key and initial_p2p_key != DEFAULT_P2P_KEY:
-                                    session = await hass.async_add_executor_job(
-                                        _open_cloud_probe_session,
-                                        host,
-                                        "",
-                                        initial_p2p_key,
-                                    )
-                                else:
-                                    session = await hass.async_add_executor_job(
-                                        _open_cloud_probe_session, host, ""
-                                    )
-                            except (OkamError, OSError) as reopen_err:
-                                if _is_transport_unreachable_error(reopen_err):
-                                    dead.add("")
-                                    break
-                                tried.add(key)
-                                continue
-                            if cuid in claimed_uids:
-                                continue
-                            try:
-                                hit = await hass.async_add_executor_job(
-                                    _probe_cloud_candidate_on_session,
-                                    host,
-                                    cam,
-                                    "",
-                                    session,
-                                    account,
-                                )
-                            except (OkamError, OSError) as retry_err:
-                                if _is_eye4_auth_required_error(retry_err):
-                                    await _close_session()
-                                    use_dedicated = True
-                                    try:
-                                        hit = await hass.async_add_executor_job(
-                                            _try_cloud_candidate_readonly_or_raise,
-                                            host, cam, "", host_p2p_key, account,
-                                        )
-                                    except (OkamError, OSError) as fb_err:
-                                        if _is_transport_unreachable_error(fb_err):
-                                            dead.add("")
-                                            break
-                                        tried.add(key)
-                                        continue
-                                else:
-                                    if not _is_auth_rejection(retry_err):
-                                        await _close_session()
-                                    if _is_transport_unreachable_error(retry_err):
-                                        dead.add("")
-                                        break
-                                    tried.add(key)
-                                    continue
-                if hit is not None:
-                    if _staged_identity_status(cam, "", hit) == "conflict":
-                        await _close_session()
-                        tried.add(key)
-                        continue
-                    if hit.cloud_uid in claimed_uids:
-                        # authenticate_eye4 may have bound this reused session to
-                        # the colliding candidate; reset before trying more records.
-                        await _close_session()
-                        tried.add(key)
-                        continue
-                    return hit
-                tried.add(key)
-            return None
-        finally:
-            await _close_session()
-
-    async def _pass1(host: str) -> tuple[str, str, _StagedCloudCamera | None]:
-        tuid = (updated_uids.get(host) or "").strip()
-        host_p2p_key = (ppp_keys or {}).get(host, "")
-        async with sem:
-            try:
-                if not tuid and not host_p2p_key:
-                    tuid = await hass.async_add_executor_job(_safe_probe_hlp2p, host, 1.5)
-                if tuid:
-                    direct = [
-                        c for c in candidates if _record_matches_transport_uid(c, tuid)
-                    ]
-                    hit = await _try_hlp2p_candidates(host, tuid, direct)
-                    if hit is not None:
-                        if hit.cloud_uid not in claimed_uids:
-                            claimed_uids.add(hit.cloud_uid)
-                            matched_by_host[host] = hit
-                            _report_progress(host)
-                            return host, tuid, hit
-                        return host, tuid, hit
-            except Exception as err:  # noqa: BLE001 - isolate crashing host
-                _LOGGER.debug("Cloud pass-1 match failed for %s: %s", host, err)
-                return host, tuid, None
-        return host, tuid, None
-
-    remaining_hosts: list[str] = []
-
-    if progress_cb is not None:
-        progress_cb(0, total_hosts)
-
-    if ordered_hosts and candidates:
-        p1_results = await asyncio.gather(*(_pass1(h) for h in ordered_hosts))
-        for host, tuid, hit in p1_results:
-            if tuid:
-                updated_uids[host] = tuid
-            if host in matched_by_host:
-                continue
-            if hit is not None and hit.cloud_uid not in claimed_uids:
-                claimed_uids.add(hit.cloud_uid)
-                matched_by_host[host] = hit
-            else:
-                remaining_hosts.append(host)
-
-        unclaimed = [c for c in candidates if c.uid.strip() not in claimed_uids]
-        while remaining_hosts and unclaimed:
-            round_unclaimed = list(unclaimed)
-
-            async def _pass2(
-                host: str, pool: list[CloudCameraRecord] = round_unclaimed
-            ) -> tuple[str, _StagedCloudCamera | None]:
-                tuid = (updated_uids.get(host) or "").strip()
-                ordered = _prioritize_cloud_candidates(pool, tuid)
-                async with sem:
-                    try:
-                        if tuid:
-                            hit = await _try_hlp2p_candidates(host, tuid, ordered)
-                            if hit is not None:
-                                if hit.cloud_uid not in claimed_uids:
-                                    claimed_uids.add(hit.cloud_uid)
-                                    matched_by_host[host] = hit
-                                _report_progress(host)
-                                return host, hit
-                        hit = await _try_pppp_candidates(host, ordered)
-                        if hit is not None:
-                            if hit.cloud_uid not in claimed_uids:
-                                claimed_uids.add(hit.cloud_uid)
-                                matched_by_host[host] = hit
-                            _report_progress(host)
-                            return host, hit
-                        # If pass 1 skipped HLP2P because ppp_keys had a latched
-                        # key (e.g., stale key after DHCP IP reuse), fall back to
-                        # unicast HLP2P once after PPPP fails.
-                        if (
-                            not tuid
-                            and (ppp_keys or {}).get(host)
-                            and host not in hlp2p_fallback_probed
-                        ):
-                            hlp2p_fallback_probed.add(host)
-                            fb_tuid = await hass.async_add_executor_job(
-                                _safe_probe_hlp2p, host, 1.5
-                            )
-                            if fb_tuid:
-                                updated_uids[host] = fb_tuid
-                                fb_ordered = _prioritize_cloud_candidates(
-                                    pool, fb_tuid
-                                )
-                                hit = await _try_hlp2p_candidates(
-                                    host, fb_tuid, fb_ordered
-                                )
-                                if hit is not None:
-                                    if hit.cloud_uid not in claimed_uids:
-                                        claimed_uids.add(hit.cloud_uid)
-                                        matched_by_host[host] = hit
-                                    _report_progress(host)
-                                    return host, hit
-                    except Exception as err:  # noqa: BLE001 - isolate crashing host
-                        _LOGGER.debug("Cloud pass-2 match failed for %s: %s", host, err)
-                        _report_progress(host)
-                        return host, None
-                _report_progress(host)
-                return host, None
-
-            p2_results = await asyncio.gather(*(_pass2(h) for h in remaining_hosts))
-            claimed_any = False
-            collided_hosts: list[str] = []
-            for host, hit in p2_results:
-                if host in matched_by_host:
-                    claimed_any = True
-                    continue
-                if hit is None:
-                    continue
-                if hit.cloud_uid not in claimed_uids:
-                    claimed_uids.add(hit.cloud_uid)
-                    matched_by_host[host] = hit
-                    claimed_any = True
-                else:
-                    collided_hosts.append(host)
-            if not claimed_any or not collided_hosts:
-                break
-            remaining_hosts = collided_hosts
-            unclaimed = [c for c in candidates if c.uid.strip() not in claimed_uids]
-
-    if progress_cb is not None:
-        progress_cb(total_hosts, total_hosts)
-
-    matched = [matched_by_host[h] for h in ordered_hosts if h in matched_by_host]
-    raw_fps = ppp_fingerprints or {}
-    unmatched_hosts: list[tuple[str, str]] = []
-    for h in ordered_hosts:
-        if h not in matched_by_host:
-            raw_tuid = (updated_uids.get(h) or "").strip()
-            if raw_tuid:
-                suffix = raw_tuid[-6:] if len(raw_tuid) > 6 else raw_tuid
-            else:
-                fp_tag = format_pppp_fingerprint_suffix(raw_fps.get(h) or "")
-                suffix = f"ppp:{fp_tag}" if fp_tag else ""
-            unmatched_hosts.append((h, suffix))
-    unmatched_cloud = _dedupe_unmatched_cloud_nicknames(candidates, claimed_uids)
-    return matched, unmatched_cloud, unmatched_hosts, updated_uids
 
 
 class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
@@ -4579,42 +3729,6 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         return self.async_show_form(step_id="local_motion", data_schema=schema)
 
 
-WIFI_REDISCOVERY_TIMEOUT_SECONDS = 90.0
-WIFI_REDISCOVERY_INITIAL_WAIT_SECONDS = 5.0
-WIFI_REDISCOVERY_RETRY_WAIT_SECONDS = 3.0
-WIFI_RECOVERY_TIMEOUT_SECONDS = 60.0
-WIFI_RECOVERY_SUBNET_DISCOVERY_TIMEOUT_SECONDS = 3.0
-
-
-def _entry_creds(
-    entry: config_entries.ConfigEntry, *, host_override: str | None = None
-) -> Credentials:
-    """Build Credentials for an existing config entry (owner or coexist)."""
-    is_coexist = not bool(entry.data.get(CONF_USER_ID))
-    owner_password = (
-        entry.options.get(CONF_RTSP_PASSWORD)
-        or entry.data.get(CONF_RTSP_PASSWORD)
-        or entry.data[CONF_OWNER_PASSWORD]
-        if is_coexist
-        else entry.data[CONF_OWNER_PASSWORD]
-    )
-    return Credentials(
-        host=host_override or entry.data[CONF_HOST],
-        owner_password=owner_password,
-        user_id=entry.data[CONF_USER_ID],
-        login_token=(
-            entry.options.get(CONF_LOGIN_TOKEN)
-            or entry.data.get(CONF_LOGIN_TOKEN, "")
-        ),
-        device_password=entry.data.get(
-            CONF_DEVICE_PASSWORD, DEFAULT_DEVICE_PASSWORD
-        ),
-        vuid=entry.data.get(CONF_VUID, ""),
-        transport_uid=entry.data.get(CONF_TRANSPORT_UID, ""),
-        p2p_key=normalize_p2p_key(entry.data.get(CONF_P2P_KEY)),
-    )
-
-
 def _can_change_wifi(entry: config_entries.ConfigEntry) -> bool:
     """True only for owner-mode cameras that report WiFi support."""
     if not bool(entry.data.get(CONF_USER_ID)):
@@ -4701,250 +3815,6 @@ def _verify_camera_host(creds: Credentials, host: str) -> bool:
     except (OkamError, OSError):
         return False
     return _status_matches_vuid(status, creds.vuid)
-
-
-def _is_plausible_camera_ipv4(host: str) -> bool:
-    """Return True if host is a valid unicast non-loopback IPv4 address."""
-    try:
-        addr = ipaddress.IPv4Address(host)
-    except ValueError:
-        return False
-    return not (
-        addr.is_unspecified
-        or addr.packed[0] == 0
-        or addr.is_loopback
-        or addr.is_link_local
-        or addr.is_multicast
-        or addr.is_reserved
-    )
-
-
-def _prioritize_candidates(
-    hosts: list[str], hlp2p_uids: dict[str, str], target_tuid: str
-) -> list[str]:
-    """Order candidate hosts with matching HLP2P transport UID first."""
-    if not target_tuid:
-        return hosts
-    matching = [h for h in hosts if hlp2p_uids.get(h) == target_tuid]
-    others = [h for h in hosts if hlp2p_uids.get(h) != target_tuid]
-    return matching + others
-
-
-_THREE_OCTET_RE = re.compile(r"^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.?$")
-
-
-def _normalize_declared_subnet(raw: str) -> str:
-    """Normalize a user-supplied subnet string to canonical IPv4 CIDR.
-
-    Accepts CIDRs up to /24, wildcard 'x.x.x.*', bare plausible IPv4 hosts
-    (normalized to /24), and three-octet prefixes ('x.x.x' or 'x.x.x.').
-    """
-    text = raw.strip()
-    if not text or not _validate_text_length(text, MAX_HOST_CHARS):
-        raise ValueError("invalid subnet")
-    if "/" not in text and not text.endswith(".*"):
-        match = _THREE_OCTET_RE.match(text)
-        if match:
-            text = f"{match.group(1)}.{match.group(2)}.{match.group(3)}.0/24"
-        else:
-            try:
-                addr = ipaddress.IPv4Address(text)
-            except ValueError as err:
-                raise ValueError("invalid subnet") from err
-            if not _is_plausible_camera_ipv4(str(addr)):
-                raise ValueError("invalid subnet")
-            text = f"{addr}/24"
-    net = parse_subnet_cidr(text)
-    if not _is_plausible_camera_ipv4(str(net.network_address)):
-        raise ValueError("invalid subnet")
-    return str(net)
-
-
-def _parse_wifi_recovery_target(raw: str) -> tuple[str, bool] | None:
-    """Parse a recovery target into (normalized_target, is_subnet), or None.
-
-    Accepts either a single plausible IPv4 address (checked directly first) or
-    an IPv4 subnet accepted by _normalize_declared_subnet (up to /24, including
-    'x.x.x.*', 'x.x.x', 'x.x.x.', and bare hosts when called via subnet paths).
-    """
-    text = raw.strip()
-    if not _validate_text_length(text, MAX_HOST_CHARS):
-        return None
-    try:
-        addr = ipaddress.IPv4Address(text)
-    except ValueError:
-        pass
-    else:
-        normalized = str(addr)
-        if not _is_plausible_camera_ipv4(normalized):
-            return None
-        return normalized, False
-    try:
-        net = _normalize_declared_subnet(text)
-    except ValueError:
-        return None
-    return net, True
-
-
-def _recover_camera_host(
-    creds: Credentials,
-    target: str,
-    *,
-    is_subnet: bool,
-    timeout: float = WIFI_RECOVERY_TIMEOUT_SECONDS,
-    cancel_event: threading.Event | None = None,
-    monotonic_fn=time.monotonic,
-) -> str | None:
-    """Verify a single IPv4 or scan a subnet to recover a camera after WiFi change.
-
-    Never returns an unverified or implausible IPv4 address.
-    """
-
-    def _cancelled() -> bool:
-        return cancel_event is not None and cancel_event.is_set()
-
-    if not is_subnet:
-        if _cancelled() or not _is_plausible_camera_ipv4(target):
-            return None
-        return target if _verify_camera_host(creds, target) else None
-
-    deadline = monotonic_fn() + timeout
-    if _cancelled() or monotonic_fn() >= deadline:
-        return None
-    sub_hosts, sub_hlp2p = _safe_discover_subnet(
-        target, timeout=WIFI_RECOVERY_SUBNET_DISCOVERY_TIMEOUT_SECONDS
-    )
-    if _cancelled() or monotonic_fn() >= deadline:
-        return None
-    ordered = _prioritize_candidates(sub_hosts, sub_hlp2p, creds.transport_uid)
-    for host in ordered:
-        if _cancelled() or monotonic_fn() >= deadline:
-            break
-        if not _is_plausible_camera_ipv4(host):
-            continue
-        if _verify_camera_host(creds, host):
-            return host
-    return None
-
-
-def _rediscover_after_wifi_change(
-    creds: Credentials,
-    *,
-    old_host: str,
-    timeout: float = WIFI_REDISCOVERY_TIMEOUT_SECONDS,
-    primary_subnet: str | None = None,
-    declared_subnet: str | None = None,
-    cancel_event: threading.Event | None = None,
-    sleep_fn=None,
-    monotonic_fn=time.monotonic,
-) -> str | None:
-    """Rediscover a camera after set_wifi and verify credentials + vuid.
-
-    Phases per pass (bounded by `timeout` seconds):
-      (a) Try old IP get_status.
-      (b) LAN broadcast discovery (PPPP + HLP2P).
-      (c) Unicast /24 scan of HA's primary subnet (if known).
-      (c2) Unicast /24 scan of user-declared target subnet (if given and distinct).
-    Never returns an unverified IP.
-    """
-    if sleep_fn is None:
-        sleep_fn = cancel_event.wait if cancel_event is not None else time.sleep
-
-    def _cancelled() -> bool:
-        return cancel_event is not None and cancel_event.is_set()
-
-    deadline = monotonic_fn() + timeout
-    if primary_subnet is None:
-        primary_subnet = local_primary_subnet()
-    if declared_subnet:
-        try:
-            declared_subnet = _normalize_declared_subnet(declared_subnet)
-        except ValueError:
-            declared_subnet = None
-
-    initial_wait = min(WIFI_REDISCOVERY_INITIAL_WAIT_SECONDS, max(0.0, deadline - monotonic_fn()))
-    if initial_wait > 0 and not _cancelled():
-        sleep_fn(initial_wait)
-
-    while monotonic_fn() < deadline and not _cancelled():
-        tried: set[str] = {old_host}
-
-        # (a) Old IP
-        if _verify_camera_host(creds, old_host):
-            return old_host
-
-        if monotonic_fn() >= deadline or _cancelled():
-            break
-
-        # (b) LAN broadcast discovery
-        pppp_hosts = _safe_discover(2.0)
-        if monotonic_fn() >= deadline or _cancelled():
-            break
-        hlp2p_uids = _safe_discover_hlp2p(1.5)
-        if monotonic_fn() >= deadline or _cancelled():
-            break
-        bcast_hosts = _prioritize_candidates(
-            sorted(set(pppp_hosts) | set(hlp2p_uids)),
-            hlp2p_uids,
-            creds.transport_uid,
-        )
-        for host in bcast_hosts:
-            if monotonic_fn() >= deadline or _cancelled():
-                break
-            if host in tried:
-                continue
-            tried.add(host)
-            if not _is_plausible_camera_ipv4(host):
-                continue
-            if _verify_camera_host(creds, host):
-                return host
-
-        if monotonic_fn() >= deadline or _cancelled():
-            break
-
-        # (c) Unicast /24 scan of HA primary subnet
-        if primary_subnet:
-            sub_hosts, sub_hlp2p = _safe_discover_subnet(primary_subnet, timeout=1.5)
-            ordered_sub = _prioritize_candidates(
-                sub_hosts, sub_hlp2p, creds.transport_uid
-            )
-            for host in ordered_sub:
-                if monotonic_fn() >= deadline or _cancelled():
-                    break
-                if host in tried:
-                    continue
-                tried.add(host)
-                if not _is_plausible_camera_ipv4(host):
-                    continue
-                if _verify_camera_host(creds, host):
-                    return host
-
-        if monotonic_fn() >= deadline or _cancelled():
-            break
-
-        # (c2) Unicast /24 scan of user-declared target subnet
-        if declared_subnet and declared_subnet != primary_subnet:
-            dec_hosts, dec_hlp2p = _safe_discover_subnet(declared_subnet, timeout=1.5)
-            ordered_dec = _prioritize_candidates(
-                dec_hosts, dec_hlp2p, creds.transport_uid
-            )
-            for host in ordered_dec:
-                if monotonic_fn() >= deadline or _cancelled():
-                    break
-                if host in tried:
-                    continue
-                tried.add(host)
-                if not _is_plausible_camera_ipv4(host):
-                    continue
-                if _verify_camera_host(creds, host):
-                    return host
-
-        remaining = deadline - monotonic_fn()
-        if remaining <= 0 or _cancelled():
-            break
-        sleep_fn(min(WIFI_REDISCOVERY_RETRY_WAIT_SECONDS, remaining))
-
-    return None
 
 
 class OkamOptionsFlow(config_entries.OptionsFlow):
@@ -5441,21 +4311,9 @@ class OkamOptionsFlow(config_entries.OptionsFlow):
         cancel_event = threading.Event()
         self._wifi_cancel_event = cancel_event
         try:
-            send_status = await self.hass.async_add_executor_job(
-                _send_set_wifi_once, creds, ssid, psk, authtype
-            )
-            if send_status == "rejected":
-                self._wifi_result = "rejected"
-                return
-
-            new_host = await self.hass.async_add_executor_job(
-                lambda: _rediscover_after_wifi_change(
-                    creds,
-                    old_host=old_host,
-                    timeout=WIFI_REDISCOVERY_TIMEOUT_SECONDS,
-                    declared_subnet=declared_subnet,
-                    cancel_event=cancel_event,
-                )
+            result, new_host = await wifi_migration.async_apply_wifi(
+                self.hass, creds, ssid, psk, authtype, declared_subnet, cancel_event,
+                send_once=_send_set_wifi_once, rediscover=_rediscover_after_wifi_change,
             )
         except asyncio.CancelledError:
             cancel_event.set()
@@ -5464,8 +4322,8 @@ class OkamOptionsFlow(config_entries.OptionsFlow):
         finally:
             if self._wifi_cancel_event is cancel_event:
                 self._wifi_cancel_event = None
-        if not new_host or not _is_plausible_camera_ipv4(new_host):
-            self._wifi_result = "timeout"
+        if new_host is None:
+            self._wifi_result = result
             return
         self._apply_verified_wifi_host(new_host, old_host)
 

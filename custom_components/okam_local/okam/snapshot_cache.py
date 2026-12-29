@@ -12,6 +12,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from enum import StrEnum
+from functools import wraps
 
 from .event_parser import is_jpeg_magic
 from .placeholders import (
@@ -25,6 +26,7 @@ MAX_TTL_SECONDS = 30.0
 DEFAULT_GRACE_SECONDS = 300.0  # 5 minutes stale-on-error window
 DEFAULT_MAX_TOTAL_BYTES = 16 * 1024 * 1024  # 16 MiB cap
 DEFAULT_GLOBAL_MAX_CONCURRENT_GRABS = 2
+DEFAULT_GLOBAL_MAX_TOTAL_BYTES = 96 * 1024 * 1024  # 96 MiB across cameras
 
 _JPEG_SOF_MARKERS = frozenset(
     {
@@ -197,12 +199,18 @@ class GlobalSnapshotBudget:
     """Process-wide concurrency bound and aggregate stats across cache instances."""
 
     def __init__(
-        self, max_concurrent_grabs: int = DEFAULT_GLOBAL_MAX_CONCURRENT_GRABS
+        self, max_concurrent_grabs: int = DEFAULT_GLOBAL_MAX_CONCURRENT_GRABS,
+        *, max_total_bytes: int = DEFAULT_GLOBAL_MAX_TOTAL_BYTES,
     ) -> None:
         if max_concurrent_grabs <= 0:
             raise ValueError("max_concurrent_grabs must be positive")
         self.max_concurrent_grabs = int(max_concurrent_grabs)
-        self._lock = threading.Lock()
+        if max_total_bytes <= 0:
+            raise ValueError("max_total_bytes must be positive")
+        self.max_total_bytes = max_total_bytes
+        self.evictions = 0
+        self._sequence = 0
+        self._lock = threading.RLock()
         self._sems: weakref.WeakKeyDictionary[
             asyncio.AbstractEventLoop, asyncio.Semaphore
         ] = weakref.WeakKeyDictionary()
@@ -218,6 +226,21 @@ class GlobalSnapshotBudget:
     def register_cache(self, cache: SnapshotCache) -> None:
         with self._lock:
             self._caches.add(cache)
+
+    def _make_room(self, size: int) -> None:
+        """Called under the shared lock. Only each local LRU can be oldest."""
+        caches = list(self._caches)
+        total = sum(c._total_bytes for c in caches)
+        while total + size > self.max_total_bytes:
+            victim = min(
+                (c for c in caches if c._entries),
+                key=lambda c: c._access[next(iter(c._entries))],
+            )
+            removed = victim._remove_entry(next(iter(victim._entries)))
+            total -= removed.byte_size
+            victim.stats.evictions += 1
+            victim._sync_stats_sizes()
+            self.evictions += 1
 
     def _get_semaphore(self) -> asyncio.Semaphore:
         loop = asyncio.get_running_loop()
@@ -277,6 +300,8 @@ class GlobalSnapshotBudget:
                 "global_grabs_succeeded": self.grabs_succeeded,
                 "global_grabs_failed": self.grabs_failed,
                 "global_total_bytes": global_total_bytes,
+                "global_max_total_bytes": self.max_total_bytes,
+                "global_evictions": self.evictions,
                 "global_entry_count": global_entry_count,
             }
 
@@ -294,6 +319,16 @@ class _InFlightGrab:
         self, task: asyncio.Task[tuple[SnapshotEntry | None, str | None]]
     ) -> None:
         self.task = task
+
+
+def _locked(method):
+    """Serialize cache access across event loops, never across an await."""
+    @wraps(method)
+    def wrapped(self, *args, **kwargs):
+        with self._budget._lock:
+            return method(self, *args, **kwargs)
+
+    return wrapped
 
 
 class SnapshotCache:
@@ -332,6 +367,7 @@ class SnapshotCache:
         self._clock = clock
 
         self._entries: OrderedDict[str, SnapshotEntry] = OrderedDict()
+        self._access: dict[str, int] = {}
         self._total_bytes = 0
         self._in_flight: dict[str, _InFlightGrab] = {}
         self._clear_generation = 0
@@ -341,6 +377,11 @@ class SnapshotCache:
         self._budget.register_cache(self)
         self.stats = CacheStats(_aggregate_provider=self._budget.stats_dict)
 
+    def _touch(self, camera_id: str) -> None:
+        self._entries.move_to_end(camera_id)
+        self._budget._sequence += 1
+        self._access[camera_id] = self._budget._sequence
+
     def _sync_stats_sizes(self) -> None:
         self.stats.total_bytes = self._total_bytes
         self.stats.entry_count = len(self._entries)
@@ -348,6 +389,7 @@ class SnapshotCache:
     def _remove_entry(self, camera_id: str) -> SnapshotEntry | None:
         removed = self._entries.pop(camera_id, None)
         if removed is not None:
+            del self._access[camera_id]
             self._total_bytes -= removed.byte_size
         return removed
 
@@ -360,10 +402,90 @@ class SnapshotCache:
             if oldest_key == protect_id and len(self._entries) == 1:
                 break
             if oldest_key == protect_id:
-                self._entries.move_to_end(oldest_key)
+                self._touch(oldest_key)
                 continue
             self._remove_entry(oldest_key)
             self.stats.evictions += 1
+
+    def _build_entry(
+        self,
+        camera_id: str,
+        data: bytes,
+        *,
+        content_type: str,
+        source: str,
+        width: int | None,
+        height: int | None,
+        fetched_at: float | None,
+    ) -> SnapshotEntry:
+        if width is None or height is None:
+            dims = (
+                parse_jpeg_dimensions(data) if content_type == "image/jpeg" else None
+            )
+            if dims is not None:
+                width, height = dims
+        timestamp = self._clock() if fetched_at is None else float(fetched_at)
+        return SnapshotEntry(
+            camera_id=camera_id,
+            data=bytes(data),
+            fetched_at=timestamp,
+            content_type=content_type,
+            width=width,
+            height=height,
+            source=source,
+        )
+
+    @_locked
+    def _put_entry(
+        self,
+        camera_id: str,
+        data: bytes,
+        *,
+        content_type: str = "image/jpeg",
+        source: str = "p2p_live",
+        width: int | None = None,
+        height: int | None = None,
+        fetched_at: float | None = None,
+        require_jpeg: bool = True,
+        allow_uncached_oversize: bool = False,
+    ) -> SnapshotEntry | None:
+        if not data:
+            return None
+        if require_jpeg and content_type == "image/jpeg" and not is_jpeg_magic(data):
+            return None
+        size = len(data)
+        effective_cap = min(self.max_entry_bytes, self._budget.max_total_bytes)
+        if size > effective_cap:
+            self.stats.oversized_rejected += 1
+            if allow_uncached_oversize:
+                return self._build_entry(
+                    camera_id,
+                    data,
+                    content_type=content_type,
+                    source=source,
+                    width=width,
+                    height=height,
+                    fetched_at=fetched_at,
+                )
+            return None
+
+        entry = self._build_entry(
+            camera_id,
+            data,
+            content_type=content_type,
+            source=source,
+            width=width,
+            height=height,
+            fetched_at=fetched_at,
+        )
+        self._remove_entry(camera_id)
+        self._evict_for(entry.byte_size)
+        self._budget._make_room(size)
+        self._entries[camera_id] = entry
+        self._touch(camera_id)
+        self._total_bytes += entry.byte_size
+        self._sync_stats_sizes()
+        return entry
 
     def put(
         self,
@@ -378,51 +500,33 @@ class SnapshotCache:
         require_jpeg: bool = True,
     ) -> SnapshotEntry | None:
         """Store a valid snapshot entry, evicting LRU entries as needed."""
-        if not data:
-            return None
-        if require_jpeg and content_type == "image/jpeg" and not is_jpeg_magic(data):
-            return None
-        size = len(data)
-        if size > self.max_entry_bytes:
-            self.stats.oversized_rejected += 1
-            return None
-
-        if width is None or height is None:
-            dims = (
-                parse_jpeg_dimensions(data) if content_type == "image/jpeg" else None
-            )
-            if dims is not None:
-                width, height = dims
-
-        timestamp = self._clock() if fetched_at is None else float(fetched_at)
-        entry = SnapshotEntry(
-            camera_id=camera_id,
-            data=bytes(data),
-            fetched_at=timestamp,
+        return self._put_entry(
+            camera_id,
+            data,
             content_type=content_type,
+            source=source,
             width=width,
             height=height,
-            source=source,
+            fetched_at=fetched_at,
+            require_jpeg=require_jpeg,
+            allow_uncached_oversize=False,
         )
-        self._remove_entry(camera_id)
-        self._evict_for(entry.byte_size)
-        self._entries[camera_id] = entry
-        self._entries.move_to_end(camera_id)
-        self._total_bytes += entry.byte_size
-        self._sync_stats_sizes()
-        return entry
 
+    @_locked
     def invalidate(self, camera_id: str) -> bool:
         removed = self._remove_entry(camera_id)
         self._sync_stats_sizes()
         return removed is not None
 
+    @_locked
     def clear(self) -> None:
         self._clear_generation += 1
         self._entries.clear()
+        self._access.clear()
         self._total_bytes = 0
         self._sync_stats_sizes()
 
+    @_locked
     def evict_expired(self) -> int:
         """Drop entries older than `grace_seconds`."""
         now = self._clock()
@@ -437,9 +541,14 @@ class SnapshotCache:
         self._sync_stats_sizes()
         return len(stale_ids)
 
+    @_locked
     def get_entry(self, camera_id: str) -> SnapshotEntry | None:
-        return self._entries.get(camera_id)
+        entry = self._entries.get(camera_id)
+        if entry is not None:
+            self._touch(camera_id)
+        return entry
 
+    @_locked
     def get_cached(self, camera_id: str, *, allow_stale: bool = True) -> SnapshotResult:
         """Inspect cache without invoking any grabber or wake."""
         entry = self._entries.get(camera_id)
@@ -447,7 +556,7 @@ class SnapshotCache:
             return SnapshotResult(data=None, content_type=None, source="none")
         age = max(0.0, self._clock() - entry.fetched_at)
         if age < self.ttl_seconds:
-            self._entries.move_to_end(camera_id)
+            self._touch(camera_id)
             self.stats.hits += 1
             return SnapshotResult(
                 data=entry.data,
@@ -459,7 +568,7 @@ class SnapshotCache:
                 height=entry.height,
             )
         if allow_stale and age <= self.grace_seconds:
-            self._entries.move_to_end(camera_id)
+            self._touch(camera_id)
             self.stats.stale_hits += 1
             return SnapshotResult(
                 data=entry.data,
@@ -474,12 +583,13 @@ class SnapshotCache:
             data=None, content_type=None, source="none", age_seconds=age
         )
 
+    @_locked
     def _stale_fallback(self, camera_id: str, error: str | None) -> SnapshotResult:
         entry = self._entries.get(camera_id)
         if entry is not None:
             age = max(0.0, self._clock() - entry.fetched_at)
             if age <= self.grace_seconds:
-                self._entries.move_to_end(camera_id)
+                self._touch(camera_id)
                 self.stats.stale_hits += 1
                 return SnapshotResult(
                     data=entry.data,
@@ -505,21 +615,9 @@ class SnapshotCache:
         height: int | None = None,
     ) -> SnapshotResult:
         """Return fresh cache hit, coalesce concurrent grabs, or fall back to stale."""
-        cached = self._entries.get(camera_id)
-        if cached is not None:
-            age = max(0.0, self._clock() - cached.fetched_at)
-            if age < self.ttl_seconds:
-                self._entries.move_to_end(camera_id)
-                self.stats.hits += 1
-                return SnapshotResult(
-                    data=cached.data,
-                    content_type=cached.content_type,
-                    source="cache_fresh",
-                    stale=False,
-                    age_seconds=age,
-                    width=cached.width,
-                    height=cached.height,
-                )
+        cached = self.get_cached(camera_id, allow_stale=False)
+        if cached.data is not None:
+            return cached
 
         if not allow_grab or grabber is None:
             return self._stale_fallback(camera_id, error=None)
@@ -548,7 +646,7 @@ class SnapshotCache:
                             self.stats.grabs_failed += 1
                             self._budget.record_result(succeeded=False)
                             return None, "invalid jpeg magic"
-                        entry = self.put(
+                        entry = self._put_entry(
                             camera_id,
                             raw,
                             content_type="image/jpeg",
@@ -556,6 +654,7 @@ class SnapshotCache:
                             width=width,
                             height=height,
                             require_jpeg=require_jpeg,
+                            allow_uncached_oversize=True,
                         )
                         if entry is None:
                             self.stats.grabs_failed += 1

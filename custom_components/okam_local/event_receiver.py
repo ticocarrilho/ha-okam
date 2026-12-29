@@ -69,6 +69,7 @@ def resolve_source_ip(target_host: str) -> str:
     """Determine HA's LAN source IP used to reach `target_host` (no packets sent)."""
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
+        sock.settimeout(0.5)
         sock.connect((target_host, 80))
         return sock.getsockname()[0]
     finally:

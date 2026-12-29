@@ -83,8 +83,9 @@ class _FakeHttpResp:
         self.status = status
         self._raw = json.dumps(body).encode("utf-8")
 
-    def read(self, _n: int = -1) -> bytes:
-        return self._raw
+    def read1(self, n: int) -> bytes:
+        chunk, self._raw = self._raw[:n], self._raw[n:]
+        return chunk
 
     def __enter__(self):
         return self

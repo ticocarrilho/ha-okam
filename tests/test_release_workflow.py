@@ -270,3 +270,36 @@ def test_reference_continuations_and_comment_prefix():
             VALID_NOTES.replace("## How to enable", "<!--x-->## How to enable"),
         ):
             assert run_validator(notes.replace("\n", newline)).returncode
+
+
+def test_hidden_heading_boundary_and_reference_blocks():
+    for newline in ("\n", "\r\n"):
+        for notes in (
+            VALID_NOTES.replace("What's new", "What's<!-- -->new"),
+            VALID_NOTES.replace("- A fix.", "[x\ny]: /a"),
+            VALID_NOTES.replace("- A fix.", '[x]: /a\n  "escaped \\" quote"'),
+            VALID_NOTES.replace("- A fix.", r"[x]: /a (a \(b\))"),
+            VALID_NOTES.replace("- A fix.", "<!-->"),
+            VALID_NOTES.replace("- A fix.", "<!--->"),
+            VALID_NOTES.replace("- A fix.", "   <!-- only comment -->   "),
+            VALID_NOTES.replace("- A fix.", "<!-- a --> <!-- b -->"),
+            VALID_NOTES.replace("- A fix.", "### <!-- comment only heading -->"),
+        ):
+            assert run_validator(notes.replace("\n", newline)).returncode != 0
+
+
+def test_valid_comments_code_spans_and_non_reference_text():
+    for newline in ("\n", "\r\n"):
+        for notes in (
+            VALID_NOTES.replace("## Fixes", "## Fixes <!-- note -->"),
+            VALID_NOTES.replace("- A fix.", "- Use `<!--` marker in code."),
+            VALID_NOTES.replace("- A fix.", r"- Escape \<!-- literal marker."),
+            VALID_NOTES.replace("- A fix.", "```html\n<!-- visible example -->\n```"),
+            VALID_NOTES.replace("- A fix.", "[x\n\ny]: /a"),
+            VALID_NOTES.replace("- A fix.", '[x]: /a\n"line 1\n\nline 2"'),
+            VALID_NOTES.replace("- A fix.", "[x]: /a (a (b))"),
+            VALID_NOTES.replace("- A fix.", "[x]: /a (a (b)"),
+            VALID_NOTES.replace("- A fix.", "<!--\n```\n-->\n- Real fix."),
+        ):
+            res = run_validator(notes.replace("\n", newline))
+            assert res.returncode == 0, res.stderr

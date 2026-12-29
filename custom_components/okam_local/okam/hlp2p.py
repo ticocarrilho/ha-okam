@@ -309,7 +309,8 @@ class Hlp2pSession:
 
         # Drain any stale frames before issuing the new request
         self.sock.settimeout(0.01)
-        while True:
+        drain_deadline = time.monotonic() + 0.1
+        while time.monotonic() < drain_deadline:
             try:
                 self.sock.recvfrom(65535)
             except TimeoutError:

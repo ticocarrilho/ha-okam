@@ -29,17 +29,116 @@ def _tracked_text(path: Path) -> str | None:
     ):
         if raw.startswith(markers):
             return raw.decode(encoding, errors="replace")
-    sample = raw[:4096]
-    for width in (4, 2):
-        if not sample or len(raw) % width:
+    if not raw:
+        return ""
+
+    def windows(data):
+        length = len(data)
+        size = min(128, length)
+        if length <= size:
+            yield data
+            return
+        max_windows = 16
+        max_start = length - size
+        step = max(size // 2, max_start // (max_windows - 1))
+        starts = list(range(0, max_start, step))
+        if not starts or starts[-1] != max_start:
+            starts.append(max_start)
+        for start in starts:
+            yield data[start : start + size]
+
+    def _is_common_script(ch: str) -> bool:
+        cp = ord(ch)
+        return (
+            cp <= 0x024F
+            or 0x3000 <= cp <= 0x30FF
+            or 0x4E00 <= cp <= 0x9FFF
+            or 0xAC00 <= cp <= 0xD7AF
+            or 0xFF00 <= cp <= 0xFFEF
+        )
+
+    def _has_control_noise(data: bytes, *, run_len: int) -> bool:
+        if re.search(rf"[\x00-\x08\x0e-\x1f]{{{run_len},}}".encode(), data):
+            return True
+        return any(
+            sum(0 < b < 9 or 13 < b < 32 for b in part) > len(part) * 0.5
+            for part in windows(data)
+        )
+
+    # Check UTF-8 first with full control-byte guards so binary prefixes or
+    # interior binary blocks are rejected rather than returned early.
+    try:
+        utf8_decoded = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        utf8_decoded = None
+    if utf8_decoded is not None and "\0" not in utf8_decoded:
+        utf8_ratios = [
+            sum(c.isprintable() or c in "\t\r\n" for c in part) / len(part)
+            for part in windows(utf8_decoded)
+        ]
+        if min(utf8_ratios) >= 0.95 and not _has_control_noise(raw, run_len=4):
+            return utf8_decoded
+
+    # Short or ASCII-dominant single-byte Latin-1 text (no NUL bytes, all bytes
+    # printable Latin-1) must not be misdecoded as BOM-less UTF-16 mojibake.
+    if (
+        b"\0" not in raw
+        and all(b in (9, 10, 13) or 32 <= b <= 126 or b >= 160 for b in raw)
+        and sum(b in (9, 10, 13) or 32 <= b <= 126 for b in raw) >= len(raw) * 0.5
+    ):
+        return raw.decode("latin-1")
+
+    if _has_control_noise(raw, run_len=6):
+        return None
+
+    wide_encodings = ("utf-32-le", "utf-32-be", "utf-16-le", "utf-16-be")
+    candidates = []
+    for priority, encoding in enumerate(wide_encodings):
+        try:
+            decoded = raw.decode(encoding)
+        except UnicodeDecodeError:
             continue
-        for endian, offset in (("le", width - 1), ("be", 0)):
-            high = sample[offset::width]
-            if high.count(0) > len(high) * 0.7:
-                decoded = raw.decode(f"utf-{width * 8}-{endian}", errors="replace")
-                if "\0" not in decoded and "�" not in decoded:
-                    return decoded
-    return None if b"\0" in raw else raw.decode(errors="replace")
+        if "\0" in decoded:
+            continue
+        ratios = [
+            sum(c.isprintable() or c in "\t\r\n" for c in part) / len(part)
+            for part in windows(decoded)
+        ]
+        if min(ratios) < 0.95:
+            continue
+        ascii_count = sum(c.isascii() for c in decoded)
+        script_count = sum(_is_common_script(c) for c in decoded)
+        # Prefer higher printability, more ASCII, more common-script chars, then
+        # deterministic encoding order (never lexicographical string comparison).
+        candidates.append(
+            (sum(ratios), ascii_count, script_count, -priority, decoded)
+        )
+    return max(candidates, key=lambda item: item[:4], default=(0, 0, 0, 0, None))[4]
+
+
+def test_wide_text_windows(tmp_path):
+    path = tmp_path / "sample"
+    for encoding in ("utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be"):
+        for value in ("漢" * 2200 + "marker", "marker 漢字 " * 500):
+            path.write_bytes(value.encode(encoding))
+            assert _tracked_text(path) == value
+    # BOM-less UTF-16LE CJK-heavy text without ASCII must decode as LE, not BE.
+    cjk_le = "你好世界" * 100
+    path.write_bytes(cjk_le.encode("utf-16-le"))
+    assert _tracked_text(path) == cjk_le
+    # Binary prefixes and interior binary blocks must be rejected on UTF-8 and wide paths.
+    for sample in (
+        bytes(range(1, 32)) * 32 + "marker".encode("utf-16-le"),
+        bytes(range(8)) + "marker".encode("utf-16-le"),
+        b"\x01\x02\x03\x04\x05\x06" + b"A" * 500,
+        b"A" * 300 + bytes(range(1, 32)) * 4 + b"A" * 1000,
+    ):
+        path.write_bytes(sample)
+        assert _tracked_text(path) is None
+    # Short Latin-1 text must not turn into UTF-16 mojibake.
+    for latin_text in ("résumé", "café au lait", "éa"):
+        path.write_bytes(latin_text.encode("latin-1"))
+        assert _tracked_text(path) == latin_text
 
 
 def test_tracked_text_encodings_and_links(tmp_path):

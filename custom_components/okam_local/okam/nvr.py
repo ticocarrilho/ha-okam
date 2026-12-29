@@ -13,6 +13,7 @@ import hashlib
 import json
 import socket
 import struct
+import time
 import zlib
 from dataclasses import dataclass
 
@@ -85,9 +86,14 @@ def build_frame(cmd: int, body: bytes, key: bytes, ssrc: int = 0) -> bytes:
     return hdr16 + struct.pack("<I", crc) + enc
 
 
-def _recv_exact(sock: socket.socket, n: int) -> bytes:
+def _recv_exact(sock: socket.socket, n: int, deadline: float | None) -> bytes:
     buf = bytearray()
     while len(buf) < n:
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("NVR frame deadline expired")
+            sock.settimeout(remaining)
         chunk = sock.recv(n - len(buf))
         if not chunk:
             raise NvrError("NVR connection closed unexpectedly")
@@ -95,9 +101,9 @@ def _recv_exact(sock: socket.socket, n: int) -> bytes:
     return bytes(buf)
 
 
-def read_frame(sock: socket.socket) -> tuple[int, int, bytes]:
+def read_frame(sock: socket.socket, *, deadline: float | None = None) -> tuple[int, int, bytes]:
     """Read and validate one TCP 9001 frame; returns (cmd, ssrc, encrypted_body)."""
-    hdr = _recv_exact(sock, 20)
+    hdr = _recv_exact(sock, 20, deadline)
     magic, cmd, plen, ssrc, crc = struct.unpack("<IIIII", hdr)
     if magic != NVR_MAGIC:
         raise NvrError(f"Bad NVR magic: 0x{magic:08x}")
@@ -105,8 +111,15 @@ def read_frame(sock: socket.socket) -> tuple[int, int, bytes]:
         raise NvrError("NVR header CRC mismatch")
     if plen + 20 >= NVR_MAX_PACKET:
         raise NvrError(f"Invalid NVR payload length: {plen}")
-    body = _recv_exact(sock, plen) if plen else b""
+    body = _recv_exact(sock, plen, deadline) if plen else b""
     return cmd, ssrc, body
+
+
+def _remaining_timeout(deadline: float) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("NVR operation deadline expired")
+    return remaining
 
 
 class OkamNvrClient:
@@ -119,11 +132,14 @@ class OkamNvrClient:
 
     def _run(self, cmd: int, payload: dict | None = None) -> tuple[int, bytes]:
         try:
-            with socket.create_connection((self.host, self.port), timeout=self.timeout) as sock:
-                sock.settimeout(self.timeout)
+            deadline = time.monotonic() + self.timeout
+            with socket.create_connection(
+                (self.host, self.port), timeout=_remaining_timeout(deadline)
+            ) as sock:
+                sock.settimeout(_remaining_timeout(deadline))
                 login_body = b'{"key":0,"user":"admin","passwd":"123456"}'
                 sock.sendall(build_frame(CMD_LOGIN, login_body, NVR_LOGIN_KEY))
-                _, login_ssrc, login_enc = read_frame(sock)
+                _, login_ssrc, login_enc = read_frame(sock, deadline=deadline)
                 if login_ssrc != 0:
                     raise NvrError(f"NVR login rejected (ssrc={login_ssrc})")
                 login_json = json.loads(xor_crypt(login_enc, NVR_LOGIN_KEY).decode("utf-8"))
@@ -134,8 +150,9 @@ class OkamNvrClient:
                     if payload is not None
                     else b""
                 )
+                sock.settimeout(_remaining_timeout(deadline))
                 sock.sendall(build_frame(cmd, body, session_key))
-                _, resp_ssrc, resp_enc = read_frame(sock)
+                _, resp_ssrc, resp_enc = read_frame(sock, deadline=deadline)
                 return resp_ssrc, xor_crypt(resp_enc, session_key)
         except (OSError, ValueError, KeyError) as err:
             raise NvrError(f"NVR {self.host}:{self.port} failed: {err}") from err

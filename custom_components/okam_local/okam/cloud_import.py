@@ -554,6 +554,19 @@ def _extract_password_candidates(item: dict, userid: str) -> tuple[str, ...]:
     return tuple(candidates)
 
 
+def _set_response_timeout(resp: object, remaining: float) -> None:
+    """Shrink the underlying HTTPResponse socket timeout to remaining seconds."""
+    fp = getattr(resp, "fp", None)
+    raw_fp = getattr(fp, "raw", None)
+    sock = (
+        getattr(raw_fp, "_sock", None)
+        or getattr(fp, "_sock", None)
+        or getattr(resp, "_sock", None)
+    )
+    if sock is not None and hasattr(sock, "settimeout"):
+        sock.settimeout(remaining)
+
+
 def _http_json(
     url: str,
     *,
@@ -569,8 +582,28 @@ def _http_json(
         headers["Content-Type"] = content_type or "application/x-www-form-urlencoded"
     req = urllib.request.Request(url, data=data, headers=headers)
     try:
+        if timeout <= 0:
+            raise TimeoutError("Cloud response deadline expired")
+        # Share one outer deadline across connect, headers, and body reads,
+        # shrinking the socket timeout before each read so trickling responses
+        # cannot exceed the overall timeout.
+        deadline = time.monotonic() + timeout
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            body = resp.read().decode("utf-8", errors="replace")
+            raw = bytearray()
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("Cloud response deadline expired")
+                _set_response_timeout(resp, remaining)
+                chunk = resp.read1(65536)
+                if not chunk:
+                    break
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("Cloud response deadline expired")
+                raw.extend(chunk)
+                if len(raw) > 16 * 1024 * 1024:
+                    raise OkamCloudError("Cloud response too large")
+            body = raw.decode("utf-8", errors="replace")
             return resp.status, json.loads(body) if body else {}
     except urllib.error.HTTPError as err:
         return err.code, {}

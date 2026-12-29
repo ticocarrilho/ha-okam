@@ -146,6 +146,7 @@ class TestDiagnosticsRedaction(unittest.IsolatedAsyncioTestCase):
             data=data,
             last_update_success=True,
             update_interval=None,
+            _base_update_interval=types.SimpleNamespace(total_seconds=lambda: 30),
             go2rtc_enabled=True,
             detection_manager=None,
             liveview_proxy=types.SimpleNamespace(
@@ -173,6 +174,7 @@ class TestDiagnosticsRedaction(unittest.IsolatedAsyncioTestCase):
         )
 
         payload = await self.diag_mod.async_get_config_entry_diagnostics(None, entry)
+        self.assertEqual(payload["coordinator"]["base_interval_seconds"], 30)
         serialized = json.dumps(payload, sort_keys=True)
 
         self.assertIn(self.const_mod.CONF_GO2RTC_URL, self.diag_mod.TO_REDACT)

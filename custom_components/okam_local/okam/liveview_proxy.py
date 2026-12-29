@@ -795,6 +795,9 @@ class LiveViewSessionManager:
                 for chunk in initial:
                     if stop_ev.is_set():
                         return
+                    # Pipe writes can block in native code. Teardown terminates
+                    # the muxer before bounded joins. An unkillable OS process
+                    # can still leave this daemon pump blocked after teardown.
                     stdin.write(chunk)
                     stdin.flush()
                     last_video_at = time.monotonic()

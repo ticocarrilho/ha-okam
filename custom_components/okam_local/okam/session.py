@@ -483,6 +483,18 @@ class OkamSession:
         """Unlock DualAuthentication=2 sessions using the session's credentials."""
         self.authenticate_eye4(self.creds)
 
+    def abort(self) -> None:
+        """Interrupt UDP from another thread. Only the worker resets session state."""
+        transport = self._hlp2p
+        sock = transport.sock if transport is not None else self.sock
+        if sock is not None:
+            # UDP close may wake a receiver only at its next socket timeout.
+            # Native hostname resolution before sendto cannot be interrupted.
+            try:
+                sock.close()
+            except OSError:
+                pass
+
     def __exit__(self, *exc) -> None:
         self.ppp_fingerprint = ""
         self._seen_error_rx.clear()
