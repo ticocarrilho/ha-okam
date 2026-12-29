@@ -13,7 +13,7 @@ Reference / errata. Static comparisons and community cross-refs, unverified on o
 
 > **ERRATUM - dispatch-table anchors (do NOT change either doc's claim until binary-verified):** In the main 102-entry CGI dispatch table (`.data` @ `0x85f140`, stride 44), `0x43b624` is the `set_formatsd.cgi` table slot and `0x4159d0` is `restore_factory.cgi` (`CgiRestoreFactory`); verify before updating `AGENTS.md` rule 9. This conflicts with [../cgi-reference.md](../cgi-reference.md) and `AGENTS.md` rule 9, which say `0x43b624` = P2P `restore_factory.cgi` (keeps WiFi) and `0x4159d0` = HTTP `cgicontrol.c` handler (wipes WiFi). Keep flagged prominently until binary-verified; do not silently change either doc.
 
-## Findings / what was tried
+## Observations / what was tried
 
 ### Cross-firmware diff: `ZH161.8.53.31` vs `10.201.120.54` (`HLP2P`)
 
@@ -104,7 +104,7 @@ Not separately re-analyzed on `10.201.120.54` (verify live): `TimingPlanProc` bi
     sleep delay after all P2P sessions close). `mqtt-gateway-lowpower(-1..4).eye4.cn` is the
     separate cloud control/binding/shadow/LPC MQTT broker. `cmd=2106` (`lowPower`) is active.
   - **Next live test (issue #2):** probe `HLP2P` (`UDP 65530` beacon/unicast + check TCP `65528`),
-    retry `PPPP` (`32108`) across a fresh wake window (0–60 s) rather than only during active live
+    retry `PPPP` (`32108`) across a fresh wake window (0-60 s) rather than only during active live
     view, check TCP `81`/`554`/`8081`/`9001`/`10080`/`10554`/`10555`/`65528`, confirm `DAS-`
     `HLP2P` stack assignment / genericity, and verify remaining unverified items (`substream=2` vs
     `substream=4` semantics, live video codec & `ffmpeg` decode on HA hosts, five-key CS2 probing /
@@ -173,7 +173,7 @@ Not separately re-analyzed on `10.201.120.54` (verify live): `TimingPlanProc` bi
       `DEFAULT_SNAPSHOT_GRACE_SECONDS=300.0 s` / 5 min, `DEFAULT_SNAPSHOT_CACHE_MAX_BYTES=16 MiB`
       LRU eviction; failures never cached; token-free `snapshot_cache` counters in diagnostics).
       Pure-stdlib `960x540` sleeping/waking placeholder PNGs (`placeholders.py`) exist only as
-      internal/preparatory fallbacks in `resolve_for_state(..., allow_wake=False)` — because
+      internal/preparatory fallbacks in `resolve_for_state(..., allow_wake=False)`  -  because
       `OkamP2PSnapshotCamera.available` inherits coordinator availability, entities become
       `unavailable` in Home Assistant while a camera sleeps (cards show Unavailable rather than
       placeholders), and no wake client is shipped.
@@ -198,7 +198,7 @@ Not separately re-analyzed on `10.201.120.54` (verify live): `TimingPlanProc` bi
       and Home Assistant MPEG-TS live-view playback end-to-end on real hardware, and `HLP2P`
       channel-1 framing.
 
-#### Static feature diff: `BW4-Plus` (`20.121.102.41` `vp_project`) vs mains (`10.201.120.x (build .45)` `encoder`) — unverified live
+#### Static feature diff: `BW4-Plus` (`20.121.102.41` `vp_project`) vs mains (`10.201.120.x (build .45)` `encoder`)  -  unverified live
 
 Binary comparison of CGI dispatch tables (stride 44: `102` entries in `10.201.120.x (build .45)` vs `81` in
 `20.121.102.41`), `get_status.cgi` handlers, `camera_control.cgi`, `trans_cmd_string.cgi`, and

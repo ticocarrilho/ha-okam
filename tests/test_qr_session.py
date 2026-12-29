@@ -359,10 +359,12 @@ class TestQrSessionEngine(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         self.init_mod, self.qr_mod, self.bulk_mod, self.cf_mod = _load_modules()
         self.qr_mod.QR_SESSIONS.clear()
+        self.qr_mod._ACTIVE_QR_WATCHERS.clear()
         self.init_mod.QR_STORE.clear()
 
     async def asyncTearDown(self) -> None:
         self.qr_mod.QR_SESSIONS.clear()
+        self.qr_mod._ACTIVE_QR_WATCHERS.clear()
         self.init_mod.QR_STORE.clear()
 
     def _configured_fn(self, hass):
@@ -629,6 +631,30 @@ class TestQrSessionEngine(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(s1.rtsp_password, "")
         self.assertEqual(scan_count, 1)
 
+    async def test_bulk_and_qr_reassignment_before_bind(self):
+        cf = self.cf_mod
+        host = "192.0.2.34"
+        flow = cf.OkamConfigFlow()
+        flow.hass = _make_fake_hass()
+        flow.context = {}
+        flow._observations[host] = cf.okam_adopt.AdoptionIdentity(host, device_ids=("original",))
+        flow._bulk_targets = [(host, "Hall")]
+        flow._qr_token = "test-slot"
+        session = MagicMock()
+        session.__enter__.return_value = session
+        session.request.return_value = 'result=0;deviceid="replacement";'
+        with (
+            patch.object(cf.okam_adopt, "OkamSession", return_value=session),
+            patch.object(cf, "ensure_qr_session_started") as start,
+        ):
+            await flow._async_run_bulk_adopt()
+            self.assertEqual(flow._bulk_results[0].status, "failed")
+            flow._ensure_qr_session()
+            with self.assertRaises(cf.BulkPrepareError):
+                await start.call_args.kwargs["adopt_fn"](host, "Hall", "", "pw")
+        self.assertEqual([c.args[0] for c in session.request.call_args_list], ["get_status.cgi"] * 2)
+        self.assertFalse(flow.hass._stored)
+
     async def test_stop_shields_in_flight_camera_and_skips_remaining(self) -> None:
         clock = _FakeClock()
         hass = _make_fake_hass()
@@ -670,6 +696,18 @@ class TestQrSessionEngine(unittest.IsolatedAsyncioTestCase):
         stop_task = asyncio.create_task(session.async_stop())
         await asyncio.sleep(0)
         self.assertEqual(session.state, self.qr_mod.STATE_STOPPING)
+        stop_task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await stop_task
+        self.assertFalse(session.task.done())
+        session.cleanup_timeout = 0.01
+        with self.assertLogs(self.qr_mod._LOGGER, "WARNING"):
+            with self.assertRaises(TimeoutError):
+                await asyncio.wait_for(self.qr_mod.async_stop_active_qr_sessions(), 0.5)
+        self.assertIn(id(session), self.qr_mod._ACTIVE_QR_WATCHERS)
+        self.assertEqual(session.state, self.qr_mod.STATE_STOPPING)
+        self.assertEqual(adopted, ["198.51.100.30"])
+        stop_task = session._stop_task
         release_first.set()
         await asyncio.wait_for(stop_task, timeout=2.0)
 
@@ -684,10 +722,12 @@ class TestQrViewsAndWizard(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         self.init_mod, self.qr_mod, self.bulk_mod, self.cf_mod = _load_modules()
         self.qr_mod.QR_SESSIONS.clear()
+        self.qr_mod._ACTIVE_QR_WATCHERS.clear()
         self.init_mod.QR_STORE.clear()
 
     async def asyncTearDown(self) -> None:
         self.qr_mod.QR_SESSIONS.clear()
+        self.qr_mod._ACTIVE_QR_WATCHERS.clear()
         self.init_mod.QR_STORE.clear()
 
     async def test_ensure_qr_view_registers_status_view_and_legacy_page_stays_static(self) -> None:
@@ -947,6 +987,69 @@ class TestQrViewsAndWizard(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Enable RTSP / ONVIF", ph["pending_hint"])
         self.assertEqual(ph["zero_added_hint"], "")
 
+    async def test_concurrent_render_waits_for_first_adoption_to_persist(self):
+        hass = _make_fake_hass()
+        first, second = self.cf_mod.OkamConfigFlow(), self.cf_mod.OkamConfigFlow()
+        first.hass = second.hass = hass
+        barrier = asyncio.Barrier(2)
+        adopting, release, replacing = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        registered = []
+        real_start = self.qr_mod.ensure_qr_session_started
+        real_stop = self.qr_mod.async_stop_active_qr_sessions
+
+        async def render(fn, *args):
+            self.assertIs(fn, self.cf_mod._render_qr_svgs)
+            index = await barrier.wait()
+            if index:
+                await adopting.wait()
+            return "data:x", b"<svg/>"
+
+        async def scan():
+            return ["198.51.100.88"], {"198.51.100.88": "TUID-OVERLAP"}
+
+        async def probe(host, tuid):
+            return "unbound", tuid
+
+        async def adopt(host, name, tuid, rtsp):
+            hass._events.append("prepare")
+            adopting.set()
+            await release.wait()
+            return _make_payload(self.bulk_mod, host, name, tuid=tuid, rtsp=rtsp)
+
+        async def stop():
+            if registered:
+                replacing.set()
+            await real_stop()
+
+        def start(session, hass, **kwargs):
+            registered.append(session.token)
+            hass._events.append("register")
+            return real_start(session, hass, scan_fn=scan, probe_fn=probe, adopt_fn=adopt,
+                              configured_identities_fn=lambda: (set(), set()),
+                              existing_names_fn=lambda: [])
+
+        hass.async_add_executor_job = render
+        with (
+            patch.object(self.cf_mod, "ensure_qr_session_started", start),
+            patch.object(self.cf_mod, "async_stop_active_qr_sessions", stop),
+            patch.object(self.cf_mod, "build_wifi_qr_payload", return_value="{}"),
+        ):
+            data = {"wifi_ssid": "Net", "name_prefix": "Cam", "wifi_password": "pw"}
+            tasks = [asyncio.create_task(flow.async_step_qr_experimental(data))
+                     for flow in (first, second)]
+            try:
+                await asyncio.wait_for(replacing.wait(), 2)
+                self.assertEqual(hass._events, ["register", "prepare"])
+                self.assertEqual(len(self.qr_mod._ACTIVE_QR_WATCHERS), 1)
+                self.assertFalse(second._qr_token)
+                self.assertFalse(tasks[1].done())
+            finally:
+                release.set()
+                await asyncio.wait_for(asyncio.gather(*tasks), 2)
+                await real_stop()
+            self.assertEqual(hass._events[:4],
+                             ["register", "prepare", "persist:198.51.100.88", "register"])
+
     async def test_starting_new_qr_session_stops_abandoned_session_and_drops_svg(self) -> None:
         hass = _make_fake_hass()
         flow1 = self.cf_mod.OkamConfigFlow()
@@ -1055,6 +1158,97 @@ class TestQrViewsAndWizard(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(by_host["198.51.100.43"].options.get("sidebar_panel", False))
         # Also verify sidebar_panel does not pollute status_snapshot.
         self.assertNotIn("sidebar_panel", session.status_snapshot())
+
+    async def test_expired_session_during_adoption_blocks_replacement_until_commit(self) -> None:
+        clock = _FakeClock()
+        hass = _make_fake_hass()
+        stopped_svg = False
+        adopt_entered = asyncio.Event()
+        adopt_release = asyncio.Event()
+        events: list[str] = []
+
+        async def _scan():
+            return ["198.51.100.88"], {"198.51.100.88": "TUID-OVERLAP"}
+
+        async def _probe(host, tuid):
+            return "unbound", tuid
+
+        async def _adopt(host, name, tuid, rtsp):
+            events.append("adopt_start")
+            adopt_entered.set()
+            await adopt_release.wait()
+            events.append("adopt_commit")
+            return _make_payload(self.bulk_mod, host, name, tuid=tuid, rtsp=rtsp)
+
+        def _on_stop():
+            nonlocal stopped_svg
+            stopped_svg = True
+
+        s1 = self.qr_mod.QrPairingSession(
+            token="tok-expire-adopt",
+            name_prefix="Cam",
+            rtsp_password="secret",
+            ttl_seconds=10.0,
+            monotonic_fn=clock,
+            on_stop=_on_stop,
+        )
+        self.qr_mod.ensure_qr_session_started(
+            s1,
+            hass,
+            scan_fn=_scan,
+            probe_fn=_probe,
+            adopt_fn=_adopt,
+            configured_identities_fn=lambda: (set(), set()),
+            existing_names_fn=lambda: [],
+        )
+        await asyncio.wait_for(adopt_entered.wait(), timeout=2.0)
+
+        # Expire while adoption is still paused inside the shielded commit path.
+        clock.advance(11.0)
+        self.assertIsNone(self.qr_mod.get_qr_session(s1.token))
+        self.assertNotIn(s1.token, self.qr_mod.QR_SESSIONS)
+        self.assertEqual(s1.state, self.qr_mod.STATE_EXPIRED)
+        self.assertEqual(s1.rtsp_password, "")
+        self.assertTrue(stopped_svg)
+        self.assertIn(id(s1), self.qr_mod._ACTIVE_QR_WATCHERS)
+
+        # Calling ensure_qr_session_started with the same token must not overlap.
+        s_dup = self.qr_mod.QrPairingSession(
+            token=s1.token,
+            name_prefix="Cam",
+            rtsp_password="secret2",
+            ttl_seconds=10.0,
+            monotonic_fn=clock,
+        )
+        returned = self.qr_mod.ensure_qr_session_started(
+            s_dup,
+            hass,
+            scan_fn=_scan,
+            probe_fn=_probe,
+            adopt_fn=_adopt,
+            configured_identities_fn=lambda: (set(), set()),
+            existing_names_fn=lambda: [],
+        )
+        self.assertIs(returned, s1)
+
+        # Replacement path (async_stop_active_qr_sessions) must wait until s1 commits.
+        replacement_ready = asyncio.Event()
+
+        async def _stop_then_replace():
+            await self.qr_mod.async_stop_active_qr_sessions()
+            events.append("replacement_start")
+            replacement_ready.set()
+
+        rep_task = asyncio.create_task(_stop_then_replace())
+        await asyncio.sleep(0.03)
+        self.assertFalse(replacement_ready.is_set())
+        self.assertEqual(events, ["adopt_start"])
+
+        adopt_release.set()
+        await asyncio.wait_for(rep_task, timeout=2.0)
+        self.assertEqual(events, ["adopt_start", "adopt_commit", "replacement_start"])
+        self.assertNotIn(id(s1), self.qr_mod._ACTIVE_QR_WATCHERS)
+        self.assertEqual(len(hass._stored), 1)
 
 
 if __name__ == "__main__":

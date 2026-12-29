@@ -8,7 +8,7 @@ Partially open. Events are dead on `VE6...` units (static + live-consistent belo
 
 - Which ONVIF ops beyond `ContinuousMove`/`Stop` actually work live on `ZH161.8.53.31` in Keep-App mode?
 
-## Findings / what was tried
+## Observations / what was tried
 
 - `RelativeMove`/`AbsoluteMove`/`GetStatus` and snapshot delivery are already covered in [../cgi-reference.md](../cgi-reference.md) (Broken/fake section); do not re-test expecting them to work.
 

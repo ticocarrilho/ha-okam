@@ -620,7 +620,7 @@ class TestBulkEngineAndFlow(unittest.IsolatedAsyncioTestCase):
 
         flow._bulk_sleep_fn = _no_sleep
 
-        def _fake_probe(host: str, tuid: str = "") -> tuple[str, str]:
+        def _fake_probe(host: str, tuid: str = "", observations=None) -> tuple[str, str]:
             if host == "198.51.100.22":
                 return "owned", tuid
             return "unbound", tuid
@@ -690,7 +690,7 @@ class TestBulkEngineAndFlow(unittest.IsolatedAsyncioTestCase):
         # Uncheck middle camera (.21) -> names must be contiguous "Barn 01", "Barn 02"
         adopt_calls: list[tuple[str, str]] = []
 
-        def _fake_adopt(host, user_id, name, area, rtsp_pwd, config, tuid):
+        def _fake_adopt(host, user_id, name, area, rtsp_pwd, config, tuid, *extra):
             adopt_calls.append((host, name))
             events.append(f"adopt:{host}")
             if host == "198.51.100.23":
@@ -816,7 +816,7 @@ class TestBulkEngineAndFlow(unittest.IsolatedAsyncioTestCase):
         with patch.object(
             cf_mod,
             "_probe_factory_state",
-            side_effect=lambda h, t="": (
+            side_effect=lambda h, t="", observations=None: (
                 ("unbound", t) if h == "198.51.100.30" else ("owned", t)
             ),
         ):
@@ -837,7 +837,7 @@ class TestBulkEngineAndFlow(unittest.IsolatedAsyncioTestCase):
         with patch.object(
             cf_mod,
             "_probe_factory_state",
-            side_effect=lambda h, t="": (
+            side_effect=lambda h, t="", observations=None: (
                 ("unbound", t) if h == "198.51.100.30" else ("timeout", "")
             ),
         ):
@@ -870,7 +870,7 @@ class TestBulkEngineAndFlow(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(err_form["step_id"], "bulk_select")
         self.assertEqual(err_form["errors"], {"cameras": "select_at_least_one"})
 
-        def _fail_first(host, user_id, name, area, rtsp_pwd, config, tuid):
+        def _fail_first(host, user_id, name, area, rtsp_pwd, config, tuid, *extra):
             if host == "198.51.100.50":
                 raise OkamError("boom")
             return AdoptionResult(
@@ -1025,7 +1025,7 @@ class TestBulkEngineAndFlow(unittest.IsolatedAsyncioTestCase):
         # Simulate another tab adding .72 before bulk run touches it
         adopted_hosts: list[str] = []
 
-        def _fake_adopt(host, user_id, name, area, rtsp_pwd, config, tuid):
+        def _fake_adopt(host, user_id, name, area, rtsp_pwd, config, tuid, *extra):
             adopted_hosts.append(host)
             if host == "198.51.100.71":
                 stored.append(

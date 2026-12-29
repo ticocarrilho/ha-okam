@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import datetime
 import hashlib
+import inspect
 import json
 import logging
 import time
@@ -99,6 +100,7 @@ PANEL_JS_PATH = Path(__file__).resolve().parent / "www" / "okam-local-panel.js"
 _PANEL_REGISTERED_KEY = "_okam_panel_registered"
 _PANEL_STATIC_REGISTERED_KEY = "_okam_panel_static_registered"
 _PANEL_LOCK_KEY = "_okam_panel_lock"
+_PANEL_JS_EXISTS_KEY = "_okam_panel_js_exists"
 _BOOT_REFRESH_CONCURRENCY = 4
 _BOOT_REFRESH_SEM_KEY = "_okam_boot_refresh_semaphore"
 _FALLBACK_BOOT_REFRESH_SEM: asyncio.Semaphore | None = None
@@ -202,6 +204,32 @@ async def async_register_sidebar_panel(hass: HomeAssistant) -> bool:
     return await _async_register_sidebar_panel_locked(hass, None)
 
 
+async def _async_panel_js_exists(
+    hass: HomeAssistant, hass_data: dict | None
+) -> bool:
+    """Check PANEL_JS_PATH off the event loop and cache the result per hass."""
+    cache = (
+        hass_data.setdefault(_PANEL_JS_EXISTS_KEY, {})
+        if hass_data is not None
+        else None
+    )
+    key = str(PANEL_JS_PATH)
+    if cache is not None and key in cache:
+        return bool(cache[key])
+    add_exec = getattr(hass, "async_add_executor_job", None)
+    if callable(add_exec):
+        result = add_exec(PANEL_JS_PATH.is_file)
+        if inspect.isawaitable(result):
+            exists = bool(await result)
+        else:
+            exists = bool(PANEL_JS_PATH.is_file())
+    else:
+        exists = bool(PANEL_JS_PATH.is_file())
+    if cache is not None:
+        cache[key] = exists
+    return exists
+
+
 async def _async_register_sidebar_panel_locked(
     hass: HomeAssistant, hass_data: dict | None
 ) -> bool:
@@ -210,7 +238,7 @@ async def _async_register_sidebar_panel_locked(
     if not _sidebar_panel_enabled(hass):
         return False
     try:
-        if not PANEL_JS_PATH.is_file():
+        if not await _async_panel_js_exists(hass, hass_data):
             _LOGGER.warning(
                 "Skipping %s sidebar panel: missing %s", PANEL_TITLE, PANEL_JS_PATH
             )
@@ -1001,20 +1029,11 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
         direction = call.data[ATTR_DIRECTION]
         speed = call.data[ATTR_SPEED]
         onestep = call.data[ATTR_ONESTEP]
-        if coordinator.is_coexist:
-            await coordinator.async_onvif_move(direction, speed=max(0.1, speed / 10.0))
-            return
-        await coordinator.async_command(lambda client, session: client.ptz_move(
-            session, direction, speed, onestep=onestep))
+        await coordinator.async_ptz_service_move(direction, speed, onestep)
 
     async def handle_ptz_stop(call: ServiceCall) -> None:
         coordinator = _coordinator_for(hass, call)
-        if coordinator.is_coexist:
-            await coordinator.async_onvif_stop()
-            return
-        direction = call.data[ATTR_DIRECTION]
-        await coordinator.async_command(lambda client, session: client.ptz_stop(
-            session, direction))
+        await coordinator.async_ptz_service_stop(call.data[ATTR_DIRECTION])
 
     async def handle_preset(call: ServiceCall) -> None:
         coordinator = _coordinator_for(hass, call)
@@ -1025,7 +1044,7 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
         action = "goto" if call.service == "preset_goto" else "set"
         preset = call.data[ATTR_PRESET]
         await coordinator.async_command(lambda client, session: client.preset(
-            session, action, preset))
+            session, action, preset), motor=action == "goto")
 
     async def handle_patrol(call: ServiceCall) -> None:
         coordinator = _coordinator_for(hass, call)
@@ -1036,7 +1055,7 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
         axis = call.data[ATTR_AXIS]
         enable = call.data[ATTR_ENABLE]
         await coordinator.async_command(lambda client, session: client.patrol(
-            session, axis, enable))
+            session, axis, enable), motor=enable)
 
     async def handle_center(call: ServiceCall) -> None:
         coordinator = _coordinator_for(hass, call)
@@ -1044,7 +1063,7 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
             raise HomeAssistantError(
                 "Center/calibrate requires Full Local or Keep app + all controls mode (unavailable in Keep app + video & PTZ no-login mode)."
             )
-        await coordinator.async_command(lambda client, session: client.ptz_center(session))
+        await coordinator.async_command(lambda client, session: client.ptz_center(session), motor=True)
 
     async def handle_set_osd(call: ServiceCall) -> None:
         coordinator = _coordinator_for(hass, call)
@@ -1104,6 +1123,42 @@ def _remove_retired_entity_registry_entries(hass: HomeAssistant, entry_id: str) 
             reg.async_remove(ent.entity_id)
 
 
+async def _async_cleanup_failed_setup(
+    hass: HomeAssistant, coordinator: OkamCoordinator
+) -> None:
+    """Stop background tasks/detection and close coordinator after failed setup."""
+    start_task = getattr(coordinator, "detection_start_task", None)
+    if start_task is not None:
+        coordinator.detection_start_task = None
+        if not start_task.done():
+            start_task.cancel()
+        try:
+            await start_task
+        except asyncio.CancelledError:
+            pass
+        except Exception:  # noqa: BLE001 - preserve original setup exception
+            _LOGGER.debug("Ignoring detection start task error during setup cleanup")
+    mgr = getattr(coordinator, "detection_manager", None)
+    if mgr is not None:
+        coordinator.detection_manager = None
+        try:
+            await mgr.async_stop()
+        except Exception:  # noqa: BLE001 - preserve original setup exception
+            _LOGGER.debug("Ignoring detection manager stop error during setup cleanup")
+    try:
+        add_exec = getattr(hass, "async_add_executor_job", None)
+        if callable(add_exec):
+            res = add_exec(coordinator.close)
+            if inspect.isawaitable(res):
+                await res
+            else:
+                coordinator.close()
+        else:
+            coordinator.close()
+    except Exception:  # noqa: BLE001 - preserve original setup exception
+        _LOGGER.debug("Ignoring coordinator close error during setup cleanup")
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     user_id = entry.data[CONF_USER_ID]
     is_coexist = not bool(user_id)
@@ -1127,123 +1182,137 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         p2p_key=normalize_p2p_key(entry.data.get(CONF_P2P_KEY)),
     )
     coordinator = OkamCoordinator(hass, entry, creds)
-    async with _get_boot_refresh_semaphore(hass):
-        await coordinator.async_config_entry_first_refresh()
+    forwarded = False
+    try:
+        async with _get_boot_refresh_semaphore(hass):
+            await coordinator.async_config_entry_first_refresh()
 
-    entry.runtime_data = coordinator
-    entry.async_on_unload(entry.add_update_listener(_async_update_listener))
+        entry.runtime_data = coordinator
+        entry.async_on_unload(entry.add_update_listener(_async_update_listener))
 
-    local_detection_enabled = (
-        not coordinator.is_coexist
-        and bool(entry.options.get(CONF_LOCAL_DETECTION, DEFAULT_LOCAL_DETECTION))
-    )
-    platforms = list(COEXIST_PLATFORMS if coordinator.is_coexist else PLATFORMS)
-    if not coordinator.is_coexist:
-        platforms.extend([Platform.BINARY_SENSOR, Platform.IMAGE])
-    coordinator.platforms = list(platforms)
+        local_detection_enabled = (
+            not coordinator.is_coexist
+            and bool(entry.options.get(CONF_LOCAL_DETECTION, DEFAULT_LOCAL_DETECTION))
+        )
+        platforms = list(COEXIST_PLATFORMS if coordinator.is_coexist else PLATFORMS)
+        if not coordinator.is_coexist:
+            platforms.extend([Platform.BINARY_SENSOR, Platform.IMAGE])
+        coordinator.platforms = list(platforms)
 
-    _remove_retired_entity_registry_entries(hass, entry.entry_id)
-    await async_register_sidebar_panel(hass)
+        _remove_retired_entity_registry_entries(hass, entry.entry_id)
+        await async_register_sidebar_panel(hass)
 
-    reg = er.async_get(hass)
-    if coordinator.is_coexist:
-        # Remove stale full-local entities if this entry switched from full-local
-        # to Keep-App coexistence mode so the device page has no ghost entities.
-        for ent in er.async_entries_for_config_entry(reg, entry.entry_id):
-            uid = ent.unique_id or ""
-            keep = (
-                ent.domain in ("camera", "text")
-                or (
-                    ent.domain == "sensor"
-                    and not uid.endswith(
-                        (
-                            "_wifi_network",
-                            "_wifi_rssi",
-                            "_main_bitrate",
-                            "_main_fps",
-                            "_sub_bitrate",
-                            "_sub_fps",
+        reg = er.async_get(hass)
+        if coordinator.is_coexist:
+            # Remove stale full-local entities if this entry switched from full-local
+            # to Keep-App coexistence mode so the device page has no ghost entities.
+            for ent in er.async_entries_for_config_entry(reg, entry.entry_id):
+                uid = ent.unique_id or ""
+                keep = (
+                    ent.domain in ("camera", "text")
+                    or (
+                        ent.domain == "sensor"
+                        and not uid.endswith(
+                            (
+                                "_wifi_network",
+                                "_wifi_rssi",
+                                "_main_bitrate",
+                                "_main_fps",
+                                "_sub_bitrate",
+                                "_sub_fps",
+                            )
                         )
                     )
-                )
-                or (
-                    ent.domain == "button"
-                    and uid.endswith(_COEXIST_BUTTON_SUFFIXES)
-                )
-            )
-            if not keep:
-                reg.async_remove(ent.entity_id)
-    else:
-        # Remove retired switch entities replaced by select entities.
-        for ent in er.async_entries_for_config_entry(reg, entry.entry_id):
-            if ent.domain == "switch" and (ent.unique_id or "").endswith(
-                ("_ircut", "_local_detection")
-            ):
-                reg.async_remove(ent.entity_id)
-
-    has_persisted_detection = (
-        CONF_EVENT_TOKEN in entry.data or CONF_DETECTION_BASELINE in entry.data
-    )
-    if not coordinator.is_coexist:
-        mgr = LocalDetectionManager(hass, entry, coordinator)
-        coordinator.detection_manager = mgr
-        entry.async_on_unload(coordinator.async_add_listener(mgr.on_coordinator_update))
-    elif has_persisted_detection:
-        # Switched to coexist: clean up camera state.
-        mgr = LocalDetectionManager(hass, entry, coordinator)
-        await mgr.async_uninstall()
-
-    await hass.config_entries.async_forward_entry_setups(entry, platforms)
-    if coordinator.detection_manager is not None:
-        if local_detection_enabled:
-            mgr = coordinator.detection_manager
-            if hasattr(mgr, "mark_starting"):
-                mgr.mark_starting()
-            jitter = _boot_detection_jitter_seconds(entry, creds.vuid)
-
-            def _should_start() -> bool:
-                stopped = getattr(mgr, "is_stopped", getattr(mgr, "_stopped", False))
-                return (
-                    coordinator.detection_manager is mgr
-                    and not stopped
-                    and bool(
-                        entry.options.get(
-                            CONF_LOCAL_DETECTION, DEFAULT_LOCAL_DETECTION
-                        )
+                    or (
+                        ent.domain == "button"
+                        and uid.endswith(_COEXIST_BUTTON_SUFFIXES)
                     )
                 )
+                if not keep:
+                    reg.async_remove(ent.entity_id)
+        else:
+            # Remove retired switch entities replaced by select entities.
+            for ent in er.async_entries_for_config_entry(reg, entry.entry_id):
+                if ent.domain == "switch" and (ent.unique_id or "").endswith(
+                    ("_ircut", "_local_detection")
+                ):
+                    reg.async_remove(ent.entity_id)
 
-            async def _async_start_detection_bg() -> None:
-                try:
-                    if jitter > 0:
-                        await asyncio.sleep(jitter)
-                    if not _should_start():
-                        return
-                    async with _get_boot_detection_semaphore(hass):
+        has_persisted_detection = (
+            CONF_EVENT_TOKEN in entry.data or CONF_DETECTION_BASELINE in entry.data
+        )
+        if not coordinator.is_coexist:
+            mgr = LocalDetectionManager(hass, entry, coordinator)
+            coordinator.detection_manager = mgr
+            entry.async_on_unload(coordinator.async_add_listener(mgr.on_coordinator_update))
+        elif has_persisted_detection:
+            # Switched to coexist: clean up camera state.
+            mgr = LocalDetectionManager(hass, entry, coordinator)
+            await mgr.async_uninstall()
+
+        forwarded = True
+        await hass.config_entries.async_forward_entry_setups(entry, platforms)
+        if coordinator.detection_manager is not None:
+            if local_detection_enabled:
+                mgr = coordinator.detection_manager
+                if hasattr(mgr, "mark_starting"):
+                    mgr.mark_starting()
+                jitter = _boot_detection_jitter_seconds(entry, creds.vuid)
+
+                def _should_start() -> bool:
+                    stopped = getattr(mgr, "is_stopped", getattr(mgr, "_stopped", False))
+                    return (
+                        coordinator.detection_manager is mgr
+                        and not stopped
+                        and bool(
+                            entry.options.get(
+                                CONF_LOCAL_DETECTION, DEFAULT_LOCAL_DETECTION
+                            )
+                        )
+                    )
+
+                async def _async_start_detection_bg() -> None:
+                    try:
+                        if jitter > 0:
+                            await asyncio.sleep(jitter)
                         if not _should_start():
                             return
-                        await mgr.async_start()
-                except asyncio.CancelledError:
-                    return
-                finally:
-                    if coordinator.detection_start_task is asyncio.current_task():
-                        coordinator.detection_start_task = None
+                        async with _get_boot_detection_semaphore(hass):
+                            if not _should_start():
+                                return
+                            await mgr.async_start()
+                    except asyncio.CancelledError:
+                        return
+                    finally:
+                        if coordinator.detection_start_task is asyncio.current_task():
+                            coordinator.detection_start_task = None
 
-            start_task = _create_entry_background_task(
-                hass,
-                entry,
-                _async_start_detection_bg(),
-                name=f"okam_boot_detection_{entry.entry_id}",
-            )
-            coordinator.detection_start_task = start_task
+                start_task = _create_entry_background_task(
+                    hass,
+                    entry,
+                    _async_start_detection_bg(),
+                    name=f"okam_boot_detection_{entry.entry_id}",
+                )
+                coordinator.detection_start_task = start_task
 
-            def _cancel_detection_start() -> None:
-                if not start_task.done():
-                    start_task.cancel()
+                def _cancel_detection_start() -> None:
+                    if not start_task.done():
+                        start_task.cancel()
 
-            entry.async_on_unload(_cancel_detection_start)
-        elif has_persisted_detection:
-            await coordinator.detection_manager.async_uninstall()
+                entry.async_on_unload(_cancel_detection_start)
+            elif has_persisted_detection:
+                await coordinator.detection_manager.async_uninstall()
+    except BaseException:
+        if forwarded:
+            try:
+                if await hass.config_entries.async_unload_platforms(entry, platforms):
+                    coordinator.platforms = []
+                else:
+                    _LOGGER.error("Platform rollback was incomplete")
+            except Exception:
+                _LOGGER.exception("Failed to unload platforms during setup rollback")
+        await _async_cleanup_failed_setup(hass, coordinator)
+        raise
     return True
 
 
@@ -1257,6 +1326,10 @@ async def _async_update_listener(hass: HomeAssistant, entry: ConfigEntry) -> Non
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     coordinator: OkamCoordinator = entry.runtime_data
+    platforms = coordinator.platforms or PLATFORMS
+    unload_ok = await hass.config_entries.async_unload_platforms(entry, platforms)
+    if not unload_ok:
+        return False
     start_task = getattr(coordinator, "detection_start_task", None)
     if start_task is not None:
         coordinator.detection_start_task = None
@@ -1269,11 +1342,8 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if coordinator.detection_manager is not None:
         await coordinator.detection_manager.async_stop()
         coordinator.detection_manager = None
-    platforms = coordinator.platforms or PLATFORMS
-    unload_ok = await hass.config_entries.async_unload_platforms(entry, platforms)
-    if unload_ok:
-        await hass.async_add_executor_job(coordinator.close)
-    return unload_ok
+    await hass.async_add_executor_job(coordinator.close)
+    return True
 
 
 async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:

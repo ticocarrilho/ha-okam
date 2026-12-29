@@ -16,7 +16,7 @@ Partially open. On `ZH161.8.53.31`, the `/tmp/push.ini` override, `motion_push_p
 - Does the full detection/push chain work live on `10.201.120.54` (currently static-equivalent only)?
 - Does `record_fastplay.cgi` playback require a separate P2P session from live control/video?
 
-## Findings / what was tried
+## Observations / what was tried
 
 ### Detection chain mechanics (`ZH161.8.53.31`; static cross-ref `10.201.120.54`)
 

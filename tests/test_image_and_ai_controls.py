@@ -123,6 +123,7 @@ def _make_ha_stubs() -> dict[str, types.ModuleType]:
     const_mod.CONF_HOST = "host"
     const_mod.CONF_LOGIN_TOKEN = "login_token"
     const_mod.CONF_OWNER_PASSWORD = "owner_password"
+    const_mod.CONF_P2P_KEY = "p2p_key"
     const_mod.CONF_PPP_FINGERPRINT = "ppp_fingerprint"
     const_mod.CONF_TRANSPORT_UID = "transport_uid"
     const_mod.CONF_USER_ID = "user_id"
@@ -879,10 +880,11 @@ class TestImageAndAiControls(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(coord.data.wifi_ssid)
         self.assertIsNone(coord.data.wifi_rssi)
 
-    async def test_diagnostics_includes_wifi_ssid_and_redacts_secrets(self) -> None:
-        self.assertNotIn("wifi_ssid", self.diag_mod.TO_REDACT)
+    async def test_diagnostics_redacts_wifi_ssid_go2rtc_url_and_secrets(self) -> None:
         for key in (
+            "wifi_ssid",
             "ssid",
+            "go2rtc_url",
             "wifi_wpa_psk",
             "wpa_psk",
             "owner_password",
@@ -917,24 +919,30 @@ class TestImageAndAiControls(unittest.IsolatedAsyncioTestCase):
                 "login_token": "tok",
                 "ppp_fingerprint": "00000102030405064141413100000000",
             },
-            options={},
+            options={"go2rtc_url": "http://user:pass@127.0.0.1:1984"},
             runtime_data=coord,
         )
         diag = await self.diag_mod.async_get_config_entry_diagnostics(None, entry)
-        self.assertEqual(diag["state"]["wifi_ssid"], "HomeWiFi")
-        self.assertEqual(diag["status"]["wifi_ssid"], "HomeWiFi")
+        self.assertNotIn("wifi_ssid", diag["state"])
+        self.assertEqual(diag["status"]["wifi_ssid"], "**REDACTED**")
         self.assertEqual(diag["status"]["ssid"], "**REDACTED**")
         self.assertEqual(diag["status"]["wifi_wpa_psk"], "**REDACTED**")
         self.assertEqual(diag["status"]["wpa_psk"], "**REDACTED**")
+        self.assertEqual(diag["entry"]["options"]["go2rtc_url"], "**REDACTED**")
         self.assertEqual(diag["camera_params"]["WebPwd"], "**REDACTED**")
         self.assertEqual(diag["entry"]["data"]["owner_password"], "**REDACTED**")
         self.assertEqual(diag["entry"]["data"]["login_token"], "**REDACTED**")
         self.assertEqual(diag["entry"]["data"]["ppp_fingerprint"], "**REDACTED**")
 
-        # Ethernet-only camera with no SSID degrades to None cleanly
+        serialized = str(diag)
+        self.assertNotIn("HomeWiFi", serialized)
+        self.assertNotIn("LegacySSID", serialized)
+        self.assertNotIn("user:pass", serialized)
+
+        # Ethernet-only camera with no SSID still omits wifi_ssid cleanly
         data.wifi_ssid = None
         diag_eth = await self.diag_mod.async_get_config_entry_diagnostics(None, entry)
-        self.assertIsNone(diag_eth["state"]["wifi_ssid"])
+        self.assertNotIn("wifi_ssid", diag_eth["state"])
 
 
 def _load_init_module():
@@ -1022,8 +1030,8 @@ def _load_init_module():
     const_mod.DISCOVERY_HLP2P_UIDS = "hlp2p_uids"
     const_mod.DISCOVERY_PPP_FINGERPRINTS = "ppp_fingerprints"
     const_mod.DISCOVERY_PPP_KEYS = "ppp_keys"
-    const_mod.CONF_PPP_FINGERPRINT = "ppp_fingerprint"
     const_mod.CONF_P2P_KEY = "p2p_key"
+    const_mod.CONF_PPP_FINGERPRINT = "ppp_fingerprint"
 
     stubs.update(
         {

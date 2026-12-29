@@ -164,7 +164,7 @@ class OkamPatrolSwitch(OkamEntity, SwitchEntity):
 
     async def async_turn_on(self, **kwargs) -> None:
         await self.coordinator.async_command(
-            lambda client, session: client.patrol(session, self._axis, True)
+            lambda client, session: client.patrol(session, self._axis, True), motor=True
         )
         self.coordinator.data.status[self._status_key] = "1"
         self.async_write_ha_state()
@@ -189,14 +189,10 @@ class OkamOsdSwitch(OkamEntity, SwitchEntity):
         return self.coordinator.data.camera_params.get("OSDEnable", "0") == "1"
 
     async def async_turn_on(self, **kwargs) -> None:
-        await self.coordinator.async_command(lambda client, session: client.osd(session, True))
-        self.coordinator.data.camera_params["OSDEnable"] = "1"
-        self.async_write_ha_state()
+        await self.coordinator.async_set_timestamp(True)
 
     async def async_turn_off(self, **kwargs) -> None:
-        await self.coordinator.async_command(lambda client, session: client.osd(session, False))
-        self.coordinator.data.camera_params["OSDEnable"] = "0"
-        self.async_write_ha_state()
+        await self.coordinator.async_set_timestamp(False)
 
 
 class OkamHideLedSwitch(OkamEntity, SwitchEntity):

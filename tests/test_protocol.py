@@ -557,6 +557,31 @@ class TestOkamClientCommands(unittest.TestCase):
 
 
 class TestAdopt(unittest.TestCase):
+    def test_manual_ip_only_can_adopt_without_stable_ids(self):
+        host = "192.0.2.10"
+        session = MagicMock()
+        session.__enter__.return_value = session
+        session.request.return_value = "result=0;"
+        with patch.object(okam_adopt, "OkamSession", return_value=session):
+            result = okam_adopt.adopt(
+                host, "1", "Cam", expected=okam_adopt.AdoptionIdentity(host, manual=True)
+            )
+        self.assertTrue(result.credentials.login_token)
+        self.assertEqual([c.args[0] for c in session.request.call_args_list[:2]],
+                         ["get_status.cgi", "set_ipc_binding_info.cgi"])
+
+    def test_reassigned_or_unidentified_camera_never_bound(self):
+        host = "192.0.2.10"
+        for ids, fp in [(("original",), ""), ((), "original"), ((), "")]:
+            session = MagicMock(ppp_fingerprint="changed")
+            session.__enter__.return_value = session
+            session.request.return_value = 'result=0;deviceid="changed";'
+            expected = okam_adopt.AdoptionIdentity(host, fingerprint=fp, device_ids=ids)
+            with patch.object(okam_adopt, "OkamSession", return_value=session):
+                with self.assertRaises(okam_adopt.OkamError):
+                    okam_adopt.adopt(host, "1", "Cam", expected=expected)
+            self.assertEqual([c.args[0] for c in session.request.call_args_list], ["get_status.cgi"])
+
     def test_adopt_mints_credentials_and_unlocks_rtsp(self) -> None:
         mock_session = MagicMock()
         mock_session.__enter__.return_value = mock_session
@@ -574,6 +599,7 @@ class TestAdopt(unittest.TestCase):
                 "192.0.2.10",
                 "987654321",
                 'Front "Porch" Cam',
+                expected=okam_adopt.AdoptionIdentity("192.0.2.10", manual=True),
                 rtsp_password="custom_rtsp",
             )
 
@@ -619,7 +645,8 @@ class TestAdopt(unittest.TestCase):
         mock_session.request.side_effect = fake_request
 
         with patch.object(okam_adopt, "OkamSession", return_value=mock_session):
-            res = okam_adopt.adopt("192.0.2.10", "987654321", "Battery Cam")
+            res = okam_adopt.adopt("192.0.2.10", "987654321", "Battery Cam",
+                expected=okam_adopt.AdoptionIdentity("192.0.2.10", device_ids=("VQ1234567ABCD",)))
 
         self.assertEqual(res.credentials.vuid, "VQ1234567ABCD")
         self.assertTrue(res.rtsp_unlocked)
@@ -703,7 +730,8 @@ class TestValidationAndResilience(unittest.TestCase):
                 return "var result=0;"
 
         with patch.object(okam_adopt, "OkamSession", _PartialSession):
-            res = okam_adopt.adopt("192.0.2.10", "123456", "Cam")
+            res = okam_adopt.adopt("192.0.2.10", "123456", "Cam",
+                expected=okam_adopt.AdoptionIdentity("192.0.2.10", manual=True))
 
         self.assertEqual(res.credentials.vuid, "TESTVUID")
         self.assertNotEqual(res.credentials.owner_password, "888888")
@@ -733,7 +761,8 @@ class TestValidationAndResilience(unittest.TestCase):
                 return "var result=0;"
 
         with patch.object(okam_adopt, "OkamSession", _VerifyTimeoutSession):
-            res = okam_adopt.adopt("192.0.2.10", "123456", "Cam")
+            res = okam_adopt.adopt("192.0.2.10", "123456", "Cam",
+                expected=okam_adopt.AdoptionIdentity("192.0.2.10", manual=True))
 
         self.assertEqual(res.credentials.vuid, "")
         self.assertNotEqual(res.credentials.owner_password, "888888")
@@ -752,12 +781,13 @@ class TestValidationAndResilience(unittest.TestCase):
                 return None
 
             def request(self, path, params, expect="result="):
-                if path == "get_status.cgi":
+                if path == "get_status.cgi" and self.creds.login_token:
                     return "var result=-1;"
                 return "var result=0;"
 
         with patch.object(okam_adopt, "OkamSession", _VerifyBadResultSession):
-            res2 = okam_adopt.adopt("192.0.2.10", "123456", "Cam")
+            res2 = okam_adopt.adopt("192.0.2.10", "123456", "Cam",
+                expected=okam_adopt.AdoptionIdentity("192.0.2.10", manual=True))
 
         self.assertEqual(res2.credentials.vuid, "")
         self.assertNotEqual(res2.credentials.owner_password, "888888")

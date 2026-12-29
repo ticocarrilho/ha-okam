@@ -609,8 +609,19 @@ class TestConfigFlowPhase1(unittest.IsolatedAsyncioTestCase):
         flow._unique_id = None
         flow._in_progress = []
         flow._entries = list(entries or [])
+
+        def update(entry, **values):
+            vars(entry).update(values)
+
+        async def reload(entry_id):
+            return True
+
         flow.hass = types.SimpleNamespace(
             data={} if hass_data is None else hass_data,
+            config_entries=types.SimpleNamespace(
+                async_entries=lambda domain: flow._entries,
+                async_update_entry=update, async_reload=reload,
+            ),
             async_add_executor_job=_exec,
         )
         return cf_mod, flow
@@ -677,7 +688,7 @@ class TestConfigFlowPhase1(unittest.IsolatedAsyncioTestCase):
             patch.object(
                 cf_mod,
                 "_probe_factory_state",
-                side_effect=lambda h, t="": ("unbound", t),
+                side_effect=lambda h, t="", observations=None: ("unbound", t),
             ),
         ):
             res2 = await flow.async_step_fleet_discovery_confirm({})
@@ -778,7 +789,7 @@ class TestConfigFlowPhase1(unittest.IsolatedAsyncioTestCase):
         probed: list[tuple[str, str]] = []
         probed_done = asyncio.Event()
 
-        def _fake_probe(host: str, tuid: str = "") -> tuple[str, str]:
+        def _fake_probe(host: str, tuid: str = "", observations=None) -> tuple[str, str]:
             probed.append((host, tuid))
             probed_done.set()
             return ("owned", tuid)
@@ -945,7 +956,7 @@ class TestConfigFlowPhase1(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(res_reconf["type"], "abort")
         self.assertEqual(res_reconf["reason"], "reconfigured")
-        self.assertEqual(res_reconf["options"], {"local_detection": True})
+        self.assertEqual(existing_coexist.options, {"local_detection": True})
 
         # Existing explicit local_detection=False is preserved on reconfigure
         existing_off = _FakeEntry(
@@ -965,7 +976,7 @@ class TestConfigFlowPhase1(unittest.IsolatedAsyncioTestCase):
                 {"name": "Porch", "rtsp_password": "custom-rtsp-pw"}
             )
         self.assertEqual(res_off["reason"], "reconfigured")
-        self.assertEqual(res_off["options"], {"local_detection": False})
+        self.assertEqual(existing_off.options, {"local_detection": False})
 
     async def test_session_defaults_prefill_and_exclude_secrets(self) -> None:
         hass_data: dict = {}

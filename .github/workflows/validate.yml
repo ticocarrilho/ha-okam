@@ -4,29 +4,45 @@ on:
   push:
     branches: [master, main]
   pull_request:
+  workflow_call:
+    inputs:
+      ref:
+        description: Optional git ref or commit SHA to check out
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
 
 jobs:
   tests:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - run: pip install pytest ruff cryptography
-      - run: ruff check custom_components tests
+      - run: ruff check custom_components tests .github/scripts
       - run: pytest -v
 
   hassfest:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
       - uses: home-assistant/actions/hassfest@master
 
   hacs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
       - uses: hacs/action@main
         with:
           category: integration

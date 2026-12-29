@@ -1056,6 +1056,13 @@ class TestCredentialsAndEntryPersistence(unittest.IsolatedAsyncioTestCase):
         rflow = cf_mod.OkamConfigFlow()
         rflow.context = {}
         rflow.hass = MagicMock()
+        rflow.hass.config_entries.async_entries.return_value = [existing_entry]
+        def update(entry, **values):
+            vars(entry).update(values)
+        async def reload(entry_id):
+            return True
+        rflow.hass.config_entries.async_update_entry = update
+        rflow.hass.config_entries.async_reload = reload
         rflow._entries = [existing_entry]
         rflow._async_current_entries = lambda: [existing_entry]
         rflow._new_creds = Credentials(
@@ -1065,7 +1072,7 @@ class TestCredentialsAndEntryPersistence(unittest.IsolatedAsyncioTestCase):
         rflow._ppp_keys = {}
         res_reconf = await rflow.async_step_finish()
         self.assertEqual(res_reconf["reason"], "reconfigured")
-        self.assertEqual(res_reconf["data"]["p2p_key"], "veepai2023")
+        self.assertEqual(existing_entry.data["p2p_key"], "veepai2023")
 
         # Cloud candidate creds prefer cam.p2p_key then host key then default
         rec = CloudCameraRecord(
@@ -1323,7 +1330,7 @@ class TestCredentialsAndEntryPersistence(unittest.IsolatedAsyncioTestCase):
         flow_owned._ppp_keys["192.0.2.65"] = "dynkey2026"
         seen_probe_args: list[tuple[str, str, str]] = []
 
-        def _fake_probe_with_key(host, tuid, key):
+        def _fake_probe_with_key(host, tuid, key, observations=None):
             seen_probe_args.append((host, tuid, key))
             return "unbound", "", "dynkey2026"
 

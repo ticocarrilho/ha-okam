@@ -28,6 +28,7 @@ from .cipher import (
     match_pppp_discovery_reply,
     normalize_p2p_key,
 )
+from .discovery import extract_pppp_fingerprint
 
 P2P_PORT = 32108
 MEDIA_CHANNEL = 1
@@ -370,6 +371,7 @@ class OkamSession:
             self.sock.sendto(self.cipher.encrypt(b"\xf1\x43\x00\x00"), address)
 
     def __enter__(self) -> "OkamSession":
+        self.ppp_fingerprint = ""
         self._seen_error_rx.clear()
         self._media_capture_enabled = False
         self.clear_media_queue()
@@ -394,27 +396,43 @@ class OkamSession:
             deadline = start + self.config.discovery_timeout
             fallback_after = start + min(0.5, self.config.discovery_timeout * 0.4)
             fallback_active = False
-            while time.monotonic() < deadline:
+            last_probe = start
+            probe_interval = 0.25
+
+            def _send_probes(now_ts: float) -> None:
+                nonlocal fallback_active, last_probe
+                if not fallback_active and now_ts >= fallback_after and len(probes) > 1:
+                    fallback_active = True
+                targets = probes if fallback_active else probes[:1]
+                for probe in targets:
+                    self.sock.sendto(probe, (self.creds.host, P2P_PORT))
+                last_probe = now_ts
+
+            while (now := time.monotonic()) < deadline:
+                if (
+                    not fallback_active
+                    and now >= fallback_after
+                    and len(probes) > 1
+                ) or now - last_probe >= probe_interval:
+                    _send_probes(now)
                 try:
                     packet, address = self.sock.recvfrom(65535)
                 except TimeoutError:
-                    if (
-                        not fallback_active
-                        and time.monotonic() >= fallback_after
-                        and len(probes) > 1
-                    ):
-                        fallback_active = True
-                    if fallback_active:
-                        for probe in probes:
-                            self.sock.sendto(probe, (self.creds.host, P2P_PORT))
-                    else:
-                        self.sock.sendto(probes[0], (self.creds.host, P2P_PORT))
+                    _send_probes(time.monotonic())
                     continue
+                post_rx = time.monotonic()
+                if (
+                    not fallback_active
+                    and post_rx >= fallback_after
+                    and len(probes) > 1
+                ):
+                    _send_probes(post_rx)
                 active_candidates = candidates if fallback_active else candidates[:1]
                 matched = match_pppp_discovery_reply(packet, active_candidates)
                 if matched is None:
                     continue
                 matched_key, matched_cipher, plain = matched
+                self.ppp_fingerprint = extract_pppp_fingerprint(plain) or ""
                 self.p2p_key = matched_key
                 self.cipher = matched_cipher
                 if plain[:2] == b"\xf1\x41":
@@ -466,6 +484,7 @@ class OkamSession:
         self.authenticate_eye4(self.creds)
 
     def __exit__(self, *exc) -> None:
+        self.ppp_fingerprint = ""
         self._seen_error_rx.clear()
         self._media_capture_enabled = False
         self.clear_media_queue()

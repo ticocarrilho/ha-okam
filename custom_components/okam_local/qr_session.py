@@ -99,6 +99,8 @@ class QrPairingSession:
     failed_cooldowns: dict[str, float] = field(default_factory=dict)
     stop_event: asyncio.Event = field(default_factory=asyncio.Event)
     task: asyncio.Task[None] | None = None
+    cleanup_timeout: float = 15.0
+    _stop_task: asyncio.Task[None] | None = field(default=None, init=False)
     _result_index_by_key: dict[str, int] = field(default_factory=dict, repr=False)
     _sidebar_assigned: bool = field(default=False, repr=False)
 
@@ -158,9 +160,26 @@ class QrPairingSession:
     async def async_stop(self) -> None:
         """Stop the session and wait for any in-flight shielded camera to persist."""
         self.request_stop()
-        task = self.task
-        if task is not None and not task.done():
-            await task
+        if self.task is asyncio.current_task():
+            return
+        if self._stop_task is None:
+            self._stop_task = asyncio.create_task(self._finish_stop())
+        done, _ = await asyncio.wait([self._stop_task], timeout=self.cleanup_timeout)
+        if not done:
+            _LOGGER.warning("QR cleanup pending. Wait for camera storage and retry pairing.")
+            raise TimeoutError("QR pairing cleanup pending")
+        await self._stop_task
+
+    async def _finish_stop(self) -> None:
+        try:
+            if self.task is not None:
+                await asyncio.shield(self.task)
+        finally:
+            self._finish_cleanup()
+
+    def _finish_cleanup(self) -> None:
+        if self.task is None or self.task.done():
+            _ACTIVE_QR_WATCHERS.pop(id(self), None)
         if self.state in (STATE_RUNNING, STATE_STOPPING):
             self._mark_stopped()
         else:
@@ -213,23 +232,44 @@ class QrPairingSession:
 
 
 # Active pairing sessions keyed by the same high-entropy token used by QR_STORE.
+# Tracks token visibility for HTTP polling and status lookups only.
 QR_SESSIONS: dict[str, QrPairingSession] = {}
+
+# Internal registry of sessions whose background watcher task is still live.
+# Expired sessions are removed from QR_SESSIONS immediately, but remain here
+# until any in-flight shielded adoption commit completes and the task exits.
+QR_STARTUP_LOCK = asyncio.Lock()
+_ACTIVE_QR_WATCHERS: dict[int, QrPairingSession] = {}
+
+
+def _track_active_watcher(session: QrPairingSession) -> None:
+    if session.task is not None and not session.task.done():
+        _ACTIVE_QR_WATCHERS[id(session)] = session
+
+
+def _prune_finished_watchers() -> None:
+    for key, session in list(_ACTIVE_QR_WATCHERS.items()):
+        if session.task is None or session.task.done():
+            _ACTIVE_QR_WATCHERS.pop(key, None)
 
 
 def prune_expired_sessions(now: float | None = None) -> None:
-    """Expire and remove any sessions past their deadline."""
+    """Expire and hide sessions past their deadline while preserving live watchers."""
     for token, session in list(QR_SESSIONS.items()):
         current = session.monotonic_fn() if now is None else now
         if session.is_expired(current):
+            _track_active_watcher(session)
             session.request_stop()
             session._mark_expired()
             QR_SESSIONS.pop(token, None)
+    _prune_finished_watchers()
 
 
 def register_qr_session(session: QrPairingSession) -> None:
     """Register a pairing session by token after pruning expired entries."""
     prune_expired_sessions()
     QR_SESSIONS[session.token] = session
+    _track_active_watcher(session)
 
 
 def get_qr_session(token: str, now: float | None = None) -> QrPairingSession | None:
@@ -239,6 +279,7 @@ def get_qr_session(token: str, now: float | None = None) -> QrPairingSession | N
         return None
     current = session.monotonic_fn() if now is None else now
     if session.is_expired(current):
+        _track_active_watcher(session)
         session.request_stop()
         session._mark_expired()
         QR_SESSIONS.pop(token, None)
@@ -250,21 +291,24 @@ def remove_qr_session(token: str) -> QrPairingSession | None:
     """Remove and return a session from the registry (clears transient secrets)."""
     session = QR_SESSIONS.pop(token, None)
     if session is not None:
+        _track_active_watcher(session)
         session.clear_secrets()
         session._invoke_on_stop()
     return session
 
 
 async def async_stop_active_qr_sessions(exclude_token: str | None = None) -> None:
-    """Stop all active pairing sessions (e.g. before starting a replacement)."""
+    """Stop all active pairing sessions and await any live expired watchers."""
     prune_expired_sessions()
-    sessions = [
-        session
-        for token, session in list(QR_SESSIONS.items())
-        if token != exclude_token
-    ]
-    for session in sessions:
-        await session.async_stop()
+    seen: dict[int, QrPairingSession] = {}
+    for token, session in list(QR_SESSIONS.items()):
+        if token != exclude_token:
+            seen[id(session)] = session
+    for session in list(_ACTIVE_QR_WATCHERS.values()):
+        if session.token != exclude_token:
+            seen[id(session)] = session
+    await asyncio.gather(*(session.async_stop() for session in seen.values()))
+    _prune_finished_watchers()
 
 
 def _on_cooldown(
@@ -352,6 +396,10 @@ async def async_run_qr_session(
     - Owned hosts are ignored and marked seen; failed hosts enter retry cooldown.
     """
     adopted_any = False
+    current_task = asyncio.current_task()
+    if session.task is None and current_task is not None:
+        session.task = current_task
+    _ACTIVE_QR_WATCHERS[id(session)] = session
     try:
         while not session.stop_event.is_set():
             now = session.monotonic_fn()
@@ -602,6 +650,7 @@ async def async_run_qr_session(
             session._mark_expired()
         else:
             session._mark_stopped(now)
+        _ACTIVE_QR_WATCHERS.pop(id(session), None)
 
 
 def ensure_qr_session_started(
@@ -630,21 +679,34 @@ def ensure_qr_session_started(
             return existing
         session = existing
     else:
+        for watcher in list(_ACTIVE_QR_WATCHERS.values()):
+            if (
+                watcher.token == session.token
+                and watcher.task is not None
+                and not watcher.task.done()
+            ):
+                return watcher
         register_qr_session(session)
 
-    session.task = hass.async_create_task(
-        async_run_qr_session(
-            session,
-            hass,
-            scan_fn=scan_fn,
-            probe_fn=probe_fn,
-            adopt_fn=adopt_fn,
-            configured_identities_fn=configured_identities_fn,
-            existing_names_fn=existing_names_fn,
-            flow_init_fn=flow_init_fn,
-            scan_with_fingerprints_fn=scan_with_fingerprints_fn,
-            configured_host_fps_fn=configured_host_fps_fn,
-            backfill_fn=backfill_fn,
+    _ACTIVE_QR_WATCHERS[id(session)] = session
+    try:
+        session.task = hass.async_create_task(
+            async_run_qr_session(
+                session,
+                hass,
+                scan_fn=scan_fn,
+                probe_fn=probe_fn,
+                adopt_fn=adopt_fn,
+                configured_identities_fn=configured_identities_fn,
+                existing_names_fn=existing_names_fn,
+                flow_init_fn=flow_init_fn,
+                scan_with_fingerprints_fn=scan_with_fingerprints_fn,
+                configured_host_fps_fn=configured_host_fps_fn,
+                backfill_fn=backfill_fn,
+            )
         )
-    )
+    except Exception:
+        _ACTIVE_QR_WATCHERS.pop(id(session), None)
+        raise
+    _track_active_watcher(session)
     return session

@@ -50,6 +50,10 @@ STATUS_ADDED_RTSP_PENDING = "added_rtsp_pending"
 STATUS_ALREADY_ADDED = "already_added"
 STATUS_FAILED = "failed"
 
+# Strong references for shielded parallel bulk prepare+commit tasks so outer
+# cancellation cannot drop a camera whose preparation already started.
+_IN_FLIGHT_BULK_COMMITS: set[asyncio.Task[Any]] = set()
+
 T = TypeVar("T")
 
 
@@ -191,6 +195,7 @@ class BulkCameraResult:
     reason: str = ""
     transport_uid: str = ""
     vuid: str = ""
+    entry_id: str = ""
 
 
 @dataclass
@@ -308,7 +313,7 @@ async def async_create_bulk_entry(
                 transport_uid=payload.credentials.transport_uid,
                 vuid=payload.credentials.vuid,
             )
-        _LOGGER.warning("Bulk entry creation failed for %s: %s", payload.host, err)
+        _LOGGER.warning("Bulk entry creation failed for %s", payload.host)
         return BulkCameraResult(
             host=payload.host,
             name=payload.name,
@@ -326,6 +331,7 @@ async def async_create_bulk_entry(
             host=payload.host,
             name=payload.name,
             status=status,
+            entry_id=getattr(res.get("result"), "entry_id", "") or res.get("entry_id", ""),
             transport_uid=payload.credentials.transport_uid,
             vuid=payload.credentials.vuid,
         )
@@ -383,7 +389,9 @@ async def async_run_bulk_engine(
     each camera's entry is persisted completely before the next camera's
     `prepare_fn` begins. When `max_concurrency > 1`, `prepare_fn` calls are
     bounded by a semaphore while entry creation remains serialized and
-    staggered under a lock.
+    staggered under a lock; any camera that has already started `prepare_fn`
+    is shielded so outer cancellation still persists its prepared entry, while
+    queued cameras that have not started are not touched.
     """
     if not items:
         return []
@@ -476,15 +484,12 @@ async def async_run_bulk_engine(
     sem = asyncio.Semaphore(max_concurrency)
     create_lock = asyncio.Lock()
     created_any = False
+    cancelled = False
 
-    async def _run_one(item: T) -> BulkCameraResult:
+    async def _commit_prepared(prepared: BulkCameraPayload) -> BulkCameraResult:
         nonlocal created_any
-        async with sem:
-            prepared = await _prepare(item)
-        if isinstance(prepared, BulkCameraResult):
-            return _record(prepared)
         async with create_lock:
-            if created_any and stagger_seconds > 0:
+            if created_any and stagger_seconds > 0 and not cancelled:
                 await sleep_fn(stagger_seconds)
             created_any = True
             res = await async_create_bulk_entry(
@@ -492,4 +497,35 @@ async def async_run_bulk_engine(
             )
         return _record(res)
 
-    return list(await asyncio.gather(*(_run_one(item) for item in items)))
+    async def _run_started(item: T) -> BulkCameraResult:
+        prepared = await _prepare(item)
+        if isinstance(prepared, BulkCameraResult):
+            return _record(prepared)
+        return await _commit_prepared(prepared)
+
+    async def _run_one(item: T) -> BulkCameraResult:
+        async with sem:
+            if cancelled:
+                return _record(
+                    BulkCameraResult(
+                        host=_item_host(item),
+                        name=_item_name(item),
+                        status=STATUS_FAILED,
+                        reason="cancelled before camera preparation",
+                        transport_uid=_item_uid(item),
+                    )
+                )
+            commit_task = asyncio.create_task(_run_started(item))
+            _IN_FLIGHT_BULK_COMMITS.add(commit_task)
+            commit_task.add_done_callback(_IN_FLIGHT_BULK_COMMITS.discard)
+            return await asyncio.shield(commit_task)
+
+    tasks = [asyncio.create_task(_run_one(item)) for item in items]
+    try:
+        return list(await asyncio.gather(*tasks))
+    except asyncio.CancelledError:
+        cancelled = True
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        raise

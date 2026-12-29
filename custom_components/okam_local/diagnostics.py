@@ -15,6 +15,7 @@ from .const import (
     CONF_HOST,
     CONF_LOGIN_TOKEN,
     CONF_OWNER_PASSWORD,
+    CONF_P2P_KEY,
     CONF_PPP_FINGERPRINT,
     CONF_RTSP_PASSWORD,
     CONF_TRANSPORT_UID,
@@ -22,6 +23,8 @@ from .const import (
     CONF_VUID,
 )
 from .coordinator import OkamCoordinator
+
+_REDACTED = "**REDACTED**"
 
 TO_REDACT: set[str] = {
     # Config entry secrets & identifiers
@@ -32,10 +35,12 @@ TO_REDACT: set[str] = {
     CONF_DEVICE_PASSWORD,
     CONF_VUID,
     CONF_TRANSPORT_UID,
+    CONF_P2P_KEY,
     CONF_PPP_FINGERPRINT,
     CONF_RTSP_PASSWORD,
     CONF_EVENT_TOKEN,
     CONF_DETECTION_BASELINE,
+    "go2rtc_url",
     # Raw camera status / param keys that could expose identity or credentials
     "deviceid",
     "realdeviceid",
@@ -49,6 +54,15 @@ TO_REDACT: set[str] = {
     "dns1",
     "dns2",
     "ssid",
+    "wifi_ssid",
+    "ap_ssid",
+    "sta_ssid",
+    "wifiSsid",
+    "wifiSSID",
+    "bssid",
+    "wifi_bssid",
+    "ap_bssid",
+    "wifi_name",
     "wpa_psk",
     "wifi_wpa_psk",
     "pwd",
@@ -70,6 +84,34 @@ TO_REDACT: set[str] = {
     "timingPlanInfo",
 }
 
+_LOWER_REDACT_KEYS: frozenset[str] = frozenset(k.lower() for k in TO_REDACT)
+
+
+def _should_redact_key(key: Any) -> bool:
+    if not isinstance(key, str):
+        return False
+    low = key.lower()
+    return low in _LOWER_REDACT_KEYS or "ssid" in low or "bssid" in low
+
+
+def _redact_recursive(value: Any) -> Any:
+    """Recursively redact sensitive keys case-insensitively across nested data."""
+    if isinstance(value, dict):
+        return {
+            k: (_REDACTED if _should_redact_key(k) else _redact_recursive(v))
+            for k, v in value.items()
+        }
+    if isinstance(value, list):
+        return [_redact_recursive(item) for item in value]
+    if isinstance(value, tuple):
+        return [_redact_recursive(item) for item in value]
+    return value
+
+
+def _redact_mapping(mapping: dict[str, Any]) -> dict[str, Any]:
+    """Apply Home Assistant redaction plus recursive case-insensitive SSID/secret redaction."""
+    return _redact_recursive(async_redact_data(mapping, TO_REDACT))
+
 
 async def async_get_config_entry_diagnostics(
     hass: HomeAssistant, entry: ConfigEntry
@@ -80,8 +122,8 @@ async def async_get_config_entry_diagnostics(
     interval = coordinator.update_interval
     return {
         "entry": {
-            "data": async_redact_data(dict(entry.data), TO_REDACT),
-            "options": async_redact_data(dict(entry.options), TO_REDACT),
+            "data": _redact_mapping(dict(entry.data)),
+            "options": _redact_mapping(dict(entry.options)),
         },
         "coordinator": {
             "last_update_success": coordinator.last_update_success,
@@ -98,7 +140,6 @@ async def async_get_config_entry_diagnostics(
             "tracking_enable": data.tracking_enable,
             "motion_armed": data.motion_armed,
             "siren_status": data.siren_status,
-            "wifi_ssid": data.wifi_ssid,
         },
         "local_detection": (
             {
@@ -110,15 +151,15 @@ async def async_get_config_entry_diagnostics(
             else {"status": "disabled"}
         ),
         "liveview": (
-            coordinator.liveview_proxy.stats().as_diagnostics_dict()
+            _redact_mapping(coordinator.liveview_proxy.stats().as_diagnostics_dict())
             if getattr(coordinator, "liveview_proxy", None) is not None
             else {"status": "disabled"}
         ),
         "snapshot_cache": (
-            coordinator.snapshot_cache.stats.as_dict()
+            _redact_mapping(coordinator.snapshot_cache.stats.as_dict())
             if getattr(coordinator, "snapshot_cache", None) is not None
             else {"status": "disabled"}
         ),
-        "status": async_redact_data(dict(data.status), TO_REDACT),
-        "camera_params": async_redact_data(dict(data.camera_params), TO_REDACT),
+        "status": _redact_mapping(dict(data.status)),
+        "camera_params": _redact_mapping(dict(data.camera_params)),
     }

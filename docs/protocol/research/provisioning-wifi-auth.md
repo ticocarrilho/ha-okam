@@ -11,7 +11,7 @@ Partially open. `set_wifi.cgi` `authtype=4` (WPA2-PSK AES) association with expl
 - Does AP-mode or BLE provisioning leave the `AppBind` gate at `area=0` (cloud-free) like QR `"RS"`?
 - How do same-subnet HA auto-rediscovery end-to-end, `set_wifi.cgi` `authtype=2/3/5`, open-network reconnect, and `enable=0` behave live?
 
-## Findings / what was tried
+## Observations / what was tried
 
 ### Multi-camera cloud-free QR payload reuse (verified)
 

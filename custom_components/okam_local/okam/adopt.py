@@ -23,6 +23,7 @@ from dataclasses import dataclass
 
 from .cipher import DEFAULT_P2P_KEY
 from .commands import OkamClient
+from .hlp2p import probe_hlp2p
 from .session import Credentials, OkamError, OkamSession, SessionConfig, is_ok_result
 
 
@@ -60,6 +61,29 @@ def factory_credentials(
     )
 
 
+@dataclass(frozen=True)
+class AdoptionIdentity:
+    host: str
+    transport_uid: str = ""
+    fingerprint: str = ""
+    device_ids: tuple[str, ...] = ()
+    manual: bool = False
+
+    def confirm(self, host, session, status):
+        live = {str(status.get(k) or "").strip() for k in ("realdeviceid", "deviceid")}
+        live.discard("")
+        peer = getattr(session, "peer", None)
+        if (
+            (isinstance(peer, tuple) and peer[0] != host and host.replace(".", "").isdigit())
+            or host != self.host or not is_ok_result(status)
+            or not (self.manual or self.device_ids or self.transport_uid or self.fingerprint)
+            or (self.device_ids and set(self.device_ids) != live)
+            or (self.fingerprint and self.fingerprint != getattr(session, "ppp_fingerprint", ""))
+            or (self.transport_uid and probe_hlp2p(host) != self.transport_uid)
+        ):
+            raise OkamError("Camera identity changed or unavailable. Retry by manual IP.")
+
+
 def adopt(
     host: str,
     user_id: str,
@@ -69,6 +93,7 @@ def adopt(
     config: SessionConfig | None = None,
     transport_uid: str = "",
     p2p_key: str = DEFAULT_P2P_KEY,
+    expected: AdoptionIdentity | None = None,
 ) -> AdoptionResult:
     """Adopt an unbound camera. `user_id` may be any locally-unique numeric id."""
     new_password = _random_owner_password()
@@ -90,7 +115,14 @@ def adopt(
     )
     factory_client = OkamClient(factory)
 
+    identity = expected or AdoptionIdentity(host, transport_uid)
+    if identity.host != host or identity.transport_uid != transport_uid:
+        raise OkamError("Selection does not match adoption target")
     with OkamSession(factory, config) as session:
+        status = factory_client.request(
+            session, "get_status.cgi", [], expect="deviceid" if identity.device_ids else "result="
+        )
+        identity.confirm(host, session, status)
         # Bind first while factory password (888888) is still active, then rotate
         # owner password (both calls require the standard CGI auth params).
         factory_client.request(
@@ -129,6 +161,7 @@ def adopt(
             client = OkamClient(creds)
             vars_ = client.get_status(session).raw
             if is_ok_result(vars_):
+                identity.confirm(host, session, vars_)
                 creds.vuid = vars_.get("realdeviceid", "") or vars_.get("deviceid", "")
                 # unlock local RTSP (10554/10555) and ONVIF (10080) without rebooting
                 client.enable_rtsp_onvif(session, rtsp_password=rtsp_password)

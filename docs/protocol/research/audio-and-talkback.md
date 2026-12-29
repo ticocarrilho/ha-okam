@@ -15,7 +15,7 @@ Partially open (audio uplink/downlink unverified live). Static firmware analysis
 - What runtime conditions set `0xc0ea70` (`0x5f69d0`, `*(int8_t*)(0xc0ea1c + 84)`) to non-zero? No direct writer is visible in `encoder` static analysis (`0xc19db8` is resolved below as the Privacy Mode flag).
 - Do `cmd=2135` custom alarm voice download/playback and `callstatus.cgi` behave as expected live?
 
-## Resolved findings (static firmware analysis)
+## Resolved observations (static firmware analysis)
 
 ### 1. P2P channel 3 frame header & dual-codec state machine
 

@@ -5,7 +5,7 @@ Cameras under test:
 - O-KAM / VeePai camera, firmware `10.201.120.54`, newer `HLP2P` (V4) transport (verified 2026-12-16, including cross-subnet / double-NAT).
 - `BW4-Plus` battery camera, firmware `20.121.102.41`, classic `PPPP` transport (narrowly scoped community verification 2026-12-28 across three units: `get_status.cgi` double result header + auth, direct LAN channel-1 `livestream.cgi` media delivery/stop, and empty `snapshot.cgi`; other endpoints remain unverified on this build).
 
-App: O-KAM Pro (`com.okampro.oksmart`). Findings documented through firmware analysis and
+App: O-KAM Pro (`com.okampro.oksmart`). Observations documented through firmware analysis and
 behavioral testing for interoperability; no proprietary firmware binaries or copyrighted source
 code are distributed. Everything below was verified live against real devices unless marked otherwise.
 
@@ -113,6 +113,8 @@ code are distributed. Everything below was verified live against real devices un
 
 ## decoder_control.cgi (PTZ) - `?command=<N>&onestep=<0|1>&`
 
+Verified on `ZH161.8.53.31` (2026-12-14 baseline; individual items note newer dates below).
+
 | N | action | N | action |
 |---|---|---|---|
 | 0/1 | up / stop-up | 4/5 | left / stop-left |
@@ -120,7 +122,9 @@ code are distributed. Everything below was verified live against real devices un
 | 22/23 | guard cruise on/off | 25 | calibrate/center |
 | 26/27 | vertical patrol on/off | 28/29 | horizontal patrol on/off |
 | 30/31 | preset 1 set/goto | 32/33 ... 38/39 | presets 2-5 set/goto (firmware supports 16 slots: `30..61`) |
-| 62-66 | delete presets 1-5 (`62..77` for 16 slots) | 84 | no-op on `ZH161.8.53.31` (static jump-table decode, unverified live; see [research](research/control-and-params.md)) |
+| 62-66 | delete presets 1-5 (`62..77` for 16 slots) | | |
+
+- Static-only motor command `84` (unverified live) is tracked in [research/control-and-params.md](research/control-and-params.md).
 
 - `onestep` is strictly required by `CgiDecoderControl` (`0x4157f8`); omitting it silently skips
   `SendMotoCmd` while returning `ok`. `onestep=0`: continuous until stop; `onestep=1`: single step.
@@ -171,7 +175,7 @@ code are distributed. Everything below was verified live against real devices un
     separate from guard cruise (`decoder_control.cgi` commands `22`/`23`). Note: the mobile app
     UI describes a 1-minute return delay, whereas this firmware build hardcodes the 30/31-second
     idle counter (and 121-second P2P live-viewer hold).
-  - Full slot read: `trans_cmd_string.cgi?cmd=2161&command=0` (returned echo only on this unit).
+  - Full slot read (`cmd=2161`): unverified / echo-only; see [research/control-and-params.md](research/control-and-params.md).
 
 ## camera_control.cgi - `?param=<P>&value=<V>&`
 
@@ -199,12 +203,8 @@ Stream params through this CGI are inert on `ZH161.8.53.31` (live-verified 2026-
 - **2127**: `command=0&enable=<0|1>` humanoid tracking; `command=1` read → `enable, track_status`.
 - **4109** (verified 2026-12-22 on `ZH161.8.53.31`, readback + visual check): `command=0` read -> `osd_12h_mode` (`0` = 24-hour `%H:%M:%S`, `1` = 12-hour `%I:%M:%S %p`); `command=1&osd_12h_mode=<0|1>` write and echo. Verified read `0` -> write `1` -> readback `1`, overlay changed to 12-hour with AM/PM (`03:02:23 PM`). Always send `0` or `1` (see [research/control-and-params.md](research/control-and-params.md) for the `weekEnable` quirk).
 - **2017** (write and readback keys verified on `ZH161.8.53.31` 2026-12-19): `command=2&mark=212&motion_push_plan_enable=5&motion_push_plan1=2144989184&` latches humanoid push enable (`0x05`) and all-day schedule (`0x7fd9f000`, 00:00-23:59 all 7 days) into `/system/param/timingPlanInfo.ini` (bytes `100..103` and `116..119`). `mark=` presence is required (not compared against `212` in that handler). On `ZH161.8.53.31`, `enable=5` produced a natural humanoid event (~68s into a single 120s armed walk-in window), while `enable=6` was silent across 150s + 120s armed windows. Readback `command=11&mark=212&type=2&` returns `motion_push_enable` (live readback key) and `motion_push_plan1`; the write side remains `motion_push_plan_enable`. Stock-app stomp behavior remains open in [research/alarms-and-recording.md](research/alarms-and-recording.md).
-- **2101**: `command=1/2` telnet enable/disable (reboot clears; response prepends a `\x00` byte).
-- **2161**: `command=0` read preset slots (echo-only on this unit).
-- (from firmware/docs, untested live here: 2108 strobe /
-  `Alarm_autoCountdown`, 2123 detection zones `md_reign%d`/`pd_reign%d` `0..17`, 2135 custom alarm
-  voice, 2204 TF record resolution, 4100/4101 dual-lens linkage, 2400/2401 AI configs. Note:
-  `2106` is dead code and `2134` is not dispatched in `CgiGeneralTransor`.)
+- **2101** (live-verified on `10.201.120.54` 2026-12-16; see [research/firmware-and-hardware.md](research/firmware-and-hardware.md)): `command=1/2` telnet enable/disable (reboot clears; `\x00`-prefix response observation and `10.201.120.54` extra checks tracked in research).
+- Unverified / echo-only `trans_cmd_string.cgi` commands (`2161`, `2108`, `2123`, `2135`, `2204`, `4100`, `4101`, `2400`, `2401`, `2106`, `2134`) are tracked in [research/control-and-params.md](research/control-and-params.md).
 
 ## camera_control.cgi synthetic push probe & `/tmp/push.ini` multipart shapes (verified on `ZH161.8.53.31` 2026-12-18/19)
 
@@ -235,6 +235,8 @@ Stream params through this CGI are inert on `ZH161.8.53.31` (live-verified 2026-
 - A camera-native motion/humanoid binary sensor is not implementable on this firmware from these polling endpoints. For the `/tmp/push.ini` push-override path, see the section above and [research/alarms-and-recording.md](research/alarms-and-recording.md).
 
 ## Other endpoints verified live
+
+Verified on `ZH161.8.53.31` (2026-12-14 baseline unless an item specifies another date or firmware build, such as `BW4-Plus` `20.121.102.41` on 2026-12-28).
 
 - `get_status.cgi` - full device status (incl. `app_version`, e.g. `ZH161.8.53.31`, `haveMotor`, `support_mutil_sensor_stream`,
   `current_users/max_support_users` (max 4), `preset_value` bitmask, `watch_preset`).

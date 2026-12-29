@@ -51,7 +51,9 @@ from okam.placeholders import (  # noqa: E402
 from okam.session import Credentials, MediaFrame, OkamError  # noqa: E402
 from okam.snapshot_cache import (  # noqa: E402
     CameraPowerState,
+    GlobalSnapshotBudget,
     SnapshotCache,
+    get_default_snapshot_budget,
     parse_jpeg_dimensions,
 )
 
@@ -1079,6 +1081,196 @@ class TestLoopbackLiveViewProxy(unittest.IsolatedAsyncioTestCase):
             mgr.teardown_now()
             await server2.close()
 
+    async def test_stall_deadlines_audio_only_missing_keyframes_healthy_silent_and_disconnect(
+        self,
+    ) -> None:
+        # 1. Audio-only flood cannot bypass preamble_wait_timeout.
+        audio_bus = _FakeMediaBus()
+        mgr_audio = LiveViewSessionManager(
+            audio_bus.make_source,
+            ffmpeg_path="/fake/ffmpeg",
+            popen_factory=_FakeFfmpegProcess,
+            clock=_FakeClock(),
+            preamble_wait_timeout=0.12,
+            video_inactivity_timeout=5.0,
+        )
+        sub_audio = mgr_audio.acquire_viewer("audio_flood")
+        stop_audio = threading.Event()
+
+        def _flood_audio() -> None:
+            seq = 0
+            while not stop_audio.is_set():
+                audio_bus.push(_make_audio(seq))
+                seq += 1
+                time.sleep(0.005)
+
+        t_audio = threading.Thread(target=_flood_audio, daemon=True)
+        t_audio.start()
+        try:
+            deadline = time.monotonic() + 1.5
+            while mgr_audio.stats().streaming and time.monotonic() < deadline:
+                await asyncio.sleep(0.01)
+            self.assertFalse(mgr_audio.stats().streaming)
+            self.assertEqual(mgr_audio.stats().last_error, "preamble_timeout")
+            self.assertGreater(mgr_audio.stats().audio_frames_skipped, 0)
+            self.assertEqual(mgr_audio.stats().video_frames_fed, 0)
+            self.assertIs(sub_audio.queue.get(timeout=0.2), _END)
+        finally:
+            stop_audio.set()
+            await asyncio.to_thread(t_audio.join, 2.0)
+            sub_audio.close()
+            mgr_audio.teardown_now()
+
+        # 2. Continuous non-keyframe video flood cannot bypass preamble_wait_timeout.
+        p_bus = _FakeMediaBus()
+        mgr_p = LiveViewSessionManager(
+            p_bus.make_source,
+            ffmpeg_path="/fake/ffmpeg",
+            popen_factory=_FakeFfmpegProcess,
+            clock=_FakeClock(),
+            preamble_wait_timeout=0.12,
+            video_inactivity_timeout=5.0,
+        )
+        sub_p = mgr_p.acquire_viewer("no_keyframe")
+        stop_p = threading.Event()
+
+        def _flood_p() -> None:
+            seq = 0
+            while not stop_p.is_set():
+                if seq % 3 == 0:
+                    p_bus.push(_make_h264_params_only())
+                else:
+                    p_bus.push(_make_h264_p(seq))
+                seq += 1
+                time.sleep(0.005)
+
+        t_p = threading.Thread(target=_flood_p, daemon=True)
+        t_p.start()
+        try:
+            deadline = time.monotonic() + 1.5
+            while mgr_p.stats().streaming and time.monotonic() < deadline:
+                await asyncio.sleep(0.01)
+            self.assertFalse(mgr_p.stats().streaming)
+            self.assertEqual(mgr_p.stats().last_error, "preamble_timeout")
+            self.assertEqual(mgr_p.stats().video_frames_fed, 0)
+            self.assertIs(sub_p.queue.get(timeout=0.2), _END)
+        finally:
+            stop_p.set()
+            await asyncio.to_thread(t_p.join, 2.0)
+            sub_p.close()
+            mgr_p.teardown_now()
+
+        # 3. Healthy start followed by silence (or audio-only) hits video_inactivity_timeout
+        #    while preserving the server token for reconnect.
+        silent_bus = _FakeMediaBus()
+        spawned: list[_FakeFfmpegProcess] = []
+
+        def _spawn(cmd: list[str]) -> _FakeFfmpegProcess:
+            proc = _FakeFfmpegProcess(cmd)
+            spawned.append(proc)
+            return proc
+
+        mgr_silent = LiveViewSessionManager(
+            silent_bus.make_source,
+            ffmpeg_path="/fake/ffmpeg",
+            popen_factory=_spawn,
+            clock=_FakeClock(),
+            preamble_wait_timeout=2.0,
+            video_inactivity_timeout=0.15,
+        )
+        _gen, stable_tok = mgr_silent.prepare_stream_token()
+        sub_silent = mgr_silent.acquire_viewer("healthy_then_silent")
+        try:
+            silent_bus.push(_make_h264_idr(1, filler=64))
+            await asyncio.sleep(0.06)
+            self.assertTrue(mgr_silent.stats().streaming)
+            self.assertEqual(len(spawned), 1)
+            # Push audio only after healthy start; must not keep video watchdog alive.
+            silent_bus.push(_make_audio(2))
+            deadline = time.monotonic() + 1.5
+            while mgr_silent.stats().streaming and time.monotonic() < deadline:
+                await asyncio.sleep(0.01)
+            self.assertFalse(mgr_silent.stats().streaming)
+            self.assertEqual(
+                mgr_silent.stats().last_error, "video_inactivity_timeout"
+            )
+            self.assertTrue(mgr_silent.verify_token(stable_tok))
+            saw_end = False
+            for _ in range(16):
+                item = sub_silent.queue.get(timeout=0.2)
+                if item is _END:
+                    saw_end = True
+                    break
+                if item is None:
+                    break
+            self.assertTrue(saw_end)
+        finally:
+            sub_silent.close()
+            mgr_silent.teardown_now()
+
+        # 4. Explicit teardown does not get overwritten with a timeout error.
+        stop_bus = _FakeMediaBus()
+        mgr_stop = LiveViewSessionManager(
+            stop_bus.make_source,
+            ffmpeg_path="/fake/ffmpeg",
+            popen_factory=_FakeFfmpegProcess,
+            clock=_FakeClock(),
+            preamble_wait_timeout=0.5,
+            video_inactivity_timeout=0.5,
+        )
+        sub_stop = mgr_stop.acquire_viewer("explicit_stop")
+        await asyncio.sleep(0.03)
+        mgr_stop.teardown_now()
+        sub_stop.close()
+        self.assertIsNone(mgr_stop.stats().last_error)
+
+        # 5. Disconnected HTTP client waiting on an empty queue releases viewer and
+        #    allows idle teardown without ever receiving a video frame.
+        disc_clock = _FakeClock()
+        disc_bus = _FakeMediaBus()
+        mgr_disc = LiveViewSessionManager(
+            disc_bus.make_source,
+            ffmpeg_path="/fake/ffmpeg",
+            popen_factory=_FakeFfmpegProcess,
+            clock=disc_clock,
+            idle_timeout=5.0,
+            preamble_wait_timeout=10.0,
+            video_inactivity_timeout=10.0,
+        )
+        srv_disc = LoopbackLiveViewServer(mgr_disc)
+        port = await srv_disc.start()
+        try:
+            tok = urlsplit(srv_disc.stream_source()).password
+            assert tok is not None
+            reader, writer = await asyncio.open_connection("127.0.0.1", port)
+            b64 = base64.b64encode(
+                f"{BASIC_AUTH_USER}:{tok}".encode("latin-1")
+            ).decode("ascii")
+            writer.write(
+                f"GET {STREAM_PATH} HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{port}\r\n"
+                f"Authorization: Basic {b64}\r\n\r\n".encode("ascii")
+            )
+            await writer.drain()
+            headers = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=2.0)
+            self.assertIn(b"200 OK", headers)
+            self.assertEqual(mgr_disc.stats().active_viewers, 1)
+
+            # Close client socket while queue is empty.
+            writer.close()
+            await writer.wait_closed()
+
+            deadline = time.monotonic() + 1.5
+            while mgr_disc.stats().active_viewers > 0 and time.monotonic() < deadline:
+                await asyncio.sleep(0.01)
+            self.assertEqual(mgr_disc.stats().active_viewers, 0)
+            disc_clock.advance(5.0)
+            self.assertFalse(mgr_disc.stats().streaming)
+            self.assertEqual(mgr_disc.stats().idle_teardowns, 1)
+        finally:
+            mgr_disc.teardown_now()
+            await srv_disc.close()
+
     async def test_close_during_start_lock_contention(self) -> None:
         bus = _FakeMediaBus()
         mgr = LiveViewSessionManager(
@@ -1302,6 +1494,127 @@ class TestSnapshotCacheAndPlaceholders(unittest.IsolatedAsyncioTestCase):
             (await cache.resolve_for_state("bw4", CameraPowerState.OFFLINE, grab)).data
         )
         self.assertEqual(calls, 1)
+
+    async def test_global_snapshot_budget_across_two_instances(self) -> None:
+        clock = _SimpleClock()
+        # Default instances share the process-wide budget automatically.
+        default_a = SnapshotCache(clock=clock)
+        default_b = SnapshotCache(clock=clock)
+        self.assertIs(default_a._budget, get_default_snapshot_budget())
+        self.assertIs(default_b._budget, get_default_snapshot_budget())
+
+        # Custom budget with max_concurrent_grabs=1 across two instances verifies
+        # strict global serialization while preserving per-camera single-flight coalescing.
+        budget = GlobalSnapshotBudget(max_concurrent_grabs=1)
+        cache_a = SnapshotCache(ttl_seconds=10.0, clock=clock, global_budget=budget)
+        cache_b = SnapshotCache(ttl_seconds=10.0, clock=clock, global_budget=budget)
+
+        active = 0
+        peak = 0
+        a_started = asyncio.Event()
+        release_a = asyncio.Event()
+        b_started = asyncio.Event()
+        release_b = asyncio.Event()
+        jpg_a = _make_minimal_jpeg(640, 360, tag=b"camA")
+        jpg_b = _make_minimal_jpeg(640, 360, tag=b"camB")
+        calls_a = 0
+        calls_b = 0
+
+        async def grab_a() -> bytes:
+            nonlocal active, peak, calls_a
+            calls_a += 1
+            active += 1
+            peak = max(peak, active)
+            a_started.set()
+            try:
+                await release_a.wait()
+                return jpg_a
+            finally:
+                active -= 1
+
+        async def grab_b() -> bytes:
+            nonlocal active, peak, calls_b
+            calls_b += 1
+            active += 1
+            peak = max(peak, active)
+            b_started.set()
+            try:
+                await release_b.wait()
+                return jpg_b
+            finally:
+                active -= 1
+
+        # Two waiters on cam_a coalesce on one global slot; cam_b queues behind cam_a.
+        t_a1 = asyncio.create_task(cache_a.get_or_fetch("cam_a", grab_a))
+        await a_started.wait()
+        t_a2 = asyncio.create_task(cache_a.get_or_fetch("cam_a", grab_a))
+        t_b = asyncio.create_task(cache_b.get_or_fetch("cam_b", grab_b))
+        await asyncio.sleep(0.02)
+
+        self.assertFalse(b_started.is_set())
+        mid_stats = cache_a.stats.as_dict()
+        self.assertEqual(mid_stats["global_max_concurrent_grabs"], 1)
+        self.assertEqual(mid_stats["global_active_grabs"], 1)
+        self.assertEqual(mid_stats["global_queued_waiters"], 1)
+        self.assertEqual(mid_stats["global_wait_events"], 1)
+
+        release_a.set()
+        await asyncio.wait_for(b_started.wait(), timeout=2.0)
+        release_b.set()
+
+        r_a1, r_a2, r_b = await asyncio.gather(t_a1, t_a2, t_b)
+        self.assertEqual(peak, 1)
+        self.assertEqual(calls_a, 1)
+        self.assertEqual(calls_b, 1)
+        self.assertEqual(r_a1.data, jpg_a)
+        self.assertEqual(r_a2.data, jpg_a)
+        self.assertTrue(r_a2.coalesced)
+        self.assertEqual(r_b.data, jpg_b)
+
+        end_stats = cache_b.stats.as_dict()
+        self.assertEqual(end_stats["global_active_grabs"], 0)
+        self.assertEqual(end_stats["global_queued_waiters"], 0)
+        self.assertEqual(end_stats["global_peak_active_grabs"], 1)
+        self.assertEqual(end_stats["global_grabs_started"], 2)
+        self.assertEqual(end_stats["global_grabs_succeeded"], 2)
+        self.assertEqual(end_stats["global_grabs_failed"], 0)
+        self.assertEqual(end_stats["global_entry_count"], 2)
+        self.assertEqual(end_stats["global_total_bytes"], len(jpg_a) + len(jpg_b))
+
+        # Verify default shared budget also enforces bound <= default max across 2 instances.
+        d_budget = get_default_snapshot_budget()
+        before_waits = d_budget.wait_events
+        d_active = 0
+        d_peak = 0
+        all_started_cap = asyncio.Event()
+        release_all = asyncio.Event()
+        count = d_budget.max_concurrent_grabs + 1
+
+        async def _d_grab() -> bytes:
+            nonlocal d_active, d_peak
+            d_active += 1
+            d_peak = max(d_peak, d_active)
+            if d_active == d_budget.max_concurrent_grabs:
+                all_started_cap.set()
+            try:
+                await release_all.wait()
+                return _make_minimal_jpeg(320, 240, tag=b"def")
+            finally:
+                d_active -= 1
+
+        tasks = [
+            asyncio.create_task(
+                (default_a if i % 2 == 0 else default_b).get_or_fetch(f"d{i}", _d_grab)
+            )
+            for i in range(count)
+        ]
+        await asyncio.wait_for(all_started_cap.wait(), timeout=2.0)
+        await asyncio.sleep(0.02)
+        self.assertLessEqual(d_peak, d_budget.max_concurrent_grabs)
+        release_all.set()
+        await asyncio.gather(*tasks)
+        self.assertLessEqual(d_peak, d_budget.max_concurrent_grabs)
+        self.assertGreater(d_budget.wait_events, before_waits)
 
 
 def _load_camera_module():

@@ -174,7 +174,7 @@
       },
       "qr_experimental": {
         "title": "WiFi pairing session (QR code, experimental)",
-        "description": "Set up 1 camera or a batch using one QR code (stays active for **30 minutes**).\n\n- Power on each camera in pairing mode (hold reset if paired before).\n- Enter your **2.4 GHz** WiFi details (5 GHz is not supported).\n- Hold the QR **15-25 cm** at each lens, wait for **Wireless connected**, then move to the next.\n- Open the QR link on a second screen for live counts and optional sound chimes.\n- Cameras are auto-named (`Prefix 01`, `Prefix 02`, ...); rename them later on each camera's device page.\n- Enable the **O-KAM cameras** sidebar panel below now (applies to the first added camera; disable later in **Configure** and restart Home Assistant).\n- Motion alerts go to **Home Assistant** by default (no O-KAM app is paired; changeable on each camera's device page).\n- Tap **Submit** when done; the session also auto-stops after **30 minutes**.\n- WiFi password stays in memory only while building the QR (never saved).",
+        "description": "Pair 1 or more cameras with one QR code (runs for **30 minutes**).\n\n- Put each camera in pairing mode (2.4 GHz WiFi only).\n- Show the QR **15-25 cm** from each lens until it says **Wireless connected**.\n- Cameras auto-name (`Prefix 01`, `02`, ...) and send motion alerts to **Home Assistant** by default.\n- Your WiFi password stays in memory only (never saved).\n- Tap **Submit** when done.",
         "data": {
           "wifi_ssid": "2.4 GHz WiFi name (SSID)",
           "wifi_password": "WiFi password (leave blank for open WiFi)",
@@ -184,12 +184,12 @@
         },
         "data_description": {
           "rtsp_password": "Password for live video. Leave 888888 unless you want to set your own.",
-          "sidebar_panel": "Optional sidebar view for previews, quick rename, and spotlight identify. Enabled on the first added camera in this session (disable later in Configure and restart Home Assistant)."
+          "sidebar_panel": "Optional sidebar view. Enabled on the first camera added (disable later in Configure and restart Home Assistant)."
         }
       },
       "qr_show": {
         "title": "Pairing session active",
-        "description": "![WiFi QR code]({qr_image})\n\n- **Session status (when opened):** {added_count} added, {failed_count} failed · ~{minutes_left} min left (open the link below for live counts).\n- Hold the QR **15-25 cm** in front of each camera lens.\n- Wait for the chime and **Wireless connected**, then move to the next camera.\n- If you are not watching the live link, wait **~15-20 seconds** after the last camera says **Wireless connected** before tapping **Submit** so Home Assistant finishes adding it.\n- Open the link below in another tab or second screen for live updates, optional chimes, and **Stop session**.\n- Closing this dialog leaves the session running so a second screen can keep pairing; tap **Submit** here or **Stop session** on the QR page when done (otherwise it auto-stops after **30 minutes**, and starting a new QR session stops this one).\n- Warning: the QR encodes your WiFi password. Stopping invalidates the link immediately; shred any printout after setup.\n\n```text\n{qr_url}\n```"
+        "description": "![WiFi QR code]({qr_image})\n\n- Status: **{added_count}** added, **{failed_count}** failed · ~**{minutes_left}** min left.\n- Hold **15-25 cm** from each lens until **Wireless connected**.\n- Wait **15-20 s** after the last chime, then tap **Submit**.\n- Open the link below for live counts, chimes, or **Stop session**.\n- Warning: the QR contains your WiFi password; destroy any printout after setup.\n\n```text\n{qr_url}\n```"
       },
       "qr_summary": {
         "title": "QR pairing summary",
@@ -216,7 +216,7 @@
       "invalid_input": "That entry is too long or contains characters the camera cannot use. Shorten it and try again.",
       "cannot_connect": "Could not reach the camera. Check that it is powered on and on the same network.",
       "camera_timeout": "The camera did not answer in time. It may be waking up or busy - check it is powered on, then try again.",
-      "adopt_failed": "Setup failed - the camera did not accept the new credentials. Try again or power-cycle the camera.",
+      "adopt_failed": "Setup failed. Check the camera identity and retry with its exact IP.",
       "auth_failed": "The camera rejected that password. Double-check that Enable clear text password is ON and you tapped Submit in the O-KAM app.",
       "still_owned": "The camera is still paired to the O-KAM app. Tap Delete Device in the app, wait ~15 seconds, and try again.",
       "invalid_ssid": "Enter a valid WiFi network name.",
@@ -224,6 +224,7 @@
       "cloud_user_not_found": "No O-KAM account found with that email or username.",
       "cloud_auth_failed": "Wrong O-KAM password (or temporary login lock after repeated failures - wait a few minutes before retrying).",
       "cloud_connect_failed": "Could not reach the O-KAM cloud service. Check Home Assistant's internet connection and try again.",
+      "identity_unavailable": "Camera identity unavailable. Check the IP and retry manual setup.",
       "cloud_camera_not_matched": "Signed in, but none of the cameras on this O-KAM account matched that IP address. Check that you picked the right camera.",
       "invalid_subnet": "Enter a valid IPv4 subnet or IP (for example 192.168.20.0/24, 192.168.20.*, or 192.168.20.50).",
       "subnet_too_large": "That subnet is too large to scan. Enter a /24 subnet or smaller (up to 254 addresses).",
@@ -231,6 +232,9 @@
       "subnet_all_configured": "All O-KAM cameras found in that subnet are already configured."
     },
     "abort": {
+      "camera_identity_conflict": "Camera identity changed. Check the saved entry and retry.",
+      "credential_save_failed": "Could not save camera credentials. Check storage and retry pairing.",
+      "qr_cleanup_pending": "Previous pairing is still saving. Wait and retry.",
       "already_configured": "This camera is already configured.",
       "already_in_progress": "Setup for this camera is already in progress.",
       "reconfigured": "Camera settings updated and reloaded.",
@@ -269,7 +273,7 @@
               "event_strict_peer": "Require matching camera IP"
             },
             "data_description": {
-              "go2rtc_url": "Optional (for example http://127.0.0.1:1984). Leave blank to use Home Assistant's built-in stream.",
+              "go2rtc_url": "Optional (for example http://go2rtc:1984). Leave blank to use Home Assistant's built-in stream.",
               "login_token": "Filled automatically during setup. Leave unchanged unless restoring.",
               "event_port": "Used only when Home Assistant runs HTTPS (default 3002; camera cannot use TLS).",
               "event_strict_peer": "Optional hardening. Leave off if Docker NAT rewrites the camera source IP."
@@ -315,7 +319,7 @@
       },
       "wifi_confirm": {
         "title": "Confirm WiFi change",
-        "description": "Ready to move camera at **{host}** to:\n\n- **SSID:** \"{ssid}\"\n- **Security:** {security}{subnet_line}\n\nBefore continuing:\n\n- The camera disconnects and reconnects.\n- It may return at a different IP address.\n- If the new network is on a different subnet/VLAN, Home Assistant scans any subnet you entered (if UDP discovery reaches it) and asks for the new IP or subnet if it is not found.\n- Open (no-password) networks save the new settings, but may require power-cycling the camera to connect.\n- Stay near the camera and keep QR setup ready if the password is wrong.",
+        "description": "Move **{host}** to:\n\n- **SSID:** \"{ssid}\"\n- **Security:** {security}{subnet_line}\n\n- The camera will reconnect and may get a new IP.\n- Open networks may need a power cycle to connect.\n- Keep QR setup ready if the password is wrong.",
         "data": {
           "confirm_reachable": "Home Assistant can reach the new network (same subnet/VLAN, or routed with UDP allowed)"
         }

@@ -590,7 +590,13 @@ class TestIntegrationPlumbingAndPersistence(unittest.IsolatedAsyncioTestCase):
                 "ign_1", {}, unique_id=f"ppp:{FP_SYNTH_A}", source="ignore"
             )
 
-        ign_flow.async_set_unique_id = _set_uid_ignored
+        ignored = await _set_uid_ignored(None)
+        ign_flow.hass.config_entries.async_entries.side_effect = lambda domain: (
+            [] if removed_ids else [ignored]
+        )
+        async def select_ignored(*args, **kwargs):
+            return ignored
+        ign_flow.async_set_unique_id = select_ignored
         ign_res = await ign_flow.async_step_finish()
         self.assertEqual(ign_res["type"], "create_entry")
         self.assertEqual(removed_ids, ["ign_1"])
@@ -680,7 +686,7 @@ class TestIntegrationPlumbingAndPersistence(unittest.IsolatedAsyncioTestCase):
             seen_tuids.append(tuid)
             return _FakeProbeSession()
 
-        def _fake_probe_on_session(host, cam, tuid, _session):
+        def _fake_probe_on_session(host, cam, tuid, _session, _account):
             seen_tuids.append(tuid)
             return cf_mod._StagedCloudCamera(
                 host=host,
@@ -934,7 +940,7 @@ class TestIntegrationPlumbingAndPersistence(unittest.IsolatedAsyncioTestCase):
             patch.object(
                 cf_mod,
                 "_read_status_and_webpwd",
-                return_value=({"ExUserSwitch": "1"}, "LIVE-30", "rtsp-pw"),
+                return_value=({"ExUserSwitch": "1", "realdeviceid": "LIVE-30"}, "LIVE-30", "rtsp-pw"),
             ),
             patch.object(cf_mod, "BULK_ADOPT_STAGGER_SECONDS", 0.0),
         ):

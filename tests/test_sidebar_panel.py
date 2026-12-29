@@ -2130,6 +2130,149 @@ async function main() {
     assert.strictEqual(panel._visiblePreviews.has("camera.a_sub"), false);
     panel.disconnectedCallback();
   }
+
+  // A rejected subscription retries once without duplicating the other listener.
+  {
+    const env = createTestEnv();
+    const panel = new env.Panel();
+    const calls = [];
+    const connection = {
+      subscribeEvents(cb, type) {
+        calls.push(type);
+        if (calls.length === 1) return Promise.reject(new Error("transient"));
+        return () => {};
+      }
+    };
+    let resolveDevices;
+    const devices = new Promise(resolve => { resolveDevices = resolve; });
+    panel.connectedCallback();
+    panel.hass = { states: {}, connection, callWS: () => devices };
+    await new Promise(r => setImmediate(r));
+    for (const t of env.timeouts.filter(t => !t.cleared)) { t.cleared = true; t.fn(); }
+    assert.deepStrictEqual(calls, ["device_registry_updated", "entity_registry_updated", "device_registry_updated"]);
+    panel.disconnectedCallback();
+    resolveDevices([]);
+    await new Promise(r => setImmediate(r));
+    assert.strictEqual(panel._registryLoaded, false);
+  }
+
+  // B12: External registry events debounce refetch, preserve targeted patching, and unsubscribe on disconnect
+  {
+    const env = createTestEnv();
+    const panel = new env.Panel();
+    let devices = [
+      { id: "dev_a", name: "Cam A", name_by_user: "Cam A" },
+    ];
+    let entities = [
+      { platform: "okam_local", device_id: "dev_a", entity_id: "camera.a_main", unique_id: "u1_main" },
+      { platform: "okam_local", device_id: "dev_a", entity_id: "switch.a_osd", unique_id: "u1_osd" },
+    ];
+    let wsListCalls = 0;
+    const callWS = (msg) => {
+      if (msg.type === "config/device_registry/list") {
+        wsListCalls += 1;
+        return Promise.resolve(devices.map((d) => ({ ...d })));
+      }
+      if (msg.type === "config/entity_registry/list") {
+        return Promise.resolve(entities.map((e) => ({ ...e })));
+      }
+      return Promise.resolve({});
+    };
+    const handlers = new Map();
+    const unsubCounts = new Map();
+    const connection = {
+      subscribeEvents(cb, eventType) {
+        handlers.set(eventType, cb);
+        return Promise.resolve(() => {
+          unsubCounts.set(eventType, (unsubCounts.get(eventType) || 0) + 1);
+          handlers.delete(eventType);
+        });
+      },
+    };
+    const states = {
+      "camera.a_main": { state: "idle", attributes: { entity_picture: "/api/a?1" } },
+      "switch.a_osd": { state: "off", attributes: {} },
+      "camera.b_main": { state: "idle", attributes: { entity_picture: "/api/b?1" } },
+      "switch.b_osd": { state: "off", attributes: {} },
+    };
+
+    panel.connectedCallback();
+    panel.hass = { states, callService, callWS, connection };
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+
+    assert.strictEqual(handlers.has("device_registry_updated"), true);
+    assert.strictEqual(handlers.has("entity_registry_updated"), true);
+    assert.strictEqual(wsListCalls, 1);
+    assert.strictEqual(panel.shadowRoot.querySelectorAll("article.camera-block").length, 1);
+
+    const rootA0 = panel.shadowRoot.querySelectorAll("article.camera-block")[0];
+    let rebuilds = 0;
+    const origRebuild = panel._rebuildStructure.bind(panel);
+    panel._rebuildStructure = (...a) => { rebuilds += 1; return origRebuild(...a); };
+
+    const flushTimeouts = async () => {
+      const pending = env.timeouts.filter((t) => !t.cleared);
+      for (const t of pending) {
+        t.cleared = true;
+        t.fn();
+      }
+      await new Promise((r) => setImmediate(r));
+      await new Promise((r) => setImmediate(r));
+    };
+
+    // Burst of unrelated updates should be ignored without refetching.
+    handlers.get("device_registry_updated")({
+      data: { action: "update", device_id: "other_dev" },
+    });
+    handlers.get("entity_registry_updated")({
+      data: { action: "update", entity_id: "sensor.unrelated" },
+    });
+    await flushTimeouts();
+    assert.strictEqual(wsListCalls, 1);
+
+    // External rename on existing device debounces burst and updates header in place (no structural rebuild).
+    devices = [{ id: "dev_a", name: "Cam A", name_by_user: "Cam A Renamed" }];
+    handlers.get("device_registry_updated")({
+      data: { action: "update", device_id: "dev_a" },
+    });
+    handlers.get("device_registry_updated")({
+      data: { action: "update", device_id: "dev_a" },
+    });
+    assert.strictEqual(env.timeouts.filter((t) => !t.cleared).length, 1);
+    await flushTimeouts();
+    assert.strictEqual(wsListCalls, 2);
+    assert.strictEqual(rebuilds, 0);
+    assert.strictEqual(panel.shadowRoot.querySelectorAll("article.camera-block")[0], rootA0);
+    assert.strictEqual(panel.shadowRoot.querySelectorAll("h2")[0].textContent, "Cam A Renamed");
+
+    // Externally added camera triggers debounced refetch and rebuilds cards.
+    devices = [
+      { id: "dev_a", name: "Cam A", name_by_user: "Cam A Renamed" },
+      { id: "dev_b", name: "Cam B", name_by_user: "Cam B" },
+    ];
+    entities = [
+      ...entities,
+      { platform: "okam_local", device_id: "dev_b", entity_id: "camera.b_main", unique_id: "u2_main" },
+      { platform: "okam_local", device_id: "dev_b", entity_id: "switch.b_osd", unique_id: "u2_osd" },
+    ];
+    handlers.get("device_registry_updated")({ data: { action: "create", device_id: "dev_b" } });
+    handlers.get("entity_registry_updated")({ data: { action: "create", entity_id: "camera.b_main" } });
+    assert.strictEqual(env.timeouts.filter((t) => !t.cleared).length, 1);
+    await flushTimeouts();
+    assert.strictEqual(wsListCalls, 3);
+    assert.strictEqual(rebuilds, 1);
+    assert.strictEqual(panel.shadowRoot.querySelectorAll("article.camera-block").length, 2);
+
+    // Disconnect unsubscribes both registry listeners and cancels pending debounce.
+    handlers.get("device_registry_updated")({ data: { action: "create", device_id: "dev_c" } });
+    panel.disconnectedCallback();
+    assert.strictEqual(unsubCounts.get("device_registry_updated"), 1);
+    assert.strictEqual(unsubCounts.get("entity_registry_updated"), 1);
+    assert.strictEqual(env.timeouts.filter((t) => !t.cleared).length, 0);
+    await flushTimeouts();
+    assert.strictEqual(wsListCalls, 3);
+  }
 }
 
 main().catch((err) => {

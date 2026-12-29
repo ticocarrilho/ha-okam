@@ -117,6 +117,7 @@ def _make_fake_camera_io(
                     raw={
                         "result": "0",
                         "realdeviceid": spec["vuid"],
+                        "deviceid": spec.get("deviceid", ""),
                         "ExUserSwitch": spec.get("ex_user_switch", "1"),
                     }
                 )
@@ -1280,7 +1281,7 @@ class TestCloudMatcherEfficiency(unittest.IsolatedAsyncioTestCase):
                     await asyncio.wait_for(host_a_claimed.wait(), timeout=2.0)
                 return _StubSession(None)
             if name == "_probe_cloud_candidate_on_session":
-                host, cam, _tuid, _sess = args
+                host, cam, _tuid, _sess, _candidates = args
                 attempts[host].append(cam.uid)
                 if host == "198.51.100.1" and cam.uid == "UID-1":
                     return cf_mod._StagedCloudCamera(
@@ -2471,6 +2472,682 @@ class TestBw4AccountMatchingFixes(unittest.IsolatedAsyncioTestCase):
             events,
             ["open", "status:pw-1", "status:pw-2", "close", "open", "status:pw-2", "close"],
         )
+
+
+class TestSafetyFixes(unittest.IsolatedAsyncioTestCase):
+    async def test_single_empty_status_ids_never_enable_streaming(self):
+        _, cf = _load_modules()
+        flow = cf.OkamConfigFlow()
+        flow.hass, created, _ = _make_fake_hass(cf)
+        flow.context = {}
+        host = flow._selected_host = "192.0.2.29"
+        session, client, calls = _make_fake_camera_io({
+            host: {"vuid": "", "accept_pwd": "pw", "accept_tuid": "",
+                   "ex_user_switch": "0", "web_pwd": ""}
+        }, error_cls=cf.OkamError)
+        cam = CloudCameraRecord("DEV-A", "A", "pw", "1", "tok")
+        with (
+            patch.object(cf, "OkamSession", session),
+            patch.object(cf, "OkamClient", client),
+            patch.object(cf, "probe_hlp2p", return_value=""),
+            patch.object(cf, "fetch_cloud_cameras", return_value=[cam]),
+        ):
+            result = await flow.async_step_keep_app_cloud(
+                {"cloud_account": "user@example.com", "cloud_password": "pw"}
+            )
+        self.assertEqual(result["errors"]["base"], "identity_unavailable")
+        self.assertFalse(created)
+        self.assertIsNone(flow._new_creds)
+        self.assertFalse(any(c[1] == "enable_rtsp_onvif" for c in calls))
+
+    async def test_interactive_identity_and_reactivation(self):
+        from okam.session import Credentials
+
+        _, cf = _load_modules()
+        host = "192.0.2.19"
+        fp = "a" * 32
+        entry = _FakeEntry("existing", "Old", {
+            "host": host, "ppp_fingerprint": fp, "transport_uid": "unexpected",
+        }, unique_id="ppp:" + fp, options={"login_token": "stale"})
+        entry.disabled_by = "user"
+        hass, _, _ = _make_fake_hass(cf, entries=[entry])
+        flow = cf.OkamConfigFlow()
+        flow.hass = hass
+        flow.context = {}
+        flow._ppp_fingerprints[host] = fp
+        flow._new_creds = Credentials(host, "pw", "1", login_token="fresh")
+        flow._camera_name = "Hall"
+        flow._adopted_unbound = True
+        for key in ("transport_uid", "vuid"):
+            entry.data[key] = "unexpected"
+            self.assertEqual((await flow.async_step_finish())["reason"], "camera_identity_conflict")
+            del entry.data[key]
+
+        def update(target, **values):
+            self.assertEqual(target.disabled_by, "user")
+            vars(target).update(values)
+
+        async def enable(entry_id, disabled_by):
+            self.assertEqual(entry.data["login_token"], "fresh")
+            self.assertNotIn("login_token", entry.options)
+            entry.disabled_by = disabled_by
+
+        hass.config_entries.async_update_entry = update
+        hass.config_entries.async_set_disabled_by = enable
+        self.assertEqual((await flow.async_step_finish())["reason"], "reconfigured")
+        self.assertIsNone(entry.disabled_by)
+
+    async def test_adopt_unbound_cancel_after_rotation_persists_once(self):
+        await self._cancel_and_save("create")
+
+    async def test_partial_creation_disables_only_returned_id(self):
+        await self._cancel_and_save("partial_create")
+
+    async def test_finish_failure_recovers_rotation(self):
+        await self._cancel_and_save("finish_error")
+
+    async def test_update_exceptions_and_identity_change(self):
+        _, cf = _load_modules()
+        for mode in ("retry", "twice", "identity"):
+            original = _FakeEntry("original", "Old", {})
+            other = _FakeEntry("other", "Other", {})
+            hass, _, _ = _make_fake_hass(cf, entries=[original, other])
+            calls = []
+
+            def update(entry, **values):
+                self.assertIs(entry, original)
+                calls.append(entry)
+                if mode == "identity":
+                    entry.data["vuid"] = "changed"
+                if mode != "retry" or len(calls) == 1:
+                    raise OSError("secret")
+                vars(entry).update(values)
+
+            async def disable(entry_id, value):
+                self.assertEqual(entry_id, "original")
+                original.disabled_by = value
+
+            async def reload(entry_id):
+                self.assertEqual(entry_id, "original")
+
+            hass.config_entries.async_update_entry = update
+            hass.config_entries.async_set_disabled_by = disable
+            hass.config_entries.async_reload = reload
+            save = cf._save_credentials(
+                hass, original, lambda: other if original.data.get("vuid") else original,
+                "New", {"login_token": "fresh"}, {},
+            )
+            if mode == "retry":
+                await save
+                self.assertEqual(original.data["login_token"], "fresh")
+            else:
+                with self.assertLogs(cf._LOGGER, "WARNING") as logs, self.assertRaisesRegex(
+                    RuntimeError, "Check entry storage"
+                ):
+                    await save
+                self.assertIn("confirmed disabled", str(logs.output))
+                self.assertNotIn("secret", str(logs.output))
+            self.assertEqual(len(calls), 1 if mode == "identity" else 2)
+            self.assertEqual(other.data, {})
+
+    async def test_detached_duplicate_race_updates_real_entry(self):
+        await self._cancel_and_save("duplicate")
+
+    async def test_detached_failed_save_retries_and_logs_safely(self):
+        await self._cancel_and_save("failed")
+
+    async def test_detached_recovery_identity_and_persistence(self):
+        for outcome in ("transport", "fingerprint", "unique", "multiple", "legacy",
+                        "stale", "unreadable", "disabled", "repair"):
+            with self.subTest(outcome=outcome):
+                await self._cancel_and_save(outcome)
+
+    async def _cancel_and_save(self, outcome):
+        from okam.adopt import AdoptionResult
+        from okam.session import Credentials
+
+        _, cf_mod = _load_modules()
+        hass, created, _ = _make_fake_hass(cf_mod)
+        flow = cf_mod.OkamConfigFlow()
+        flow.hass = hass
+        flow.context = {}
+        flow._selected_host = "198.51.100.44"
+        flow._hlp2p_uids["198.51.100.44"] = "VPTN-44"
+
+        init = hass.config_entries.flow.async_init
+        attempts = []
+        events = []
+        if outcome == "fingerprint":
+            flow._hlp2p_uids.clear()
+            flow._ppp_fingerprints[flow._selected_host] = "a" * 32
+        if outcome in ("transport", "fingerprint", "unique", "multiple", "legacy", "stale", "disabled", "repair"):
+            data = {"host": flow._selected_host, "vuid": "VUID-44"}
+            unique = "VUID-44"
+            if outcome == "transport":
+                data["transport_uid"] = "VPTN-45"
+            if outcome == "fingerprint":
+                data["ppp_fingerprint"] = "b" * 32
+            if outcome == "unique":
+                unique = "VUID-45"
+            if outcome == "legacy":
+                del data["vuid"]
+                unique = flow._selected_host
+            for idx in range(2 if outcome == "multiple" else 1):
+                created.append(_FakeEntry(str(idx), "Old", data,
+                    options={"login_token": "stale", "rtsp_password": "old"}, unique_id=unique))
+            if outcome == "disabled":
+                created[0].disabled_by = "user"
+
+        async def enable(entry_id, disabled_by):
+            if disabled_by:
+                events.append("disable")
+                created[0].disabled_by = disabled_by
+                return
+            events.append("enable")
+            created[0].disabled_by = disabled_by
+            await reload(entry_id)
+
+        async def reload(entry_id):
+            self.assertNotIn("login_token", created[0].options)
+            self.assertEqual(created[0].data["login_token"], "rotated-token")
+            events.append("reload")
+
+        hass.config_entries.async_set_disabled_by = enable
+        hass.config_entries.async_reload = reload
+
+        async def race(*args, **kwargs):
+            attempts.append(outcome)
+            if outcome == "failed":
+                return {"type": "abort", "reason": "invalid_input"}
+            if outcome == "duplicate":
+                created.append(_FakeEntry(
+                    "race", "Old", {"host": flow._selected_host, "transport_uid": "VPTN-44"},
+                    options={"login_token": "stale"}, unique_id="VPTN-44",
+                ))
+            result = await init(*args, **kwargs)
+            if outcome == "partial_create":
+                result["result"] = created[0]
+                created[0].data = {"host": "192.0.2.20", "vuid": "different"}
+                created[0].unique_id = "different"
+                created.append(_FakeEntry("other", "Other", {"host": flow._selected_host}))
+            if outcome == "unreadable":
+                created[0].options["login_token"] = "stale"
+            return result
+
+        def update(entry, *, title, data, options):
+            events.append("update")
+            entry.title, entry.data = title, data
+            if outcome != "stale" and not (outcome == "repair" and events == ["update"]):
+                entry.options = options
+
+        hass.config_entries.flow.async_init = race
+        hass.config_entries.async_update_entry = update
+        rotated_event = threading.Event()
+        release_event = threading.Event()
+        rotated_creds = Credentials(
+            host="198.51.100.44",
+            owner_password="rotated-owner-password",
+            user_id="444555666",
+            login_token="rotated-token",
+            device_password="888888",
+            vuid="VUID-44",
+            transport_uid="" if outcome == "fingerprint" else "VPTN-44",
+        )
+
+        def _slow_adopt(*_args, **_kwargs):
+            rotated_event.set()
+            release_event.wait(timeout=2.0)
+            return AdoptionResult(credentials=rotated_creds, rtsp_unlocked=True)
+
+        async def _threaded_exec(fn, *args):
+            return await asyncio.to_thread(fn, *args)
+
+        hass.async_add_executor_job = _threaded_exec
+
+        with (
+            patch.object(cf_mod.okam_adopt, "adopt", side_effect=_slow_adopt),
+            patch.object(cf_mod._LOGGER, "error") as error,
+        ):
+            task = asyncio.create_task(
+                flow.async_step_adopt_unbound(
+                    {"name": "Driveway", "rtsp_password": "rtsp-44"}
+                )
+            )
+            while not rotated_event.is_set():
+                await asyncio.sleep(0.005)
+            if outcome == "finish_error":
+                with patch.object(flow, "async_step_finish", side_effect=RuntimeError("finish")):
+                    release_event.set()
+                    with self.assertRaisesRegex(RuntimeError, "finish"):
+                        await task
+            else:
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+                release_event.set()
+            while cf_mod._IN_FLIGHT_ADOPTIONS:
+                await asyncio.sleep(0)
+                await asyncio.gather(*list(cf_mod._IN_FLIGHT_ADOPTIONS))
+
+        if outcome == "partial_create":
+            error.assert_called_once()
+            self.assertEqual(events, ["disable"])
+            self.assertEqual(created[1].data, {"host": flow._selected_host})
+            return
+        if outcome in ("transport", "fingerprint", "unique", "multiple", "stale"):
+            error.assert_called_once()
+            self.assertNotIn("rotated-token", str(error.call_args))
+            self.assertEqual(events, ["update", "update", "disable"] if outcome == "stale" else [])
+            self.assertEqual(attempts, [outcome] if outcome == "unreadable" else [])
+            return
+        if outcome == "repair":
+            self.assertEqual(events, ["update", "update", "reload"])
+        if outcome == "disabled":
+            self.assertEqual(events, ["update", "enable", "reload"])
+        if outcome == "failed":
+            self.assertEqual(len(attempts), 2)
+            self.assertEqual(created, [])
+            error.assert_called_once()
+            self.assertIn("Check the camera entry", str(error.call_args))
+            self.assertNotIn("rotated-token", str(error.call_args))
+            self.assertNotIn("rotated-owner-password", str(error.call_args))
+            return
+        error.assert_not_called()
+        self.assertEqual(len(created), 1)
+        self.assertEqual(attempts, [] if outcome in ("legacy", "disabled", "repair") else [outcome])
+        self.assertEqual(created[0].data["owner_password"], "rotated-owner-password")
+        self.assertEqual(created[0].data["login_token"], "rotated-token")
+        self.assertEqual(created[0].data["vuid"], "VUID-44")
+        self.assertEqual(created[0].options, {"local_detection": True})
+
+    async def test_adopt_unbound_cancel_updates_existing_entry_once(self) -> None:
+        from okam.adopt import AdoptionResult
+        from okam.session import Credentials
+
+        _, cf_mod = _load_modules()
+        existing = _FakeEntry(
+            "e-45",
+            "Driveway",
+            {"host": "198.51.100.45", "user_id": ""},
+            options={"rtsp_password": "stale", "login_token": "old-tok"},
+            unique_id="VUID-45",
+        )
+        hass, created, _ = _make_fake_hass(cf_mod, entries=[existing])
+        updated: list[dict] = []
+        reloaded: list[str] = []
+
+        def _update_entry(entry, *, title=None, data=None, options=None):
+            entry.data = dict(data)
+            entry.options = dict(options)
+            updated.append({"title": title, "data": dict(data), "options": dict(options)})
+
+        async def _reload(entry_id: str):
+            reloaded.append(entry_id)
+
+        hass.config_entries.async_update_entry = _update_entry
+        hass.config_entries.async_reload = _reload
+
+        flow = cf_mod.OkamConfigFlow()
+        flow.hass = hass
+        flow.context = {}
+        flow._selected_host = "198.51.100.45"
+
+        rotated_event = threading.Event()
+        release_event = threading.Event()
+        rotated_creds = Credentials(
+            host="198.51.100.45",
+            owner_password="new-owner-45",
+            user_id="454545454",
+            login_token="new-token-45",
+            device_password="888888",
+            vuid="VUID-45",
+        )
+
+        def _slow_adopt(*_args, **_kwargs):
+            rotated_event.set()
+            release_event.wait(timeout=2.0)
+            return AdoptionResult(credentials=rotated_creds, rtsp_unlocked=True)
+
+        async def _threaded_exec(fn, *args):
+            return await asyncio.to_thread(fn, *args)
+
+        hass.async_add_executor_job = _threaded_exec
+
+        with patch.object(cf_mod.okam_adopt, "adopt", side_effect=_slow_adopt):
+            task = asyncio.create_task(
+                flow.async_step_adopt_unbound(
+                    {"name": "Gate 45", "rtsp_password": "rtsp-45"}
+                )
+            )
+            while not rotated_event.is_set():
+                await asyncio.sleep(0.005)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            release_event.set()
+            while cf_mod._IN_FLIGHT_ADOPTIONS:
+                await asyncio.gather(*list(cf_mod._IN_FLIGHT_ADOPTIONS))
+
+        # `created` is the backing store that already contained `existing`.
+        self.assertEqual(len(created), 1)
+        self.assertIs(created[0], existing)
+        self.assertEqual(len(updated), 1)
+        self.assertEqual(updated[0]["data"]["owner_password"], "new-owner-45")
+        self.assertEqual(updated[0]["options"], {"local_detection": True})
+        self.assertEqual(reloaded, ["e-45"])
+
+    async def test_adopt_unbound_finish_ignores_in_progress_unique_id(self) -> None:
+        from okam.session import Credentials
+
+        _, cf_mod = _load_modules()
+        hass, _, _ = _make_fake_hass(cf_mod)
+        flow = cf_mod.OkamConfigFlow()
+        flow.hass = hass
+        flow.context = {}
+        flow._adopted_unbound = True
+        flow._camera_name = "Side Door"
+        flow._rtsp_password = "pw"
+        flow._new_creds = Credentials(
+            host="198.51.100.46",
+            owner_password="rot-46",
+            user_id="123123123",
+            login_token="tok-46",
+            vuid="VUID-46",
+        )
+        seen_raise_on_progress: list[bool] = []
+
+        async def _check_unique_id(uid: str, *, raise_on_progress: bool = True):
+            seen_raise_on_progress.append(raise_on_progress)
+            if raise_on_progress:
+                raise RuntimeError("already_in_progress")
+            flow._unique_id = uid
+            return None
+
+        flow.async_set_unique_id = _check_unique_id
+        res = await flow.async_step_finish()
+        self.assertEqual(seen_raise_on_progress, [False])
+        self.assertEqual(res["type"], "create_entry")
+        self.assertEqual(res["data"]["owner_password"], "rot-46")
+
+    async def test_cloud_identity_conflict_skips_wrong_record_and_blocks_enable(
+        self,
+    ) -> None:
+        _, cf_mod = _load_modules()
+        hass, _, _ = _make_fake_hass(cf_mod)
+        flow = cf_mod.OkamConfigFlow()
+        flow.hass = hass
+        flow.context = {}
+        flow._selected_host = "198.51.100.55"
+
+        # Two records share the same password; host reports realdeviceid DEV-B.
+        cams = [
+            CloudCameraRecord("DEV-A", "Cam A", "shared-pw", "u1", "tok-a"),
+            CloudCameraRecord("DEV-B", "Cam B", "shared-pw", "u1", "tok-b"),
+        ]
+        FakeSession, FakeClient, calls = _make_fake_camera_io(
+            {
+                "198.51.100.55": {
+                    "accept_pwd": "shared-pw",
+                    "accept_tuid": "",
+                    "vuid": "DEV-B",
+                    "ex_user_switch": "0",
+                    "web_pwd": "",
+                }
+            },
+            error_cls=cf_mod.OkamError,
+        )
+        with (
+            patch.object(cf_mod, "fetch_cloud_cameras", return_value=cams),
+            patch.object(cf_mod, "probe_hlp2p", return_value=""),
+            patch.object(cf_mod, "OkamSession", FakeSession),
+            patch.object(cf_mod, "OkamClient", FakeClient),
+        ):
+            res = await flow.async_step_keep_app_cloud(
+                {"cloud_account": "user@example.com", "cloud_password": "secret"}
+            )
+        self.assertEqual(res["step_id"], "local_motion")
+        self.assertEqual(flow._camera_name, "Cam B")
+        self.assertEqual(flow._new_creds.login_token, "tok-b")
+        # enable_rtsp_onvif ran only once (on verified Cam B, never on Cam A).
+        enables = [c for c in calls if c[1] == "enable_rtsp_onvif"]
+        self.assertEqual(len(enables), 1)
+
+        # Unresolved transport UID conflict: refuses to bind or enable RTSP/ONVIF.
+        flow2 = cf_mod.OkamConfigFlow()
+        flow2.hass = hass
+        flow2.context = {}
+        flow2._selected_host = "198.51.100.56"
+        flow2._hlp2p_uids["198.51.100.56"] = "VPTN-222222"
+        conflicting_cams = [
+            CloudCameraRecord(
+                "VPTN-111111-AAAAA",
+                "Wrong Cam",
+                "shared-pw",
+                "u1",
+                "tok-wrong",
+                transport_uid="VPTN-111111-AAAAA",
+            )
+        ]
+        FakeSession2, FakeClient2, calls2 = _make_fake_camera_io(
+            {
+                "198.51.100.56": {
+                    "accept_pwd": "shared-pw",
+                    "accept_tuid": "VPTN-222222",
+                    "vuid": "VPTN-222222-BBBBB",
+                    "ex_user_switch": "0",
+                    "web_pwd": "",
+                }
+            },
+            error_cls=cf_mod.OkamError,
+        )
+        with (
+            patch.object(cf_mod, "fetch_cloud_cameras", return_value=conflicting_cams),
+            patch.object(cf_mod, "OkamSession", FakeSession2),
+            patch.object(cf_mod, "OkamClient", FakeClient2),
+        ):
+            res2 = await flow2.async_step_keep_app_cloud(
+                {"cloud_account": "user@example.com", "cloud_password": "secret"}
+            )
+        self.assertEqual(res2["type"], "form")
+        self.assertEqual(res2["errors"], {"base": "cloud_camera_not_matched"})
+        self.assertFalse(any(c[1] == "enable_rtsp_onvif" for c in calls2))
+
+    async def test_mixed_ids_block_shared_auth_but_unlinked_ids_are_compatible(self):
+        _, cf = _load_modules()
+        hass, _, _ = _make_fake_hass(cf)
+        a = CloudCameraRecord("DEV-A", "A", "pw", "u", "tok")
+        b = CloudCameraRecord("DEV-B", "B", "pw", "u", "tok")
+        host = "198.51.100.67"
+        for secondary, accepted in (("DEV-B", False), ("UNLINKED", True)):
+            session, client, calls = _make_fake_camera_io({
+                host: {"vuid": "DEV-A", "deviceid": secondary, "accept_pwd": "pw",
+                       "accept_tuid": ""}
+            }, error_cls=cf.OkamError)
+            with (
+                patch.object(cf, "OkamSession", session),
+                patch.object(cf, "OkamClient", client),
+                patch.object(cf, "probe_hlp2p", return_value=""),
+            ):
+                hits, *_ = await cf._async_match_cloud_cameras(
+                    hass, [host], {}, [a], account_records=[a, b]
+                )
+            self.assertEqual(bool(hits), accepted)
+            self.assertEqual(any(c[1] == "get_params.cgi" for c in calls), accepted)
+        self.assertEqual(cf._assess_cloud_match_identity(
+            a, "", {"realdeviceid": "OTHER", "deviceid": "UNLINKED"}, [a, b]
+        ), "compatible")
+
+    async def test_ambiguous_empty_ids_and_transport_suffixes(self):
+        _, cf = _load_modules()
+        a = CloudCameraRecord("VPTN-000123-AAAAA", "A", "pw", "u", "tok")
+        b = CloudCameraRecord("VPTN-000123-BBBBB", "B", "pw", "u", "tok")
+        assess = cf._assess_cloud_match_identity
+        self.assertEqual(assess(a, "", {}, [a, b]), "conflict")
+        self.assertEqual(assess(a, "", {}, [a]), "compatible")
+        self.assertEqual(assess(a, a.uid, {"deviceid": a.uid}, [a, b]), "verified")
+        self.assertEqual(assess(a, a.uid, {"deviceid": b.uid}, [a, b]), "conflict")
+        self.assertEqual(assess(a, a.uid, {}, [a, b]), "verified")
+        self.assertEqual(assess(a, "VPTN-000123", {}, [a, b]), "conflict")
+        for live, verified, accepted in (("", False, False), ("", True, True),
+                                            ("UNLINKED", False, True)):
+            hass, created, _ = _make_fake_hass(cf)
+            flow = cf.OkamConfigFlow()
+            flow.hass = hass
+            flow.context = {}
+            flow._cloud_sleep_fn = _no_sleep_coro
+            host = "198.51.100.66"
+            flow._cloud_targets = [cf._StagedCloudCamera(
+                host, "A", a.uid, "pw", "u", "tok", live_vuid=live or a.uid,
+                live_device_ids=(live,) if live else (), verified_transport=verified,
+                transport_uid=a.uid if verified else "",
+            )]
+            session, client, calls = _make_fake_camera_io({
+                host: {"vuid": live, "accept_pwd": "pw", "accept_tuid": a.uid if verified else "",
+                       "ex_user_switch": "0", "web_pwd": ""}
+            }, error_cls=cf.OkamError)
+            with (
+                patch.object(cf, "OkamSession", session),
+                patch.object(cf, "OkamClient", client),
+                patch.object(cf, "probe_hlp2p", return_value=a.uid),
+            ):
+                await flow._async_run_cloud_import()
+            self.assertEqual(bool(created), accepted)
+            self.assertEqual(any(c[1] == "enable_rtsp_onvif" for c in calls), accepted)
+
+    async def test_bulk_cloud_identity_conflict_and_post_match_drift(self) -> None:
+        _, cf_mod = _load_modules()
+        hass, created, _ = _make_fake_hass(cf_mod)
+        cams = [
+            CloudCameraRecord("DEV-A", "Cam A", "shared-pw", "u1", "tok-a"),
+            CloudCameraRecord("DEV-B", "Cam B", "shared-pw", "u1", "tok-b"),
+        ]
+        FakeSession, FakeClient, _ = _make_fake_camera_io(
+            {
+                "198.51.100.65": {
+                    "accept_pwd": "shared-pw",
+                    "accept_tuid": "",
+                    "vuid": "DEV-B",
+                    "ex_user_switch": "1",
+                    "web_pwd": "wp-b",
+                }
+            },
+            error_cls=cf_mod.OkamError,
+        )
+        with (
+            patch.object(cf_mod, "probe_hlp2p", return_value=""),
+            patch.object(cf_mod, "OkamSession", FakeSession),
+            patch.object(cf_mod, "OkamClient", FakeClient),
+        ):
+            matched, unmatched_cloud, unmatched_hosts, _ = (
+                await cf_mod._async_match_cloud_cameras(
+                    hass, ["198.51.100.65"], {}, cams
+                )
+            )
+        self.assertEqual([m.cloud_uid for m in matched], ["DEV-B"])
+        self.assertEqual(unmatched_cloud, ["Cam A"])
+        self.assertEqual(unmatched_hosts, [])
+
+        # Post-match identity drift during apply blocks enable_rtsp_onvif and save.
+        flow = cf_mod.OkamConfigFlow()
+        flow.hass = hass
+        flow.context = {}
+        flow._cloud_sleep_fn = _no_sleep_coro
+        flow._cloud_targets = [
+            cf_mod._StagedCloudCamera(
+                host="198.51.100.66",
+                nickname="Staged A",
+                cloud_uid="DEV-A",
+                owner_password="pw-a",
+                user_id="u1",
+                login_token="tok-a",
+                transport_uid="",
+                live_vuid="V-ORIG",
+                live_device_ids=("V-ORIG", "V-SECOND"),
+            )
+        ]
+        FakeSession2, FakeClient2, calls2 = _make_fake_camera_io(
+            {
+                "198.51.100.66": {
+                    "accept_pwd": "pw-a",
+                    "accept_tuid": "",
+                    "vuid": "V-ORIG",
+                    "deviceid": "V-DRIFTED",
+                    "ex_user_switch": "0",
+                    "web_pwd": "",
+                }
+            },
+            error_cls=cf_mod.OkamError,
+        )
+        with (
+            patch.object(cf_mod, "OkamSession", FakeSession2),
+            patch.object(cf_mod, "OkamClient", FakeClient2),
+        ):
+            await flow._async_run_cloud_import()
+
+        self.assertEqual(len(created), 0)
+        self.assertEqual(len(flow._cloud_results), 1)
+        self.assertEqual(flow._cloud_results[0].status, "failed")
+        self.assertEqual(
+            flow._cloud_results[0].reason, "camera identity changed since scan"
+        )
+        self.assertFalse(any(c[1] == "enable_rtsp_onvif" for c in calls2))
+
+    async def test_bulk_setup_parallel_cancel_shields_started_items(self) -> None:
+        from okam.session import Credentials
+
+        bulk_mod, _ = _load_modules()
+        _IN_FLIGHT_BULK_COMMITS = bulk_mod._IN_FLIGHT_BULK_COMMITS
+        BulkCameraPayload = bulk_mod.BulkCameraPayload
+        async_run_bulk_engine = bulk_mod.async_run_bulk_engine
+
+        started_items: list[str] = []
+        both_started = asyncio.Event()
+        release = asyncio.Event()
+        persisted: list[str] = []
+
+        async def _prepare(host: str) -> BulkCameraPayload:
+            started_items.append(host)
+            if len(started_items) >= 2:
+                both_started.set()
+            await release.wait()
+            return BulkCameraPayload(
+                host=host,
+                name=f"Cam {host}",
+                credentials=Credentials(
+                    host=host,
+                    owner_password=f"rot-{host}",
+                    user_id="100",
+                    login_token=f"tok-{host}",
+                    vuid=f"V-{host}",
+                ),
+            )
+
+        async def _flow_init(_domain, *, context, data):
+            persisted.append(data["host"])
+            return {"type": "create_entry"}
+
+        run_task = asyncio.create_task(
+            async_run_bulk_engine(
+                None,
+                ["198.51.100.1", "198.51.100.2", "198.51.100.3"],
+                prepare_fn=_prepare,
+                host_fn=lambda h: h,
+                name_fn=lambda h: h,
+                stagger_seconds=0.0,
+                max_concurrency=2,
+                flow_init_fn=_flow_init,
+            )
+        )
+        await both_started.wait()
+        run_task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await run_task
+        release.set()
+        while _IN_FLIGHT_BULK_COMMITS:
+            await asyncio.gather(*list(_IN_FLIGHT_BULK_COMMITS))
+
+        self.assertEqual(sorted(started_items), ["198.51.100.1", "198.51.100.2"])
+        self.assertEqual(sorted(persisted), ["198.51.100.1", "198.51.100.2"])
 
 
 if __name__ == "__main__":

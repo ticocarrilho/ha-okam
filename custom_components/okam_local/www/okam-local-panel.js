@@ -9,6 +9,7 @@ const PREVIEW_MEDIUM_FLEET_MIN = 11;
 const PREVIEW_LARGE_FLEET_MIN = 20;
 const PREVIEW_IO_ROOT_MARGIN = "200px";
 const PREVIEW_CHECK_INTERVAL_MS = 1000;
+const REGISTRY_REFRESH_DEBOUNCE_MS = 250;
 const SPOTLIGHT_FLASH_MS = 3000;
 
 function previewRefreshIntervalMs(deviceCount) {
@@ -705,6 +706,13 @@ class OkamLocalPanel extends HTMLElement {
     this._renameErrors = new Map();
     this._renameDrafts = new Map();
     this._blurFlushTimer = null;
+    this._isConnected = false;
+    this._registryConnection = null;
+    this._registrySubGen = 0;
+    this._registryUnsubs = [];
+    this._registryRetryTimers = new Set();
+    this._registryRefreshTimer = null;
+    this._pendingRegistryReload = false;
     this._onWindowRelease = () => this._handleWindowRelease();
   }
 
@@ -1060,8 +1068,18 @@ class OkamLocalPanel extends HTMLElement {
   set hass(hass) {
     const prev = this._hass;
     this._hass = hass;
+    if (this._isConnected) {
+      this._ensureRegistrySubscriptions();
+    }
     if (!this._registryLoaded && hass && !this._loading) {
       this._loadRegistries();
+    } else if (
+      this._registryLoaded &&
+      prev &&
+      hass &&
+      this._hasExternalRegistryChange(prev, hass)
+    ) {
+      this._scheduleRegistryRefresh();
     }
     const adminChanged = Boolean(
       prev &&
@@ -1186,6 +1204,8 @@ class OkamLocalPanel extends HTMLElement {
   }
 
   connectedCallback() {
+    this._isConnected = true;
+    this._ensureRegistrySubscriptions();
     window.addEventListener("pointerup", this._onWindowRelease);
     window.addEventListener("pointercancel", this._onWindowRelease);
     window.addEventListener("blur", this._onWindowRelease);
@@ -1239,6 +1259,8 @@ class OkamLocalPanel extends HTMLElement {
   }
 
   disconnectedCallback() {
+    this._isConnected = false;
+    this._teardownRegistrySubscriptions();
     if (this._previewTimer !== null) {
       window.clearInterval(this._previewTimer);
       this._previewTimer = null;
@@ -1397,9 +1419,205 @@ class OkamLocalPanel extends HTMLElement {
     return Array.from(grouped.values()).sort((a, b) => a.name.localeCompare(b.name));
   }
 
-  async _loadRegistries() {
+  _deviceSnapshotMap(devices) {
+    const map = new Map();
+    for (const dev of devices || []) {
+      const dk = deviceKey(dev);
+      const keys = Object.keys(dev.byKey || {})
+        .sort()
+        .map((k) => `${k}=${dev.byKey[k]}`)
+        .join(",");
+      map.set(dk, {
+        id: dev.id || null,
+        name: dev.name || "",
+        cameraEntityId: dev.cameraEntityId || null,
+        anyEntityId: dev.anyEntityId || null,
+        keysSig: keys,
+      });
+    }
+    return map;
+  }
+
+  _hasExternalRegistryChange(prev, next) {
+    if (!prev || !next) return false;
+    if (prev.devices !== next.devices && next.devices && typeof next.devices === "object") {
+      for (const dev of this._devices) {
+        if (!dev.id) continue;
+        const pDev = prev.devices && prev.devices[dev.id];
+        const nDev = next.devices[dev.id];
+        if (!nDev) {
+          if (pDev) return true;
+          continue;
+        }
+        const pName = pDev ? pDev.name_by_user || pDev.name || "" : null;
+        const nName = nDev.name_by_user || nDev.name || "";
+        if (pName !== null && pName !== nName) return true;
+        if (pDev && pDev.disabled_by !== nDev.disabled_by) return true;
+      }
+    }
+    if (prev.entities !== next.entities && next.entities && typeof next.entities === "object") {
+      const tracked = new Set(this._trackedEntityIds);
+      const prevEnts = prev.entities && typeof prev.entities === "object" ? prev.entities : {};
+      for (const eid of tracked) {
+        const pEnt = prevEnts[eid];
+        const nEnt = next.entities[eid];
+        if (!nEnt && pEnt) return true;
+        if (
+          pEnt &&
+          nEnt &&
+          (pEnt.device_id !== nEnt.device_id ||
+            pEnt.disabled_by !== nEnt.disabled_by ||
+            pEnt.unique_id !== nEnt.unique_id ||
+            pEnt.translation_key !== nEnt.translation_key)
+        ) {
+          return true;
+        }
+      }
+      for (const [eid, nEnt] of Object.entries(next.entities)) {
+        if (!nEnt || nEnt.platform !== DOMAIN) continue;
+        if (!tracked.has(eid) && !prevEnts[eid]) return true;
+      }
+    }
+    return false;
+  }
+
+  _handleRegistryEvent(eventType, event) {
+    if (!this._isConnected) return;
+    const data = event && event.data ? event.data : null;
+    if (this._registryLoaded && data) {
+      if (eventType === "device_registry_updated") {
+        if (
+          data.action === "update" &&
+          data.device_id &&
+          !this._devices.some((d) => d.id === data.device_id)
+        ) {
+          return;
+        }
+      } else if (eventType === "entity_registry_updated") {
+        const tracked = new Set(this._trackedEntityIds);
+        const eid = data.entity_id;
+        const oldEid = data.old_entity_id;
+        const entMeta =
+          eid && this._hass && this._hass.entities ? this._hass.entities[eid] : null;
+        if (data.action === "update") {
+          if (
+            !tracked.has(eid) &&
+            !tracked.has(oldEid) &&
+            (!entMeta || entMeta.platform !== DOMAIN)
+          ) {
+            return;
+          }
+        } else if (
+          data.action === "create" &&
+          entMeta &&
+          entMeta.platform !== DOMAIN &&
+          !tracked.has(eid)
+        ) {
+          return;
+        }
+      }
+    }
+    this._scheduleRegistryRefresh();
+  }
+
+  _scheduleRegistryRefresh() {
+    if (!this._isConnected) return;
+    if (this._registryRefreshTimer !== null) {
+      window.clearTimeout(this._registryRefreshTimer);
+    }
+    this._registryRefreshTimer = window.setTimeout(() => {
+      this._registryRefreshTimer = null;
+      if (!this._isConnected || !this._hass) return;
+      this._loadRegistries({ forceDirty: false });
+    }, REGISTRY_REFRESH_DEBOUNCE_MS);
+  }
+
+  _ensureRegistrySubscriptions() {
+    const conn = this._hass && this._hass.connection ? this._hass.connection : null;
+    if (!conn || typeof conn.subscribeEvents !== "function") {
+      if (this._registryConnection !== null) {
+        this._teardownRegistrySubscriptions();
+      }
+      return;
+    }
+    if (this._registryConnection === conn) return;
+    this._teardownRegistrySubscriptions();
+    this._registryConnection = conn;
+    const subGen = ++this._registrySubGen;
+    const subscribe = (eventType, retry) => {
+      const rejected = () => {
+        if (!retry || !this._isConnected || subGen !== this._registrySubGen) return;
+        const timer = window.setTimeout(() => {
+          this._registryRetryTimers.delete(timer);
+          if (this._isConnected && subGen === this._registrySubGen) subscribe(eventType, false);
+        }, 1000);
+        this._registryRetryTimers.add(timer);
+      };
+      let sub;
+      try {
+        sub = conn.subscribeEvents(
+          (ev) => this._handleRegistryEvent(eventType, ev),
+          eventType
+        );
+      } catch (_err) {
+        rejected();
+        return;
+      }
+      if (typeof sub === "function") {
+        this._registryUnsubs.push(sub);
+      } else if (sub && typeof sub.then === "function") {
+        sub.then(
+          (unsub) => {
+            if (typeof unsub !== "function") return;
+            if (!this._isConnected || this._registrySubGen !== subGen) {
+              try {
+                unsub();
+              } catch (_err) {
+                // Ignore disconnect errors during stale unsubscribe.
+              }
+            } else {
+              this._registryUnsubs.push(unsub);
+            }
+          },
+          rejected
+        );
+      }
+    };
+    subscribe("device_registry_updated", true);
+    subscribe("entity_registry_updated", true);
+  }
+
+  _teardownRegistrySubscriptions() {
+    for (const timer of this._registryRetryTimers) window.clearTimeout(timer);
+    this._registryRetryTimers.clear();
+    this._registrySubGen += 1;
+    this._registryConnection = null;
+    this._pendingRegistryReload = false;
+    if (this._registryRefreshTimer !== null) {
+      window.clearTimeout(this._registryRefreshTimer);
+      this._registryRefreshTimer = null;
+    }
+    const unsubs = this._registryUnsubs.splice(0, this._registryUnsubs.length);
+    for (const unsub of unsubs) {
+      try {
+        unsub();
+      } catch (_err) {
+        // Ignore errors when connection is already closed.
+      }
+    }
+  }
+
+  async _loadRegistries({ forceDirty = true } = {}) {
     const hass = this._hass;
-    if (!hass || this._loading) return;
+    if (!hass) return;
+    if (this._loading) {
+      this._pendingRegistryReload = true;
+      return;
+    }
+    const generation = this._registrySubGen;
+    const wasLoaded = this._registryLoaded;
+    const prevOrder = this._devices.map((d) => deviceKey(d));
+    const prevSnap = this._deviceSnapshotMap(this._devices);
     this._loading = true;
     this._loadError = null;
     try {
@@ -1410,11 +1628,13 @@ class OkamLocalPanel extends HTMLElement {
         hass.callWS({ type: "config/device_registry/list" }),
         hass.callWS({ type: "config/entity_registry/list" }),
       ]);
+      if (generation !== this._registrySubGen) return;
       const devMap = new Map(devices.map((d) => [d.id, d]));
       this._devices = this._groupRegistryEntries(devMap, entities);
       this._updateTrackedEntityIds();
       this._registryLoaded = true;
     } catch (_err) {
+      if (generation !== this._registrySubGen) return;
       // Non-admin users may not be permitted to call config/entity_registry/list;
       // prefer HA's built-in hass.entities / hass.devices display registry first.
       const displayEntities =
@@ -1437,8 +1657,45 @@ class OkamLocalPanel extends HTMLElement {
       this._registryLoaded = true;
     } finally {
       this._loading = false;
-      this._markAllDirty();
-      this._render();
+      if (generation !== this._registrySubGen) {
+        if (this._isConnected && this._hass) this._scheduleRegistryRefresh();
+        return;
+      }
+      const shouldReload = this._pendingRegistryReload;
+      this._pendingRegistryReload = false;
+      if (forceDirty || !wasLoaded) {
+        this._markAllDirty();
+        this._render();
+      } else {
+        const nextOrder = this._devices.map((d) => deviceKey(d));
+        const nextSnap = this._deviceSnapshotMap(this._devices);
+        const orderChanged =
+          prevOrder.length !== nextOrder.length ||
+          prevOrder.some((dk, idx) => dk !== nextOrder[idx]);
+        if (orderChanged) {
+          this._markAllDirty();
+          this._render();
+        } else {
+          let anyChanged = false;
+          for (const dk of nextOrder) {
+            const p = prevSnap.get(dk);
+            const n = nextSnap.get(dk);
+            if (!p || !n || p.keysSig !== n.keysSig || p.cameraEntityId !== n.cameraEntityId || p.anyEntityId !== n.anyEntityId) {
+              this._markDeviceDirty(dk);
+              anyChanged = true;
+            } else if (p.name !== n.name) {
+              this._markDeviceDirty(dk, ["header", "identify", "preview"]);
+              anyChanged = true;
+            }
+          }
+          if (anyChanged) {
+            this._render();
+          }
+        }
+      }
+      if (shouldReload && this._isConnected && this._hass) {
+        this._scheduleRegistryRefresh();
+      }
     }
   }
 

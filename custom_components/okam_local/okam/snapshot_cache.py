@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import struct
+import threading
 import time
+import weakref
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from enum import StrEnum
 
@@ -21,6 +24,7 @@ DEFAULT_TTL_SECONDS = 10.0
 MAX_TTL_SECONDS = 30.0
 DEFAULT_GRACE_SECONDS = 300.0  # 5 minutes stale-on-error window
 DEFAULT_MAX_TOTAL_BYTES = 16 * 1024 * 1024  # 16 MiB cap
+DEFAULT_GLOBAL_MAX_CONCURRENT_GRABS = 2
 
 _JPEG_SOF_MARKERS = frozenset(
     {
@@ -164,10 +168,13 @@ class CacheStats:
     placeholders_served: int = 0
     total_bytes: int = 0
     entry_count: int = 0
+    _aggregate_provider: Callable[[], dict[str, int]] | None = field(
+        default=None, repr=False, compare=False
+    )
 
     def as_dict(self) -> dict[str, int]:
         """Return a JSON-serializable copy of cache counters."""
-        return {
+        data = {
             "hits": self.hits,
             "stale_hits": self.stale_hits,
             "misses": self.misses,
@@ -181,6 +188,105 @@ class CacheStats:
             "total_bytes": self.total_bytes,
             "entry_count": self.entry_count,
         }
+        if self._aggregate_provider is not None:
+            data.update(self._aggregate_provider())
+        return data
+
+
+class GlobalSnapshotBudget:
+    """Process-wide concurrency bound and aggregate stats across cache instances."""
+
+    def __init__(
+        self, max_concurrent_grabs: int = DEFAULT_GLOBAL_MAX_CONCURRENT_GRABS
+    ) -> None:
+        if max_concurrent_grabs <= 0:
+            raise ValueError("max_concurrent_grabs must be positive")
+        self.max_concurrent_grabs = int(max_concurrent_grabs)
+        self._lock = threading.Lock()
+        self._sems: weakref.WeakKeyDictionary[
+            asyncio.AbstractEventLoop, asyncio.Semaphore
+        ] = weakref.WeakKeyDictionary()
+        self._caches: weakref.WeakSet[SnapshotCache] = weakref.WeakSet()
+        self.active_grabs = 0
+        self.peak_active_grabs = 0
+        self.queued_waiters = 0
+        self.wait_events = 0
+        self.grabs_started = 0
+        self.grabs_succeeded = 0
+        self.grabs_failed = 0
+
+    def register_cache(self, cache: SnapshotCache) -> None:
+        with self._lock:
+            self._caches.add(cache)
+
+    def _get_semaphore(self) -> asyncio.Semaphore:
+        loop = asyncio.get_running_loop()
+        with self._lock:
+            sem = self._sems.get(loop)
+            if sem is None:
+                sem = asyncio.Semaphore(self.max_concurrent_grabs)
+                self._sems[loop] = sem
+            return sem
+
+    @asynccontextmanager
+    async def acquire(self) -> AsyncIterator[None]:
+        sem = self._get_semaphore()
+        waited = False
+        if sem.locked():
+            waited = True
+            with self._lock:
+                self.queued_waiters += 1
+                self.wait_events += 1
+        try:
+            await sem.acquire()
+        finally:
+            if waited:
+                with self._lock:
+                    self.queued_waiters = max(0, self.queued_waiters - 1)
+        with self._lock:
+            self.active_grabs += 1
+            if self.active_grabs > self.peak_active_grabs:
+                self.peak_active_grabs = self.active_grabs
+            self.grabs_started += 1
+        try:
+            yield
+        finally:
+            with self._lock:
+                self.active_grabs = max(0, self.active_grabs - 1)
+            sem.release()
+
+    def record_result(self, *, succeeded: bool) -> None:
+        with self._lock:
+            if succeeded:
+                self.grabs_succeeded += 1
+            else:
+                self.grabs_failed += 1
+
+    def stats_dict(self) -> dict[str, int]:
+        with self._lock:
+            caches = list(self._caches)
+            global_total_bytes = sum(c._total_bytes for c in caches)
+            global_entry_count = sum(len(c._entries) for c in caches)
+            return {
+                "global_max_concurrent_grabs": self.max_concurrent_grabs,
+                "global_active_grabs": self.active_grabs,
+                "global_peak_active_grabs": self.peak_active_grabs,
+                "global_queued_waiters": self.queued_waiters,
+                "global_wait_events": self.wait_events,
+                "global_grabs_started": self.grabs_started,
+                "global_grabs_succeeded": self.grabs_succeeded,
+                "global_grabs_failed": self.grabs_failed,
+                "global_total_bytes": global_total_bytes,
+                "global_entry_count": global_entry_count,
+            }
+
+
+_DEFAULT_GLOBAL_BUDGET = GlobalSnapshotBudget()
+
+
+def get_default_snapshot_budget() -> GlobalSnapshotBudget:
+    """Return the shared default process-wide snapshot concurrency budget."""
+    return _DEFAULT_GLOBAL_BUDGET
 
 
 class _InFlightGrab:
@@ -201,6 +307,7 @@ class SnapshotCache:
         grace_seconds: float = DEFAULT_GRACE_SECONDS,
         max_total_bytes: int = DEFAULT_MAX_TOTAL_BYTES,
         max_entry_bytes: int | None = None,
+        global_budget: GlobalSnapshotBudget | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         if max_ttl_seconds <= 0:
@@ -228,7 +335,11 @@ class SnapshotCache:
         self._total_bytes = 0
         self._in_flight: dict[str, _InFlightGrab] = {}
         self._clear_generation = 0
-        self.stats = CacheStats()
+        self._budget: GlobalSnapshotBudget = (
+            _DEFAULT_GLOBAL_BUDGET if global_budget is None else global_budget
+        )
+        self._budget.register_cache(self)
+        self.stats = CacheStats(_aggregate_provider=self._budget.stats_dict)
 
     def _sync_stats_sizes(self) -> None:
         self.stats.total_bytes = self._total_bytes
@@ -423,31 +534,39 @@ class SnapshotCache:
 
             async def _run_grab() -> tuple[SnapshotEntry | None, str | None]:
                 try:
-                    raw = await grabber()
-                    if self._clear_generation != grab_clear_gen:
-                        return None, "cache cleared"
-                    if not raw:
-                        self.stats.grabs_failed += 1
-                        return None, "empty snapshot"
-                    if require_jpeg and not is_jpeg_magic(raw):
-                        self.stats.grabs_failed += 1
-                        return None, "invalid jpeg magic"
-                    entry = self.put(
-                        camera_id,
-                        raw,
-                        content_type="image/jpeg",
-                        source=source,
-                        width=width,
-                        height=height,
-                        require_jpeg=require_jpeg,
-                    )
-                    if entry is None:
-                        self.stats.grabs_failed += 1
-                        return None, "snapshot rejected by cache cap"
-                    self.stats.grabs_succeeded += 1
-                    return entry, None
+                    async with self._budget.acquire():
+                        if self._clear_generation != grab_clear_gen:
+                            return None, "cache cleared"
+                        raw = await grabber()
+                        if self._clear_generation != grab_clear_gen:
+                            return None, "cache cleared"
+                        if not raw:
+                            self.stats.grabs_failed += 1
+                            self._budget.record_result(succeeded=False)
+                            return None, "empty snapshot"
+                        if require_jpeg and not is_jpeg_magic(raw):
+                            self.stats.grabs_failed += 1
+                            self._budget.record_result(succeeded=False)
+                            return None, "invalid jpeg magic"
+                        entry = self.put(
+                            camera_id,
+                            raw,
+                            content_type="image/jpeg",
+                            source=source,
+                            width=width,
+                            height=height,
+                            require_jpeg=require_jpeg,
+                        )
+                        if entry is None:
+                            self.stats.grabs_failed += 1
+                            self._budget.record_result(succeeded=False)
+                            return None, "snapshot rejected by cache cap"
+                        self.stats.grabs_succeeded += 1
+                        self._budget.record_result(succeeded=True)
+                        return entry, None
                 except Exception as exc:  # noqa: BLE001
                     self.stats.grabs_failed += 1
+                    self._budget.record_result(succeeded=False)
                     return None, f"{type(exc).__name__}: {exc}"
                 finally:
                     self._in_flight.pop(camera_id, None)

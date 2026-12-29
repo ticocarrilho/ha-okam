@@ -2402,7 +2402,7 @@ class TestConfigFlowQrAndOptions(unittest.IsolatedAsyncioTestCase):
         flow._qr_name_prefix = "Hall"
         flow._qr_rtsp_password = "888888"
 
-        def _fake_adopt(host, user_id, name, area, rtsp_pwd, cfg, tuid):
+        def _fake_adopt(host, user_id, name, area, rtsp_pwd, cfg, tuid, *extra):
             adopted_tuids.append(tuid)
             adopted_done.set()
             from okam.adopt import AdoptionResult

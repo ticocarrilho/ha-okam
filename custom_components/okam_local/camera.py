@@ -53,6 +53,27 @@ _LOGGER = logging.getLogger(__name__)
 
 RTSP_CANDIDATE_PORTS = (10554, 10555, 10556, 10557, 10558)
 _P2P_SNAPSHOT_TIMEOUT = 6.0
+_FFMPEG_PATH_UNSET = object()
+_FFMPEG_PATH_KEY = "_okam_ffmpeg_path"
+
+
+async def _async_resolve_ffmpeg_path(hass: HomeAssistant) -> str | None:
+    """Resolve and cache the ffmpeg executable path off the event loop."""
+    hass_data = getattr(hass, "data", None)
+    if isinstance(hass_data, dict) and _FFMPEG_PATH_KEY in hass_data:
+        return hass_data[_FFMPEG_PATH_KEY]
+    add_exec = getattr(hass, "async_add_executor_job", None)
+    if callable(add_exec):
+        result = add_exec(shutil.which, "ffmpeg")
+        if inspect.isawaitable(result):
+            path = await result
+        else:
+            path = shutil.which("ffmpeg")
+    else:
+        path = shutil.which("ffmpeg")
+    if isinstance(hass_data, dict):
+        hass_data[_FFMPEG_PATH_KEY] = path
+    return path
 
 
 def is_no_rtsp_camera(open_ports: list[int], status: dict[str, str]) -> bool:
@@ -157,8 +178,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
         coordinator.go2rtc_names = {}
         coordinator.go2rtc_enabled = False
         ir.async_delete_issue(hass, DOMAIN, f"go2rtc_recommended_{entry.entry_id}")
+        ffmpeg_path = await _async_resolve_ffmpeg_path(hass)
         async_add_entities(
-            [OkamP2PSnapshotCamera(coordinator, entry.entry_id, "ptz_main", "Main stream")]
+            [
+                OkamP2PSnapshotCamera(
+                    coordinator,
+                    entry.entry_id,
+                    "ptz_main",
+                    "Main stream",
+                    ffmpeg_path=ffmpeg_path,
+                )
+            ]
         )
         return
 
@@ -179,10 +209,19 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
                     timeout=5,
                 ) as resp:
                     if resp.status not in (200, 201, 204):
-                        _LOGGER.warning("go2rtc registration failed for %s: %s", name, resp.status)
+                        _LOGGER.warning(
+                            "go2rtc registration failed for %s: HTTP %s",
+                            name,
+                            resp.status,
+                        )
                         g2_enabled = False
+                        continue
             except (ClientError, TimeoutError) as err:
-                _LOGGER.warning("go2rtc unreachable at %s: %s", go2rtc_url, err)
+                _LOGGER.warning(
+                    "go2rtc registration error for %s: %s",
+                    name,
+                    type(err).__name__,
+                )
                 g2_enabled = False
                 break
             names[suffix] = name
@@ -204,8 +243,18 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
         )
 
     async_add_entities(
-        OkamCamera(coordinator, entry.entry_id, suffix, name, host, port, path,
-                   password, go2rtc_url=go2rtc_url if g2_enabled else "")
+        OkamCamera(
+            coordinator,
+            entry.entry_id,
+            suffix,
+            name,
+            host,
+            port,
+            path,
+            password,
+            go2rtc_url=go2rtc_url if g2_enabled else "",
+            go2rtc_name=names.get(suffix, "") if g2_enabled else "",
+        )
         for suffix, name, port, path in lenses
     )
 
@@ -216,12 +265,13 @@ class OkamCamera(OkamEntity, Camera):
 
     def __init__(self, coordinator: OkamCoordinator, entry_id: str,
                  suffix: str, name: str, host: str, port: int, path: str,
-                 password: str, go2rtc_url: str = "") -> None:
+                 password: str, go2rtc_url: str = "", go2rtc_name: str = "") -> None:
         OkamEntity.__init__(self, coordinator, entry_id, suffix)
         Camera.__init__(self)
         self._attr_name = name
         self._direct_url = f"rtsp://admin:{quote(password, safe='')}@{host}:{port}/tcp/{path}"
         self._go2rtc_url = go2rtc_url
+        self._go2rtc_name = go2rtc_name
         self._stream_url = self._direct_url
 
     async def stream_source(self) -> str | None:
@@ -238,18 +288,28 @@ class OkamCamera(OkamEntity, Camera):
         if not self._go2rtc_url:
             return None
         session = async_get_clientsession(self.hass)
+        frame_src = self._go2rtc_name or self._direct_url
+        label = self._go2rtc_name or self.entity_id or self._attr_name
         try:
             async with session.get(
                 f"{self._go2rtc_url}/api/frame.jpeg",
-                params={"src": self._direct_url},
+                params={"src": frame_src},
                 timeout=12,
             ) as resp:
                 if resp.status != 200:
-                    _LOGGER.warning("go2rtc frame grab failed: %s", resp.status)
+                    _LOGGER.warning(
+                        "go2rtc frame grab failed for %s: HTTP %s",
+                        label,
+                        resp.status,
+                    )
                     return None
                 data = await resp.read()
         except Exception as err:  # noqa: BLE001 - report and degrade
-            _LOGGER.warning("go2rtc frame grab error: %r", err)
+            _LOGGER.warning(
+                "go2rtc frame grab error for %s: %s",
+                label,
+                type(err).__name__,
+            )
             return None
         return data if data[:2] == b"\xff\xd8" else None
 
@@ -269,6 +329,7 @@ class OkamP2PSnapshotCamera(OkamEntity, Camera):
         *,
         snapshot_cache: SnapshotCache | None = None,
         clock: Callable[[], float] | None = None,
+        ffmpeg_path: str | None | object = _FFMPEG_PATH_UNSET,
     ) -> None:
         OkamEntity.__init__(self, coordinator, entry_id, suffix)
         Camera.__init__(self)
@@ -277,7 +338,10 @@ class OkamP2PSnapshotCamera(OkamEntity, Camera):
         self._cache_key = f"{entry_id}_{suffix}"
         self._snapshot_lock = asyncio.Lock()
         self._warned_hlp2p = False
-        self._ffmpeg_path: str | None = shutil.which("ffmpeg")
+        if ffmpeg_path is _FFMPEG_PATH_UNSET:
+            self._ffmpeg_path = shutil.which("ffmpeg")
+        else:
+            self._ffmpeg_path = ffmpeg_path  # type: ignore[assignment]
         self._attr_supported_features = (
             CameraEntityFeature.STREAM
             if (not coordinator.creds.transport_uid and self._ffmpeg_path)

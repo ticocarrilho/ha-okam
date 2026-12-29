@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 
 from homeassistant.components.button import ButtonDeviceClass, ButtonEntity
 from homeassistant.config_entries import ConfigEntry
@@ -21,6 +22,16 @@ PTZ_NUDGE_HOLD = 0.75
 # same camera: ONVIF move median 0.03s (11/12 fast), P2P move median 0.38s and
 # several runs where the motor swept the whole range, so P2P is a last resort.
 PTZ_HEDGE_AFTER = 1.0
+# How long to wait for a slow in-flight move command to land before returning.
+# Workers that outlive cleanup retain a completion callback.
+PTZ_LATE_WAIT = 6.0
+PTZ_STOP_WAIT = 2.0
+_LOGGER = logging.getLogger(__name__)
+
+# Strong references for shielded PTZ stop cleanup tasks so double cancellation
+# cannot garbage-collect an in-flight stop before it finishes.
+_PENDING_PTZ_MOVES: set[asyncio.Task] = set()
+_PENDING_PTZ_STOPS: set[asyncio.Task[None]] = set()
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_entities) -> None:
@@ -64,7 +75,7 @@ class OkamPreset(OkamEntity, ButtonEntity):
 
     async def async_press(self) -> None:
         await self.coordinator.async_command(
-            lambda client, session: client.preset(session, "goto", self._index))
+            lambda client, session: client.preset(session, "goto", self._index), motor=True)
 
 
 class OkamCenter(OkamEntity, ButtonEntity):
@@ -73,7 +84,7 @@ class OkamCenter(OkamEntity, ButtonEntity):
 
     async def async_press(self) -> None:
         await self.coordinator.async_command(
-            lambda client, session: client.ptz_center(session))
+            lambda client, session: client.ptz_center(session), motor=True)
 
 
 class OkamPresetSet(OkamEntity, ButtonEntity):
@@ -131,23 +142,21 @@ class OkamPTZMove(OkamEntity, ButtonEntity):
         def _p2p_stop(client, session) -> None:
             client.ptz_stop(session, direction)
 
-        tasks = [self.coordinator.async_onvif_stop()]
-        if not self.coordinator.is_coexist:
-            tasks.append(self.coordinator.async_command(_p2p_stop))
-        try:
-            await asyncio.wait_for(
-                asyncio.gather(*tasks, return_exceptions=True), timeout=2.0
-            )
-        except TimeoutError:
-            pass
-        try:
+        async def repeat():
             await asyncio.sleep(0.15)
-            await self.coordinator.async_onvif_stop()
-        except Exception:  # noqa: BLE001 - best-effort repeat
-            pass
+            return await self.coordinator.async_onvif_stop()
+
+        tasks = [self.coordinator.async_onvif_stop(), repeat()]
+        transports = "ONVIF"
+        if not self.coordinator.is_coexist:
+            tasks.append(self.coordinator.async_p2p_stop(_p2p_stop, direction))
+            transports += "/P2P"
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        if all(isinstance(result, BaseException) or result is False for result in results):
+            _LOGGER.warning("PTZ stop failed for %s over %s", direction, transports)
 
     async def async_press(self) -> None:
-        if self.coordinator.ptz_busy:
+        if not self.coordinator.check_motor_start(nudge=True):
             return
         self.coordinator.ptz_busy = True
         direction = self._direction
@@ -156,47 +165,124 @@ class OkamPTZMove(OkamEntity, ButtonEntity):
         def _p2p_move(client, session) -> None:
             client.ptz_move(session, direction, speed=10)
 
-        async def _move_hedged() -> list[asyncio.Task]:
+        tasks: list[asyncio.Task] = []
+        owner = coord.ptz_owner = object()
+        coord.ptz_stop_needed = False
+        cleanup_finished = False
+
+        def _register_move(coro) -> asyncio.Task:
+            task = asyncio.ensure_future(coro)
+            tasks.append(task)
+            _PENDING_PTZ_MOVES.add(task)
+            task.add_done_callback(_on_late_move_done)
+            return task
+
+        loop = asyncio.get_running_loop()
+
+        async def _stop_until_quiet(deadline: float) -> None:
+            # Another worker can finish while a stop is in flight.
+            while True:
+                coord.ptz_stop_needed = False
+                # Timeout only the waiter. Keep the generation closed to new
+                # nudges until all dispatched executor calls actually finish.
+                batch = asyncio.create_task(self._redundant_stop(direction))
+                _PENDING_PTZ_STOPS.add(batch)
+                batch.add_done_callback(_PENDING_PTZ_STOPS.discard)
+                coord.ptz_stops.add(batch)
+                batch.add_done_callback(coord.ptz_stops.discard)
+                remaining = max(0, deadline - loop.time())
+                await asyncio.wait([batch], timeout=min(PTZ_STOP_WAIT, remaining))
+                if not coord.ptz_stop_needed:
+                    return
+
+        async def _stop_if_idle():
+            # A newer active nudge owns its own final stop.
+            if coord.ptz_busy:
+                return
+            coord.ptz_busy = True
+            try:
+                await _stop_until_quiet(loop.time() + PTZ_STOP_WAIT)
+            finally:
+                coord.ptz_busy = False
+
+        def _on_late_move_done(task: asyncio.Task) -> None:
+            _PENDING_PTZ_MOVES.discard(task)
+            if task.cancelled():
+                return
+            task.exception()
+            if not cleanup_finished:
+                return
+            coord.ptz_stop_needed = True
+            if coord.ptz_owner is not owner and coord.ptz_busy:
+                return
+            stop_task = asyncio.create_task(_stop_if_idle())
+            _PENDING_PTZ_STOPS.add(stop_task)
+            stop_task.add_done_callback(_PENDING_PTZ_STOPS.discard)
+
+        async def _move_hedged() -> None:
             """Start the move on ONVIF; if it is slow, race a P2P move.
 
-            The camera's ONVIF server occasionally takes 0.5s to 5s to accept a
-            move. Returns the move tasks so late arrivals can be re-stopped.
+            Registers each move task in ``tasks`` at creation time so any
+            cancellation or failure still stops dispatched moves.
             """
-            tasks = [asyncio.ensure_future(coord.async_onvif_move(direction, speed=0.5))]
-            done, _ = await asyncio.wait(tasks, timeout=PTZ_HEDGE_AFTER)
-            onvif_ok = bool(done) and tasks[0].exception() is None
+            onvif_task = _register_move(coord.async_onvif_move(direction, speed=0.5))
+            done, _ = await asyncio.wait([onvif_task], timeout=PTZ_HEDGE_AFTER)
+            onvif_ok = (
+                bool(done)
+                and not onvif_task.cancelled()
+                and onvif_task.exception() is None
+            )
             if not onvif_ok and not coord.is_coexist:
-                tasks.append(asyncio.ensure_future(coord.async_command(_p2p_move)))
+                _register_move(coord.async_command(_p2p_move, motor=True, owned=True))
             pending = set(tasks)
             while pending:
                 done, pending = await asyncio.wait(
                     pending, return_when=asyncio.FIRST_COMPLETED
                 )
-                if any(t.exception() is None for t in done):
-                    return tasks
+                if any(
+                    not t.cancelled() and t.exception() is None for t in done
+                ):
+                    return
             raise HomeAssistantError("PTZ move failed on every path")
 
-        tasks: list[asyncio.Task] = []
-        try:
-            tasks = await _move_hedged()
+        async def _cleanup() -> None:
+            nonlocal cleanup_finished
             try:
-                await asyncio.sleep(PTZ_NUDGE_HOLD)
+                if tasks:
+                    late = [t for t in tasks if not t.done()]
+                    deadline = loop.time() + PTZ_STOP_WAIT
+                    if late:
+                        deadline += PTZ_LATE_WAIT
+                    await _stop_until_quiet(deadline)
+                    if late:
+                        # A slow move can land after our stop and would run the
+                        # motor on. Wait for it, then stop again.
+                        _, pending = await asyncio.wait(
+                            late, timeout=min(PTZ_LATE_WAIT, max(0, deadline - loop.time()))
+                        )
+                        while True:
+                            await _stop_until_quiet(deadline)
+                            # A move may land during the repeat stop itself.
+                            remaining = {t for t in pending if not t.done()}
+                            if remaining == pending:
+                                break
+                            pending = remaining
             finally:
-                late = [t for t in tasks if not t.done()]
-                await self._redundant_stop(direction)
-                if late:
-                    # A slow move can land after our stop and would run the
-                    # motor on. Wait for it, then stop again.
-                    await asyncio.wait(late, timeout=6.0)
-                    await self._redundant_stop(direction)
+                cleanup_finished = True
+                coord.ptz_busy = False
+
+        try:
+            async with asyncio.timeout(12.0):
+                await _move_hedged()
+            await asyncio.sleep(PTZ_NUDGE_HOLD)
         finally:
-            for t in tasks:
-                if not t.done():
-                    t.cancel()
-            for t in tasks:
-                if t.done() and not t.cancelled():
-                    t.exception()  # mark retrieved
-            self.coordinator.ptz_busy = False
+            if tasks:
+                cleanup_task = asyncio.create_task(_cleanup())
+                _PENDING_PTZ_STOPS.add(cleanup_task)
+                cleanup_task.add_done_callback(_PENDING_PTZ_STOPS.discard)
+                await asyncio.shield(cleanup_task)
+            else:
+                coord.ptz_busy = False
 
 
 class OkamPTZStop(OkamEntity, ButtonEntity):
@@ -218,7 +304,7 @@ class OkamPTZStop(OkamEntity, ButtonEntity):
             client.patrol(session, "horizontal", False)
             client.patrol(session, "vertical", False)
 
-        await self.coordinator.async_command(stop_all)
+        await self.coordinator.async_p2p_stop(stop_all)
         self.coordinator.data.status["preset_cruise_status_h"] = "0"
         self.coordinator.data.status["preset_cruise_status_v"] = "0"
         self.coordinator.async_update_listeners()

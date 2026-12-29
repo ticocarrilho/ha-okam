@@ -13,7 +13,7 @@ Partially open. Verified `camera_control.cgi` params `1`/`2`/`3`/`5`/`8`/`10`/`1
 - `get_status.cgi` `sdtotal`/`sdfree` unit semantics remain unverified (both reported `0` on the test camera with no SD card), so SD capacity sensors are skipped until tested with a card inserted.
 - Residual OSD note: which runtime sensor/resolution variable selects the OSD `switch` arm remains unknown (verified facts in [../cgi-reference.md](../cgi-reference.md)).
 
-## Findings / what was tried
+## Observations / what was tried
 
 ### `camera_control.cgi` full param table (firmware analysis, unverified live)
 
@@ -63,10 +63,20 @@ Local mode before changing `okam/commands.py` or [../cgi-reference.md](../cgi-re
 
 ### Additional `trans_cmd_string.cgi` & CGI params (firmware analysis, unverified live)
 
+- `decoder_control.cgi`:
+  - `command=84` (static jump-table decode on `ZH161.8.53.31`, unverified live): points to no-op return `0x513080` in `SendMotoCmd` (`0x775df4`); see also the zoom note above.
 - `trans_cmd_string.cgi`:
+  - `2101` (live-verified `command=1/2` telnet enable/disable on `10.201.120.54` 2026-12-16, see [../cgi-reference.md](../cgi-reference.md) and [firmware-and-hardware.md](firmware-and-hardware.md)): an earlier observation noted the response prepends a `\x00` byte (unverified across builds).
+  - `2106`: dead code on mains-powered `ZH161` (active on `BMW1` / `BW4-Plus` battery cameras; see [firmware-and-hardware.md](firmware-and-hardware.md)).
+  - `2108` (from firmware/docs, untested live): strobe / `Alarm_autoCountdown`.
+  - `2123` (from firmware/docs, untested live): detection zones `md_reign%d`/`pd_reign%d` `0..17`.
   - `2125` (`CgiSetHideMode` @ `0x421830`): `hide_led_disable` (`sysparam+0xef8`, status LED toggle; no numeric clamp; live-verified base in [../cgi-reference.md](../cgi-reference.md)).
   - `2126` (`CgiSetPdConfigParam` @ `0x41ae6c`): `sensitive` (`+0xee2`), `bHumanoidFrame` (`+0xee9`), `humanoid_zoom` (`+0xef7`, gated on `0xc1e87c == 2`; no numeric clamps). (`bHumanoidFrame`/`sensitive` base is live-verified; see [../cgi-reference.md](../cgi-reference.md). Person sensitivity `0..3` is implemented in owner mode as a neutral `Level 0..3` select; direction semantics remain unverified because static threshold maps differ per branch. Both `humanoid_sensitivity()` and `humanoid_frame()` preserve the peer field client-side by reading `pd_config_status` in the same session when not explicitly passed; firmware handling of single-field writes remains part of the live direction sweep.)
-  - `2204` (`CgiRecordResCmd`): TF record resolution.
+  - `2134`: not dispatched in `CgiGeneralTransor` (bare echo, untested live).
+  - `2135` (from firmware/docs, untested live): custom alarm voice (details in [audio-and-talkback.md](audio-and-talkback.md)).
+  - `2161` (`command=0`, unverified as a working reader): returned echo only on `ZH161.8.53.31` (intended to read preset slots).
+  - `2204` (`CgiRecordResCmd`, untested live): TF record resolution.
+  - `2400` / `2401` (from firmware/docs, untested live): AI configs (`2401` returns bare echo on `ZH161`).
   - `2017` / `4113`: local record / push schedules with day masks (verified `2017` write in [../cgi-reference.md](../cgi-reference.md); `plan1` bit layout in [alarms-and-recording.md](alarms-and-recording.md)).
   - `4100` (`CgiPictureCorrection` @ `0x418540`): `command=0` triggers motor reset, `command=1`
     reads `picconrection_status`.

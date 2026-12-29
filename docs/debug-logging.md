@@ -3,8 +3,8 @@
 ## Download pre-sanitized diagnostics (best for bug reports)
 
 Home Assistant can export a snapshot of your camera's state, firmware fields, and integration
-settings with **all passwords, tokens, stream URLs, VUIDs, discovery fingerprints, and IPs automatically redacted** (the WiFi network
-name `wifi_ssid` is kept to help diagnose WiFi issues; remove it before sharing if you prefer):
+settings. Diagnostics redact known credential and identifier fields, including P2P keys
+and WiFi names (`wifi_ssid`). Review the file before sharing.
 
 1. Go to **Settings -> Devices & services -> O-KAM Local**.
 2. Open your camera device (or click `...` on the integration entry) and choose **Download diagnostics**.
@@ -34,8 +34,9 @@ logger:
 2. Restart Home Assistant.
 3. Go to **Settings -> System -> Logs** and search for `okam`.
 
-You will see one line per poll with every state value the camera reported
-(light, brightness, night vision, night light mode, person tracking, motion detection, siren, CPU),
-plus any command-side effects logged at the same level.
+Poll summaries include the camera host and selected values such as light,
+brightness, night vision, tracking, motion, siren and CPU status. Some commands
+also log their results.
 
-> **Before sharing logs in an issue**: mask or remove your camera VUID, passwords, and tokens.
+> **Before sharing logs or diagnostics**, remove IP addresses, MAC addresses,
+> WiFi identifiers, camera IDs, passwords and tokens. Check the entire file.

@@ -56,6 +56,8 @@ DEFAULT_IDLE_TIMEOUT = 20.0
 # Retained for signature compatibility only; server-lifetime tokens do not expire.
 DEFAULT_UNUSED_TOKEN_TTL = 0.0
 DEFAULT_PREAMBLE_WAIT_TIMEOUT = 5.0
+DEFAULT_VIDEO_INACTIVITY_TIMEOUT = 10.0
+DEFAULT_CLIENT_WAIT_TIMEOUT = 0.5
 DEFAULT_MAX_ACTIVE_VIEWERS = 8
 DEFAULT_MAX_HTTP_CONNECTIONS = 16
 MAX_ARCHIVED_CLIENT_STATS = 32
@@ -506,6 +508,7 @@ class LiveViewSessionManager:
         client_max_chunks: int = DEFAULT_CLIENT_MAX_CHUNKS,
         client_max_bytes: int = DEFAULT_CLIENT_MAX_BYTES,
         preamble_wait_timeout: float = DEFAULT_PREAMBLE_WAIT_TIMEOUT,
+        video_inactivity_timeout: float = DEFAULT_VIDEO_INACTIVITY_TIMEOUT,
         term_timeout: float = DEFAULT_FFMPEG_TERM_TIMEOUT,
         kill_timeout: float = DEFAULT_FFMPEG_KILL_TIMEOUT,
     ) -> None:
@@ -525,6 +528,7 @@ class LiveViewSessionManager:
         self.client_max_chunks = int(client_max_chunks)
         self.client_max_bytes = int(client_max_bytes)
         self.preamble_wait_timeout = float(preamble_wait_timeout)
+        self.video_inactivity_timeout = float(video_inactivity_timeout)
         self._term_timeout = float(term_timeout)
         self._kill_timeout = float(kill_timeout)
 
@@ -703,7 +707,35 @@ class LiveViewSessionManager:
     def _pump_loop(self, gen: int, stop_ev: threading.Event) -> None:
         source: MediaSource | None = None
         muxer: object | None = None
-        deadline = time.monotonic() + self.preamble_wait_timeout
+        startup_deadline = time.monotonic() + self.preamble_wait_timeout
+        last_video_at: float | None = None
+
+        def _check_stop_or_deadline(now: float) -> bool:
+            if stop_ev.is_set():
+                return True
+            if muxer is None:
+                if now >= startup_deadline:
+                    with self._lock:
+                        if self._generation == gen and not stop_ev.is_set():
+                            self._last_error = "preamble_timeout"
+                    return True
+                return False
+            if muxer.poll() is not None:  # type: ignore[attr-defined]
+                with self._lock:
+                    if self._generation == gen and not stop_ev.is_set():
+                        self._last_error = "muxer_exited"
+                return True
+            if (
+                self.video_inactivity_timeout > 0
+                and last_video_at is not None
+                and (now - last_video_at) >= self.video_inactivity_timeout
+            ):
+                with self._lock:
+                    if self._generation == gen and not stop_ev.is_set():
+                        self._last_error = "video_inactivity_timeout"
+                return True
+            return False
+
         try:
             if stop_ev.is_set():
                 return
@@ -717,22 +749,26 @@ class LiveViewSessionManager:
             else:
                 source.open_and_start()
             while not stop_ev.is_set():
-                frame = source.read_media_frame(timeout=0.05)
+                now = time.monotonic()
+                if _check_stop_or_deadline(now):
+                    break
+                if muxer is None:
+                    remaining = startup_deadline - now
+                    read_timeout = min(0.05, max(0.005, remaining))
+                elif self.video_inactivity_timeout > 0 and last_video_at is not None:
+                    remaining = self.video_inactivity_timeout - (now - last_video_at)
+                    read_timeout = min(0.05, max(0.005, remaining))
+                else:
+                    read_timeout = 0.05
+                frame = source.read_media_frame(timeout=read_timeout)
+                if _check_stop_or_deadline(time.monotonic()):
+                    break
                 if frame is None:
-                    if muxer is not None and muxer.poll() is not None:  # type: ignore[attr-defined]
-                        with self._lock:
-                            if self._generation == gen and not stop_ev.is_set():
-                                self._last_error = "muxer_exited"
-                        break
-                    if muxer is None and time.monotonic() > deadline:
-                        with self._lock:
-                            if self._generation == gen and not stop_ev.is_set():
-                                self._last_error = "preamble_timeout"
-                        break
                     continue
-                if frame.is_audio:
-                    with self._lock:
-                        self._audio_skipped += 1
+                if frame.is_audio or not frame.payload:
+                    if frame.is_audio:
+                        with self._lock:
+                            self._audio_skipped += 1
                     continue
                 with self._lock:
                     if self._generation != gen or not self._streaming:
@@ -746,6 +782,7 @@ class LiveViewSessionManager:
                         codec = self._preamble.codec or "h264"
                         params = self._preamble.parameter_sets()
                         muxer = self._start_muxer_locked(codec, gen, stop_ev)
+                        last_video_at = time.monotonic()
                         if params and not frame.payload.startswith(params):
                             initial = [params, frame.payload]
                         else:
@@ -760,6 +797,7 @@ class LiveViewSessionManager:
                         return
                     stdin.write(chunk)
                     stdin.flush()
+                    last_video_at = time.monotonic()
                     with self._lock:
                         self._video_fed += 1
         except (BrokenPipeError, OSError, ValueError) as err:
@@ -1048,6 +1086,25 @@ async def _write_http_error(
     await asyncio.wait_for(writer.drain(), timeout=HTTP_WRITE_TIMEOUT)
 
 
+def _client_disconnected(
+    reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+) -> bool:
+    if writer.is_closing() or reader.at_eof():
+        return True
+    transport = writer.transport
+    return transport is not None and transport.is_closing()
+
+
+async def _wait_for_client_disconnect(reader: asyncio.StreamReader) -> bool:
+    try:
+        while True:
+            data = await reader.read(1)
+            if not data:
+                return True
+    except (OSError, ConnectionError, asyncio.IncompleteReadError):
+        return True
+
+
 def _extract_basic_auth_token(headers: dict[str, str]) -> str | None:
     """Extract token from `Authorization: Basic <base64(okam:<token>)>`."""
     raw = headers.get("authorization")
@@ -1156,6 +1213,13 @@ class LoopbackLiveViewServer:
                     pass
             except OSError:
                 pass
+        if tasks:
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*tasks, return_exceptions=True), timeout=1.0
+                )
+            except TimeoutError:
+                pass
 
     async def _handle_client(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
@@ -1164,6 +1228,7 @@ class LoopbackLiveViewServer:
         if task is not None:
             self._client_tasks.add(task)
         sub: ViewerSubscription | None = None
+        disconnect_task: asyncio.Task[bool] | None = None
         counted = False
         try:
             if not self.is_running:
@@ -1247,7 +1312,10 @@ class LoopbackLiveViewServer:
                     pass
 
             sub.queue.set_notify_callback(_wake)
+            disconnect_task = asyncio.create_task(_wait_for_client_disconnect(reader))
             while True:
+                if disconnect_task.done() or _client_disconnected(reader, writer):
+                    break
                 item = sub.queue.get_nowait()
                 if item is _END:
                     break
@@ -1258,10 +1326,24 @@ class LoopbackLiveViewServer:
                     if item is _END:
                         break
                     if item is None:
+                        if disconnect_task.done() or _client_disconnected(reader, writer):
+                            break
+                        wake_task = asyncio.create_task(wake.wait())
                         try:
-                            await asyncio.wait_for(wake.wait(), timeout=0.5)
-                        except TimeoutError:
-                            continue
+                            done, _pending = await asyncio.wait(
+                                (wake_task, disconnect_task),
+                                timeout=DEFAULT_CLIENT_WAIT_TIMEOUT,
+                                return_when=asyncio.FIRST_COMPLETED,
+                            )
+                        finally:
+                            if not wake_task.done():
+                                wake_task.cancel()
+                                try:
+                                    await wake_task
+                                except asyncio.CancelledError:
+                                    pass
+                        if disconnect_task in done or _client_disconnected(reader, writer):
+                            break
                         continue
                 assert isinstance(item, bytes)
                 writer.write(item)
@@ -1277,6 +1359,13 @@ class LoopbackLiveViewServer:
         ):
             return
         finally:
+            if disconnect_task is not None:
+                if not disconnect_task.done():
+                    disconnect_task.cancel()
+                try:
+                    await disconnect_task
+                except (asyncio.CancelledError, OSError, ConnectionError):
+                    pass
             if task is not None:
                 self._client_tasks.discard(task)
             if counted:

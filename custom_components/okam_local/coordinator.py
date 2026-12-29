@@ -8,6 +8,7 @@ race the poll.
 
 from __future__ import annotations
 
+import asyncio
 import datetime
 import hashlib
 import logging
@@ -30,6 +31,7 @@ from .okam.session import Credentials, OkamError, OkamSession, SessionConfig
 
 _LOGGER = logging.getLogger(__name__)
 _SESSION_IDLE_TTL = 20.0  # camera drops idle P2P sessions well before 30s
+PTZ_STOP_TIMEOUT = 2.0
 _POLL_DEPHASE_MAX_SECONDS = 10.0
 
 
@@ -101,6 +103,12 @@ class OkamCoordinator(DataUpdateCoordinator[OkamData]):
         self.client = OkamClient(creds)
         self.data = OkamData()
         self._lock = threading.Lock()
+        self._closed = False
+        self._jobs: set[asyncio.Task] = set()
+        self._osd_gate = asyncio.Lock()
+        self._osd_version = 0
+        self._async_gate: asyncio.Lock | None = None
+        self._async_gate_loop: asyncio.AbstractEventLoop | None = None
         # Persistent P2P session: the camera keeps an internal session slot per
         # client (max 4, shared with the app) and slots leak for a while after
         # a socket closes. Reusing one session avoids exhausting the slots that
@@ -112,7 +120,14 @@ class OkamCoordinator(DataUpdateCoordinator[OkamData]):
         self._force_heavy = False
         self._onvif: OnvifPtzClient | None = None
         self._ptz_stop_unsub = None
+        self._emergency_gate = asyncio.Lock()
         self.ptz_busy = False
+        self._timed_out_stops: set[asyncio.Task] = set()
+        self._stop_generation = 0
+        self.ptz_stops: set[asyncio.Task] = set()
+        self._pending_stops: dict[tuple[str, str], asyncio.Task] = {}
+        self.ptz_owner: object | None = None
+        self.ptz_stop_needed = False
         self.go2rtc_names: dict[str, str] = {}
         self.go2rtc_enabled = False
         self.platforms: list = []
@@ -161,16 +176,35 @@ class OkamCoordinator(DataUpdateCoordinator[OkamData]):
         """True when paired alongside the stock O-KAM app (ExUser / plaintext password)."""
         return not bool(self.creds.user_id)
 
+    @property
+    def closed(self) -> bool:
+        """True once close() has marked this coordinator closed."""
+        return self._closed
+
+    def _get_async_gate(self) -> asyncio.Lock:
+        """Return a per-entry asyncio.Lock bound to the active event loop."""
+        loop = asyncio.get_running_loop()
+        if self._async_gate is None or self._async_gate_loop is not loop:
+            self._async_gate = asyncio.Lock()
+            self._async_gate_loop = loop
+        return self._async_gate
+
     def _ensure_session(self) -> OkamSession:
+        if self._closed:
+            raise OkamError("O-KAM coordinator is closed")
         if self._session is not None and (
             time.monotonic() - self._last_activity > _SESSION_IDLE_TTL
         ):
             self._drop_session()
         if self._session is None:
-            self._session = OkamSession(
+            session = OkamSession(
                 self.creds, SessionConfig(request_timeout=2.5, retries=2)
             )
-            self._session.__enter__()
+            session.__enter__()
+            if self._closed:
+                session.__exit__()
+                raise OkamError("O-KAM coordinator is closed")
+            self._session = session
         return self._session
 
     def _drop_session(self) -> None:
@@ -183,6 +217,8 @@ class OkamCoordinator(DataUpdateCoordinator[OkamData]):
     def _call(self, fn):
         """Run fn(client, session) on the persistent session, reconnecting once."""
         for attempt in (1, 2):
+            if self._closed:
+                raise OkamError("O-KAM coordinator is closed")
             try:
                 session = self._ensure_session()
                 res = fn(self.client, session)
@@ -190,7 +226,7 @@ class OkamCoordinator(DataUpdateCoordinator[OkamData]):
                 return res
             except OkamError:
                 self._drop_session()
-                if attempt == 2:
+                if self._closed or attempt == 2:
                     raise
 
     def _fill_poll(self, data: OkamData) -> None:
@@ -341,6 +377,8 @@ class OkamCoordinator(DataUpdateCoordinator[OkamData]):
         self._force_heavy = False
         data = OkamData()
         with self._lock:
+            if self._closed:
+                raise OkamError("O-KAM coordinator is closed")
             self._fill_poll(data)
         data.ircut = data.camera_params.get("ircut", "0")
         data.night_mode = data.camera_params.get("night_vision_mode", "0")
@@ -360,9 +398,42 @@ class OkamCoordinator(DataUpdateCoordinator[OkamData]):
         )
         return data
 
+    async def _admit(self, gate, operation):
+        """Wait cancellably, then transfer the lock to the executor job owner."""
+        if self._closed:
+            raise OkamError("O-KAM coordinator is closed")
+        await gate.acquire()
+
+        async def run():
+            try:
+                if self._closed:
+                    raise OkamError("O-KAM coordinator is closed")
+                return await operation()
+            finally:
+                gate.release()
+
+        def finished(task):
+            self._jobs.discard(task)
+            if not task.cancelled():
+                task.exception()
+
+        task = asyncio.create_task(run())
+        self._jobs.add(task)
+        task.add_done_callback(finished)
+        return await asyncio.shield(task)
+
     async def _async_update_data(self) -> OkamData:
         try:
-            return await self.hass.async_add_executor_job(self._poll)
+            version = self._osd_version
+            data = await self._admit(
+                self._get_async_gate(), lambda: self.hass.async_add_executor_job(self._poll)
+            )
+            # HA adopts the returned snapshot synchronously on this event loop.
+            if version != self._osd_version:
+                data.osd = self.data.osd
+                if "OSDEnable" in self.data.camera_params:
+                    data.camera_params["OSDEnable"] = self.data.camera_params["OSDEnable"]
+            return data
         except OkamError as err:
             raise UpdateFailed(f"O-KAM camera unreachable: {err}") from err
 
@@ -380,7 +451,10 @@ class OkamCoordinator(DataUpdateCoordinator[OkamData]):
 
     async def async_call(self, fn):
         """Run fn(client, session) under the session lock from async context."""
-        return await self.hass.async_add_executor_job(self.run_returning, fn)
+        return await self._admit(
+            self._get_async_gate(),
+            lambda: self.hass.async_add_executor_job(self.run_returning, fn),
+        )
 
     def close(self) -> None:
         self.cancel_ptz_timer()
@@ -393,6 +467,7 @@ class OkamCoordinator(DataUpdateCoordinator[OkamData]):
         if cache is not None:
             cache.clear()
         with self._lock:
+            self._closed = True
             self._drop_session()
 
     def cancel_ptz_timer(self) -> None:
@@ -414,10 +489,26 @@ class OkamCoordinator(DataUpdateCoordinator[OkamData]):
         self._force_heavy = True
         await self.async_request_refresh()
 
-    async def async_command(self, fn) -> None:
+    def check_motor_start(self, *, nudge=False, owned=False):
+        if self.ptz_stuck:
+            raise HomeAssistantError("PTZ stop still pending. Retry Stop and wait for completion.")
+        if self.ptz_stops or (self.ptz_busy and not owned):
+            if nudge:
+                return False
+            raise HomeAssistantError("PTZ busy. Wait for stop completion and retry.")
+        return True
+
+    async def async_command(self, fn, *, motor=False, owned=False) -> None:
         """Run a camera command from async context, with HA-friendly errors."""
+        def dispatch():
+            if motor:
+                self.check_motor_start(owned=owned)
+            return self.hass.async_add_executor_job(self.run, fn)
+
+        if motor:
+            self.check_motor_start(owned=owned)
         try:
-            await self.hass.async_add_executor_job(self.run, fn)
+            await self._admit(self._get_async_gate(), dispatch)
         except OkamError as err:
             raise HomeAssistantError(f"O-KAM command failed: {err}") from err
 
@@ -435,6 +526,9 @@ class OkamCoordinator(DataUpdateCoordinator[OkamData]):
 
     async def async_onvif_move(self, direction: str, speed: float = 0.5) -> None:
         """Run ONVIF ContinuousMove (used in Keep-App coexistence mode)."""
+        if self._closed:
+            raise HomeAssistantError("O-KAM coordinator is closed")
+        self.check_motor_start(owned=True)
         try:
             ok = await self.hass.async_add_executor_job(
                 self._onvif_client().move, direction, speed
@@ -444,7 +538,100 @@ class OkamCoordinator(DataUpdateCoordinator[OkamData]):
         if not ok:
             raise HomeAssistantError("ONVIF PTZ move rejected by camera")
 
+    async def async_ptz_service_move(self, direction, speed, onestep):
+        """Keep admission until the actual move and any racing stop settle."""
+        self.check_motor_start()
+        self.ptz_busy = True
+        self.ptz_owner = object()
+        generation = self._stop_generation
+
+        async def move():
+            try:
+                if self.is_coexist:
+                    await self.async_onvif_move(direction, speed=max(0.1, speed / 10.0))
+                else:
+                    await self.async_command(lambda client, session: client.ptz_move(
+                        session, direction, speed, onestep=onestep), motor=True, owned=True)
+            finally:
+                try:
+                    if self._stop_generation != generation or self.ptz_stop_needed:
+                        self.ptz_stop_needed = False
+                        await self.async_ptz_service_stop(direction)
+                finally:
+                    self.ptz_busy = False
+
+        task = asyncio.create_task(move())
+        self._jobs.add(task)
+        task.add_done_callback(self._jobs.discard)
+        task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+        await asyncio.shield(task)
+
+    async def async_ptz_service_stop(self, direction):
+        if self.is_coexist:
+            await self.async_onvif_stop()
+        else:
+            await self.async_p2p_stop(
+                lambda client, session: client.ptz_stop(session, direction), direction
+            )
+
+    @property
+    def ptz_stuck(self) -> bool:
+        return bool(self._timed_out_stops)
+
+    async def _owned_stop(self, transport, operation, direction="all"):
+        """A timed-out waiter never releases a dispatched stop's ownership."""
+        self._stop_generation += 1
+        # Python cannot kill a hung executor thread. Keep ownership until actual
+        # completion. Emergency Stop remains available on its own P2P key.
+        key = (transport, direction)
+        task = self._pending_stops.get(key)
+        if task is not None and not task.done():
+            return await self._wait_for_stop(task)
+        task = asyncio.create_task(operation())
+        self._pending_stops[key] = task
+        self.ptz_stops.add(task)
+
+        def finished(done):
+            if self._pending_stops.get(key) is done:
+                del self._pending_stops[key]
+            self.ptz_stops.discard(done)
+            if not done.cancelled():
+                done.exception()
+            self._timed_out_stops.discard(done)
+
+        def warn_if_pending():
+            if not task.done():
+                self._timed_out_stops.add(task)
+                _LOGGER.warning(
+                    "PTZ stop timed out over %s. Movement blocked until completion.", transport
+                )
+
+        timer = asyncio.get_running_loop().call_later(PTZ_STOP_TIMEOUT, warn_if_pending)
+        task.add_done_callback(finished)
+        task.add_done_callback(lambda _: timer.cancel())
+        return await self._wait_for_stop(task)
+
+    async def _wait_for_stop(self, task):
+        done, _ = await asyncio.wait([task], timeout=PTZ_STOP_TIMEOUT)
+        if not done:
+            raise HomeAssistantError("PTZ stop pending. Retry Stop and wait for completion.")
+        return task.result()
+
+    async def async_p2p_stop(self, fn, direction="all"):
+        async def emergency():
+            try:
+                await self._admit(
+                    self._emergency_gate, lambda: self.hass.async_add_executor_job(self.run, fn)
+                )
+            except OkamError as err:
+                raise HomeAssistantError("P2P stop failed") from err
+
+        await self._owned_stop("P2P", emergency, direction)
+
     async def async_onvif_stop(self) -> None:
+        await self._owned_stop("ONVIF", self._send_onvif_stop)
+
+    async def _send_onvif_stop(self) -> None:
         """Run ONVIF Stop (used in Keep-App coexistence mode)."""
         try:
             ok = await self.hass.async_add_executor_job(self._onvif_client().stop)
@@ -452,6 +639,20 @@ class OkamCoordinator(DataUpdateCoordinator[OkamData]):
             raise HomeAssistantError(f"ONVIF PTZ stop failed: {err}") from err
         if not ok:
             raise HomeAssistantError("ONVIF PTZ stop rejected by camera")
+
+    async def async_set_timestamp(self, enabled: bool) -> None:
+        async def publish():
+            await self.hass.async_add_executor_job(
+                self.run, lambda client, session: client.osd(session, enabled)
+            )
+            self._osd_version += 1
+            self.data.camera_params["OSDEnable"] = "1" if enabled else "0"
+            self.async_set_updated_data(self.data)
+
+        try:
+            await self._admit(self._get_async_gate(), publish)
+        except OkamError as err:
+            raise HomeAssistantError("Timestamp update failed") from err
 
     async def async_set_osd(
         self,
@@ -486,10 +687,14 @@ class OkamCoordinator(DataUpdateCoordinator[OkamData]):
             nvr.set_osd(updated)
             return updated
 
-        try:
+        async def apply_and_publish():
             updated = await self.hass.async_add_executor_job(_apply)
-        except NvrError as err:
+            self._osd_version += 1
+            self.data.osd = updated
+            self.async_set_updated_data(self.data)
+            return updated
+
+        try:
+            return await self._admit(self._osd_gate, apply_and_publish)
+        except (NvrError, OkamError) as err:
             raise HomeAssistantError(f"O-KAM OSD update failed: {err}") from err
-        self.data.osd = updated
-        self.async_set_updated_data(self.data)
-        return updated
