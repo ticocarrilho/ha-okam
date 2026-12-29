@@ -19,7 +19,7 @@ import time
 
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
-from .session import Credentials, OkamError, SessionConfig, encode_query
+from .session import SINGLE_SEND, Credentials, OkamError, SessionConfig, encode_query
 
 HLP2P_PORT = 65530
 _HLP2P_SDK_VER = struct.pack("<I", 0x01352841)
@@ -111,13 +111,16 @@ def probe_hlp2p(host: str, *, timeout: float = 1.5) -> str | None:
     probe = build_discovery_probe()
     deadline = time.monotonic() + timeout
     try:
+        target = socket.gethostbyname(host)
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
             sock.settimeout(0.35)
             while time.monotonic() < deadline:
-                sock.sendto(probe, (host, HLP2P_PORT))
+                sock.sendto(probe, (target, HLP2P_PORT))
                 try:
                     pkt, _addr = sock.recvfrom(2048)
                 except TimeoutError:
+                    continue
+                if _addr[0] != target:
                     continue
                 uid = decode_discovery_reply(pkt)
                 if uid:
@@ -162,23 +165,24 @@ class Hlp2pSession:
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.settimeout(0.35)
         try:
+            target = socket.gethostbyname(self.creds.host)
             # 1. UDP 65530 handshake -> dynamic peer port
             p05_pt = struct.pack("<II4sI", _HLP2P_APP_ID, token, vuid_pfx, vuid_num)
             p05 = b"\x05" + _aes_enc(_HLP2P_KEY_418, p05_pt) + _HLP2P_SDK_VER
             peer_port: int | None = None
             deadline = time.monotonic() + self.config.discovery_timeout
             while time.monotonic() < deadline:
-                self.sock.sendto(p05, (self.creds.host, HLP2P_PORT))
+                self.sock.sendto(p05, (target, HLP2P_PORT))
                 try:
                     pkt, _addr = self.sock.recvfrom(4096)
                 except TimeoutError:
                     continue
-                if len(pkt) == 3 and pkt[0] == 0x05:
+                if _addr[0] == target and len(pkt) == 3 and pkt[0] == 0x05:
                     peer_port = struct.unpack("<H", pkt[1:3])[0]
                     break
             if peer_port is None:
                 raise OkamError(f"no HLP2P discovery response from {self.creds.host}")
-            self.peer = (self.creds.host, peer_port)
+            self.peer = (target, peer_port)
 
             # 2. Session open (0x12) on assigned peer port
             p12 = (
@@ -195,7 +199,7 @@ class Hlp2pSession:
                     pkt, _addr = self.sock.recvfrom(4096)
                 except TimeoutError:
                     continue
-                if pkt and pkt[0] == 0x12:
+                if _addr == self.peer and pkt and pkt[0] == 0x12:
                     opened = True
                     break
             if not opened:
@@ -317,7 +321,8 @@ class Hlp2pSession:
                 break
 
         self.sock.settimeout(0.25)
-        for attempt in range(self.config.retries):
+        attempts = 1 if path.lstrip("/").partition("?")[0] in SINGLE_SEND else self.config.retries
+        for attempt in range(attempts):
             f_hdr = self._wrap_0d(hdr_8)
             f_req = self._wrap_0d(req_bytes)
             self.sock.sendto(b"\x0b\x00\x00", self.peer)
@@ -339,7 +344,7 @@ class Hlp2pSession:
                     pkt, _addr = self.sock.recvfrom(65535)
                 except TimeoutError:
                     continue
-                if not pkt:
+                if _addr != self.peer or not pkt:
                     continue
                 if pkt[0] == 0x0B:
                     self.sock.sendto(b"\x0c", self.peer)
@@ -373,6 +378,6 @@ class Hlp2pSession:
                 combined = "\n".join(decoded_chunks)
                 if expect in combined or "result=" in combined:
                     return combined
-            if attempt + 1 < self.config.retries:
+            if attempt + 1 < attempts:
                 continue
         raise OkamError(f"no HLP2P response for {path}")

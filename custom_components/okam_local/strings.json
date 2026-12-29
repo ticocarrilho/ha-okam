@@ -104,6 +104,10 @@
           "device_uid": "Leave blank normally. Helps if setup times out on newer models (printed on the camera label or in the app's device info)."
         }
       },
+      "recover_adoption": {
+        "title": "Recover camera setup",
+        "description": "Setup at **{host}** was interrupted. Submit to verify the camera, finish any pending password change, and save its local credentials.\n\nIf the camera is still in its factory state, submitting again discards the unused recovery data so setup can start over."
+      },
       "adopt_unbound": {
         "title": "Set up this camera",
         "description": "Camera at **{host}** is ready for local setup.\n\n- Home Assistant creates private local credentials and enables live video automatically.\n- Motion alerts go to **Home Assistant** by default (no O-KAM app is paired).\n- You can change this anytime on the camera's device page.",
@@ -189,7 +193,17 @@
       },
       "qr_show": {
         "title": "Pairing session active",
-        "description": "![WiFi QR code]({qr_image})\n\n- Status: **{added_count}** added, **{failed_count}** failed · ~**{minutes_left}** min left.\n- Hold **15-25 cm** from each lens until **Wireless connected**.\n- Wait **15-20 s** after the last chime, then tap **Submit**.\n- Open the link below for live counts, chimes, or **Stop session**.\n- Warning: the QR contains your WiFi password; destroy any printout after setup.\n\n```text\n{qr_url}\n```"
+        "description": "![WiFi QR code]({qr_image})\n\n- Status: **{added_count}** ready for review, **{failed_count}** failed · ~**{minutes_left}** min left.\n- Hold **15-25 cm** from each lens until **Wireless connected**.\n- Wait **15-20 s** after the last chime, then tap **Submit** to review cameras.\n- Open the link below for live counts, chimes, or **Stop session**.\n- Warning: the QR contains your WiFi password; destroy any printout after setup.\n\n```text\n{qr_url}\n```"
+      },
+      "qr_confirm": {
+        "title": "Confirm your cameras",
+        "description": "- Other cameras on your network may appear here.\n- Check the addresses against your router.\n- Select only cameras you own. Submit changes their passwords and transfers control to Home Assistant.",
+        "data": {
+          "cameras": "Cameras to set up"
+        }
+      },
+      "qr_progress": {
+        "title": "Setting up selected cameras"
       },
       "qr_summary": {
         "title": "QR pairing summary",
@@ -224,6 +238,7 @@
       "cloud_user_not_found": "No O-KAM account found with that email or username.",
       "cloud_auth_failed": "Wrong O-KAM password (or temporary login lock after repeated failures - wait a few minutes before retrying).",
       "cloud_connect_failed": "Could not reach the O-KAM cloud service. Check Home Assistant's internet connection and try again.",
+      "identity_mismatch": "Device ID does not match this camera. Check the address and ID.",
       "identity_unavailable": "Camera identity unavailable. Check the IP and retry manual setup.",
       "cloud_camera_not_matched": "Signed in, but none of the cameras on this O-KAM account matched that IP address. Check that you picked the right camera.",
       "invalid_subnet": "Enter a valid IPv4 subnet or IP (for example 192.168.20.0/24, 192.168.20.*, or 192.168.20.50).",
@@ -232,6 +247,7 @@
       "subnet_all_configured": "All O-KAM cameras found in that subnet are already configured."
     },
     "abort": {
+      "recovery_unconfirmed": "Could not verify the saved camera credentials. Check the address and retry. Recovery data is retained.",
       "camera_identity_conflict": "Camera identity changed. Check the saved entry and retry.",
       "credential_save_failed": "Could not save camera credentials. Check storage and retry pairing.",
       "qr_cleanup_pending": "Previous pairing is still saving. Wait and retry.",
@@ -270,13 +286,15 @@
               "go2rtc_url": "External go2rtc URL",
               "login_token": "Login token",
               "event_port": "Event receiver port (HTTPS fallback)",
-              "event_strict_peer": "Require matching camera IP"
+              "event_strict_peer": "Require matching camera IP",
+              "wake_enabled": "Allow cloud wake (battery cameras)"
             },
             "data_description": {
               "go2rtc_url": "Optional (for example http://go2rtc:1984). Leave blank to use Home Assistant's built-in stream.",
               "login_token": "Filled automatically during setup. Leave unchanged unless restoring.",
               "event_port": "Used only when Home Assistant runs HTTPS (default 3002; camera cannot use TLS).",
-              "event_strict_peer": "Optional hardening. Leave off if Docker NAT rewrites the camera source IP."
+              "event_strict_peer": "Optional hardening. Leave off if Docker NAT rewrites the camera source IP.",
+              "wake_enabled": "Optional. Uses O-KAM cloud servers when you tap live view or press Wake camera (one-time ~42 MB SDK download). Dashboards and stills never wake."
             }
           }
         }
@@ -372,6 +390,11 @@
     }
   },
   "entity": {
+    "button": {
+      "wake_camera": {
+        "name": "Wake camera"
+      }
+    },
     "select": {
       "day_night_mode": {
         "name": "Night vision",
@@ -447,6 +470,14 @@
     "go2rtc_recommended": {
       "title": "O-KAM camera: could not reach configured go2rtc URL",
       "description": "Home Assistant could not connect to the External go2rtc URL you set in Configure, so it fell back to the built-in stream. Check your go2rtc URL in Configure, or clear it to use the built-in stream."
+    },
+    "telnet_closure": {
+      "title": "Check maintenance access on {camera}",
+      "description": "Home Assistant could not confirm that Telnet closed. Isolate the camera from untrusted networks and check that Telnet is disabled before reconnecting it."
+    },
+    "restore_pending": {
+      "title": "Phone alerts unconfirmed on {camera}",
+      "description": "Check that the camera is online with owner controls. Select O-KAM app again under Motion alerts to retry restoring the saved settings."
     },
     "local_detection_repair_failed": {
       "title": "O-KAM camera: local motion detection repair failed",

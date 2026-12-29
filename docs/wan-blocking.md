@@ -19,6 +19,7 @@ fully offline, block it at your router.
 - App push notifications
 - Cloud alarm-photo uploads
 - Firmware "upgrade" prompts from the vendor (arguably a feature)
+- Optional cloud wake for battery cameras (needs `liteos-master*.eye4.cn` reachable from both Home Assistant and the camera)
 
 > ⚠️ Note: if the camera is *also* still registered in the stock app and that phone is outside
 > your LAN, the app may show the camera but fail to connect. That is expected.
@@ -35,7 +36,7 @@ node-manage.eye4.cn
 
 Optional (app-side noise; harmless to block):
 ```
-*.eye4.cn        (catch-all, if your blocker supports wildcards)
+*.eye4.cn        (catch-all, if your blocker supports wildcards; skip on both Home Assistant and any battery camera using optional cloud wake, or liteos-master*.eye4.cn will be blocked)
 *.eye4cloud.com
 veepai.com
 ```

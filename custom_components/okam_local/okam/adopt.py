@@ -4,14 +4,14 @@ Live-verified recipe (docs/protocol/):
 
 1. Discover the unbound camera (UDP 32108 add-mode beacon).
 2. Authenticate with factory defaults (`loginpas=888888`, `pwd=888888`).
-3. `set_users.cgi` - mint a new random owner password.
-4. `set_ipc_binding_info.cgi` - bind a locally generated account (any authkey
+3. `set_ipc_binding_info.cgi` - bind a locally generated account (any authkey
    works; the camera stores it and validates subsequent eye4_authentication
    calls against it).
+4. `set_users.cgi` - set the new random owner password.
 5. The camera is now owned locally. The vendor cloud is never contacted.
 
-The returned Credentials are the ONLY copy of the new secrets - the caller
-must persist them (HA stores them encrypted in its entry data).
+Stage the new credentials privately before mutation. The caller must also
+save the verified result in the camera entry.
 """
 
 from __future__ import annotations
@@ -19,8 +19,10 @@ from __future__ import annotations
 import base64
 import json
 import secrets
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from pathlib import Path
 
+from . import recovery
 from .cipher import DEFAULT_P2P_KEY
 from .commands import OkamClient
 from .hlp2p import probe_hlp2p
@@ -61,6 +63,10 @@ def factory_credentials(
     )
 
 
+class _IdentityMismatch(OkamError):
+    """A different camera must never receive a recovery write."""
+
+
 @dataclass(frozen=True)
 class AdoptionIdentity:
     host: str
@@ -81,7 +87,7 @@ class AdoptionIdentity:
             or (self.fingerprint and self.fingerprint != getattr(session, "ppp_fingerprint", ""))
             or (self.transport_uid and probe_hlp2p(host) != self.transport_uid)
         ):
-            raise OkamError("Camera identity changed or unavailable. Retry by manual IP.")
+            raise _IdentityMismatch("Camera identity changed or unavailable. Retry by manual IP.")
 
 
 def adopt(
@@ -94,6 +100,7 @@ def adopt(
     transport_uid: str = "",
     p2p_key: str = DEFAULT_P2P_KEY,
     expected: AdoptionIdentity | None = None,
+    pending_path: Path | None = None,
 ) -> AdoptionResult:
     """Adopt an unbound camera. `user_id` may be any locally-unique numeric id."""
     new_password = _random_owner_password()
@@ -123,49 +130,132 @@ def adopt(
             session, "get_status.cgi", [], expect="deviceid" if identity.device_ids else "result="
         )
         identity.confirm(host, session, status)
-        # Bind first while factory password (888888) is still active, then rotate
-        # owner password (both calls require the standard CGI auth params).
-        factory_client.request(
-            session,
-            "set_ipc_binding_info.cgi",
-            [("binding_body", binding_body)],
+        ids = tuple(dict.fromkeys(
+            v.strip() for k in ("realdeviceid", "deviceid") if (v := status.get(k, "")).strip()
+        ))
+        fp = getattr(session, "ppp_fingerprint", "")
+        identity = replace(
+            identity, device_ids=ids,
+            fingerprint=identity.fingerprint or (fp if isinstance(fp, str) and not transport_uid else ""),
         )
-        factory_client.request(
-            session,
-            "set_users.cgi",
-            [
-                ("pwd_change_realtime", "1"),
-                ("user3", "admin"),
-                ("pwd3", new_password),
-                ("app_id", user_id),
-            ],
+        key = getattr(session, "p2p_key", p2p_key)
+        creds = Credentials(
+            host, new_password, user_id, login_token=new_authkey,
+            transport_uid=transport_uid, vuid=ids[0] if ids else "",
+            p2p_key=key if isinstance(key, str) else p2p_key,
         )
+        recovery.stage(
+            pending_path, identity, creds, name, rtsp_password,
+            previous_password=factory.owner_password,
+        )
+        try:
+            factory_client.request(
+                session, "set_ipc_binding_info.cgi", [("binding_body", binding_body)]
+            )
+        except (OkamError, OSError):
+            # A lost bind reply is ambiguous. Reconnect with the newly minted
+            # token and original password before proceeding, never replay bind.
+            acknowledged = _finish_rotation(creds, identity, factory.owner_password, config)
+        else:
+            acknowledged = _rotate(factory_client, session, creds)
 
-    creds = Credentials(
-        host=host,
-        owner_password=new_password,
-        user_id=user_id,
-        login_token=new_authkey,
-        device_password="888888",
-        transport_uid=transport_uid,
-        p2p_key=getattr(session, "p2p_key", p2p_key),
-    )
-    # Verify with the new credentials, harvest vuid, and unlock RTSP + ONVIF.
-    # Credentials are already rotated on the camera above, so if post-rotation
-    # verification or RTSP/ONVIF unlock hits a transient blip we still return
-    # the new credentials (with rtsp_unlocked=False, and empty vuid if
-    # get_status failed) instead of discarding them and locking the user out.
-    rtsp_unlocked = False
+    # After a lost password reply only a verified new login is a success.
+    # An acknowledged rotation still needs saving if the later unlock fails.
     try:
-        with OkamSession(creds, config) as session:
-            client = OkamClient(creds)
-            vars_ = client.get_status(session).raw
-            if is_ok_result(vars_):
-                identity.confirm(host, session, vars_)
-                creds.vuid = vars_.get("realdeviceid", "") or vars_.get("deviceid", "")
-                # unlock local RTSP (10554/10555) and ONVIF (10080) without rebooting
-                client.enable_rtsp_onvif(session, rtsp_password=rtsp_password)
-                rtsp_unlocked = True
+        return verify_adoption(creds, identity, rtsp_password, config, unlock=True)
     except (OkamError, OSError):
-        rtsp_unlocked = False
-    return AdoptionResult(credentials=creds, rtsp_unlocked=rtsp_unlocked)
+        if not acknowledged:
+            raise recovery.RecoveryError("Password change unconfirmed. Retry by manual IP.") from None
+        return AdoptionResult(creds, rtsp_unlocked=False)
+
+
+def _rotate(client, session, creds):
+    params = [
+        ("pwd_change_realtime", "1"), ("user3", "admin"),
+        ("pwd3", creds.owner_password), ("app_id", creds.user_id),
+    ]
+    try:
+        return is_ok_result(client.request(session, "set_users.cgi", params))
+    except (OkamError, OSError):
+        return False
+
+
+def _finish_rotation(creds, identity, previous_password, config):
+    """Resume a binding with its staged token and original owner password."""
+    bound = replace(creds, owner_password=previous_password)
+    with _owner_session(bound, identity, config) as session:
+        client = OkamClient(bound)
+        identity.confirm(creds.host, session, client.get_status(session).raw)
+        return _rotate(client, session, creds)
+
+
+def _camera_still_factory(identity, config):
+    """True when the camera still answers factory credentials (never bound).
+
+    A bind that died before reaching the camera leaves it unbound, so the
+    staged record can never authenticate with its freshly minted token. The
+    factory probe is read-only (status only) and identity-checked, so it is
+    safe to try before concluding recovery is impossible.
+    """
+    factory = factory_credentials(identity.host, identity.transport_uid)
+    try:
+        with _owner_session(factory, identity, config) as session:
+            client = OkamClient(factory)
+            status = client.get_status(session).raw
+            identity.confirm(identity.host, session, status)
+    except (OkamError, OSError):
+        return False
+    return True
+
+
+def recover_adoption(creds, identity, record, config=None):
+    """Prefer a read-only login. Never repeat binding or mint new credentials."""
+    if not (identity.device_ids or identity.transport_uid or identity.fingerprint):
+        raise _IdentityMismatch("Missing recovery identity")
+    rtsp_password = record["rtsp_password"]
+    try:
+        return verify_adoption(creds, identity, rtsp_password, config)
+    except _IdentityMismatch:
+        raise
+    except (OkamError, OSError):
+        # Older records were staged exclusively from factory credentials.
+        previous = record.get("previous_password") or factory_credentials(creds.host).owner_password
+        try:
+            _finish_rotation(creds, identity, previous, config)
+        except (OkamError, OSError):
+            if _camera_still_factory(identity, config):
+                raise recovery.RecoveryError(
+                    "Camera is still in factory state; the staged record was "
+                    "never used. Discard it and set up the camera again."
+                ) from None
+            raise
+    # A write reply can be lost. Require a fresh login even after an ACK.
+    return verify_adoption(creds, identity, rtsp_password, config, unlock=True)
+
+
+def _owner_session(creds, identity, config):
+    """Check transport identity before sending the new login token."""
+    if creds.host != identity.host or creds.transport_uid != identity.transport_uid:
+        raise _IdentityMismatch("Recovery identity mismatch")
+    if identity.transport_uid and probe_hlp2p(creds.host) != identity.transport_uid:
+        raise _IdentityMismatch("Camera identity changed before authentication")
+    if identity.fingerprint:
+        config = replace(config or SessionConfig(), expected_fingerprint=identity.fingerprint)
+    return OkamSession(creds, config)
+
+
+def verify_adoption(creds, identity, rtsp_password, config=None, *, unlock=False):
+    """Confirm the new login and device identity before optional setup writes."""
+    with _owner_session(creds, identity, config) as session:
+        client = OkamClient(creds)
+        status = client.get_status(session).raw
+        if not is_ok_result(status):
+            raise OkamError("Owner login unconfirmed")
+        identity.confirm(creds.host, session, status)
+        creds.vuid = (status.get("realdeviceid", "") or status.get("deviceid", "")).strip()
+        if unlock:
+            try:
+                client.enable_rtsp_onvif(session, rtsp_password=rtsp_password)
+            except (OkamError, OSError):
+                unlock = False
+        return AdoptionResult(creds, rtsp_unlocked=unlock)

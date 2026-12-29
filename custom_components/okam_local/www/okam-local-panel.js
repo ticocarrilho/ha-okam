@@ -2088,16 +2088,35 @@ class OkamLocalPanel extends HTMLElement {
     return items;
   }
 
-  _stopActivePtz(flush = true) {
-    if (!this._activePtz) return;
-    const { entityId, direction } = this._activePtz;
-    this._activePtz = null;
-    this._callService(DOMAIN, "ptz_stop", {
-      entity_id: entityId,
-      direction,
-    });
-    if (flush) {
-      this._flushPendingRender();
+  async _stopActivePtz(flush = true, stopButton = null) {
+    const hold = this._activePtz;
+    if (!hold && !stopButton) return;
+    if (hold?.stopping && !stopButton) return;
+    if (hold) hold.stopping = true;
+    try {
+      const result = stopButton
+        ? this._hass.callService("button", "press", { entity_id: stopButton })
+        : this._hass.callService(DOMAIN, "ptz_stop", {
+            entity_id: hold.entityId,
+            direction: hold.direction,
+          });
+      if (result?.then) await result;
+      if (this._activePtz === hold) this._activePtz = null;
+      this._stopWarning?.remove();
+      this._stopWarning = null;
+      if (flush) this._flushPendingRender();
+    } catch (_err) {
+      if (this._activePtz !== hold) return;
+      if (hold) hold.stopping = false;
+      this._stopWarning?.remove();
+      this._stopWarning = h(
+        "div", { role: "alert", className: "topbar",
+          style: "position:fixed;bottom:1rem;left:1rem;right:1rem;z-index:10" },
+        "Camera stop unconfirmed. Check the camera and retry. ",
+        h("button", { className: "ctrl-btn", onClick: () =>
+          this._stopActivePtz(true, stopButton) }, "Retry Stop")
+      );
+      this.shadowRoot.append(this._stopWarning);
     }
   }
 
@@ -2108,7 +2127,10 @@ class OkamLocalPanel extends HTMLElement {
       if (unavailable) return;
       ev.preventDefault();
       if (targetEntityId) {
-        if (this._activePtz) this._stopActivePtz();
+        if (this._activePtz) {
+          this._stopActivePtz();
+          return;
+        }
         if (typeof ev.currentTarget.setPointerCapture === "function") {
           try {
             ev.currentTarget.setPointerCapture(ev.pointerId);
@@ -2124,6 +2146,7 @@ class OkamLocalPanel extends HTMLElement {
         this._callService(DOMAIN, "ptz_move", {
           entity_id: targetEntityId,
           direction,
+          panel_hold: true,
         });
       } else if (fallbackButtonId) {
         this._callService("button", "press", { entity_id: fallbackButtonId });
@@ -2389,9 +2412,7 @@ class OkamLocalPanel extends HTMLElement {
                   className: "ctrl-btn",
                   disabled: Boolean(stopSt && stopSt.state === "unavailable"),
                   onClick: () => {
-                    this._activePtz = null;
-                    this._callService("button", "press", { entity_id: ptzStop });
-                    this._flushPendingRender();
+                    this._stopActivePtz(true, ptzStop);
                   },
                 },
                 "Stop"

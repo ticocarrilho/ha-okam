@@ -11,7 +11,8 @@ import asyncio
 import inspect
 import logging
 import shutil
-from collections.abc import Callable
+import time
+from collections.abc import Callable, Mapping
 from urllib.parse import quote
 
 from aiohttp import ClientError
@@ -24,7 +25,10 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from .const import (
     CONF_GO2RTC_URL,
     CONF_HOST,
+    CONF_IS_LOW_POWER,
+    CONF_IS_NO_RTSP,
     CONF_RTSP_PASSWORD,
+    DEFAULT_AUTO_REWAKE_COOLDOWN_SECONDS,
     DEFAULT_DEVICE_PASSWORD,
     DEFAULT_GO2RTC_URL,
     DEFAULT_LIVEVIEW_IDLE_SECONDS,
@@ -42,12 +46,18 @@ from .okam.livestream import (
     grab_p2p_snapshot_jpeg,
 )
 from .okam.liveview_proxy import (
+    SLEEP_EXIT_REASONS,
     LiveViewSessionManager,
     LoopbackLiveViewServer,
     OkamSessionMediaSource,
 )
 from .okam.session import OkamError, SessionConfig
-from .okam.snapshot_cache import CameraPowerState, SnapshotCache
+from .okam.snapshot_cache import (
+    SLEEPING_STATES,
+    UNREACHABLE_STATES,
+    CameraPowerState,
+    SnapshotCache,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -76,20 +86,35 @@ async def _async_resolve_ffmpeg_path(hass: HomeAssistant) -> str | None:
     return path
 
 
-def is_no_rtsp_camera(open_ports: list[int], status: dict[str, str]) -> bool:
+def is_no_rtsp_camera(
+    open_ports: list[int],
+    status: dict[str, str],
+    *,
+    persisted_is_no_rtsp: bool = False,
+    persisted_is_low_power: bool = False,
+) -> bool:
     """Return True only when local RTSP is closed and status marks a no-RTSP model.
 
     Explicitly ignores `support_rtspTls` because BW4-Plus firmware hardcodes
     `support_rtspTls=1` despite having no RTSP server compiled in. Mains cameras
     that have not yet unlocked RTSP omit both `support_Plaintext_Pwd=0` and
-    `support_low_power`, so they stay on the standard RTSP path.
+    `support_low_power`, so they stay on the standard RTSP path. When `status`
+    is empty (for example after booting while asleep), falls back to persisted
+    classification flags from `entry.data`.
     """
     if open_ports:
         return False
-    if (status.get("support_Plaintext_Pwd") or "").strip() == "0":
+    raw_pt = status.get("support_Plaintext_Pwd")
+    if isinstance(raw_pt, str) and raw_pt.strip() == "0":
         return True
-    low_power = (status.get("support_low_power") or "").strip()
-    return bool(low_power) and low_power != "0"
+    raw_lp = status.get("support_low_power")
+    if isinstance(raw_lp, str):
+        low_power = raw_lp.strip()
+        if bool(low_power) and low_power != "0":
+            return True
+    if not status and (persisted_is_no_rtsp or persisted_is_low_power):
+        return True
+    return False
 
 
 async def _probe_port(host: str, port: int, timeout: float = 0.6) -> int | None:
@@ -174,7 +199,24 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
     vuid = entry.data.get("vuid") or host
 
     open_ports = await _probe_rtsp_ports(host)
-    if is_no_rtsp_camera(open_ports, coordinator.data.status):
+    entry_data = entry.data if isinstance(getattr(entry, "data", None), Mapping) else {}
+    persisted_no_rtsp = entry_data.get(CONF_IS_NO_RTSP) is True
+    persisted_low_power = entry_data.get(CONF_IS_LOW_POWER) is True
+    if is_no_rtsp_camera(
+        open_ports,
+        coordinator.data.status,
+        persisted_is_no_rtsp=persisted_no_rtsp,
+        persisted_is_low_power=persisted_low_power,
+    ):
+        if coordinator.data.status and hasattr(coordinator, "persist_classification"):
+            raw_lp = coordinator.data.status.get("support_low_power")
+            low_power_raw = raw_lp.strip() if isinstance(raw_lp, str) else ""
+            coordinator.persist_classification(
+                is_no_rtsp=True,
+                is_low_power=(
+                    True if (low_power_raw and low_power_raw != "0") else None
+                ),
+            )
         coordinator.go2rtc_names = {}
         coordinator.go2rtc_enabled = False
         ir.async_delete_issue(hass, DOMAIN, f"go2rtc_recommended_{entry.entry_id}")
@@ -362,11 +404,162 @@ class OkamP2PSnapshotCamera(OkamEntity, Camera):
         self.coordinator.snapshot_cache = self._snapshot_cache
         self._liveview_manager: LiveViewSessionManager | None = None
         self._liveview_server: LoopbackLiveViewServer | None = None
+        self._mono_clock: Callable[[], float] = clock or time.monotonic
+        self._auto_rewake_cooldown = DEFAULT_AUTO_REWAKE_COOLDOWN_SECONDS
+        self._last_auto_rewake_at: float | None = None
+        self._auto_rewake_session_used = False
+        self._auto_rewake_idle_mark = 0
+        self._auto_rewake_inflight_gen: int | None = None
+        self._auto_rewake_task: asyncio.Task[object] | None = None
+
+    def _is_low_power(self) -> bool:
+        data = getattr(self.coordinator, "data", None)
+        status = getattr(data, "status", None) if data is not None else None
+        if isinstance(status, Mapping):
+            raw_lp = status.get("support_low_power")
+            if isinstance(raw_lp, str):
+                stripped = raw_lp.strip()
+                if stripped and stripped != "0":
+                    return True
+        if getattr(self.coordinator, "is_low_power", None) is True:
+            return True
+        entry = getattr(self.coordinator, "config_entry", None)
+        entry_data = getattr(entry, "data", None)
+        return isinstance(entry_data, Mapping) and (
+            entry_data.get(CONF_IS_LOW_POWER) is True
+        )
 
     @property
     def available(self) -> bool:
-        """Mark unavailable on HLP2P until non-zero channel framing is verified."""
-        return bool(super().available) and not bool(self.coordinator.creds.transport_uid)
+        """Keep sleeping/waking low-power cameras tappable; HLP2P stays unavailable."""
+        if self.coordinator.creds.transport_uid:
+            return False
+        power_state = self._resolve_power_state()
+        if power_state in UNREACHABLE_STATES:
+            return False
+        if bool(super().available):
+            return True
+        return self._is_low_power() and (
+            power_state in SLEEPING_STATES or power_state == CameraPowerState.WAKING
+        )
+
+    async def _async_before_liveview_acquire(self) -> float | bool | None:
+        """Run single-flight wake on live-view request before acquiring a viewer."""
+        if self.coordinator.creds.transport_uid:
+            return False
+        if not self._is_low_power():
+            return None
+        # Battery cameras sleep again seconds after their last session
+        # closes, but power_state only refreshes on the next poll (~30 s).
+        # With cloud wake enabled, verify with the LAN fast probe instead
+        # of trusting a potentially stale AWAKE state; when wake is off,
+        # keep the cheap short-circuit so nothing extra happens.
+        is_enabled = getattr(self.coordinator, "_is_wake_enabled", None)
+        if (
+            self._resolve_power_state() == CameraPowerState.AWAKE
+            and not (callable(is_enabled) and is_enabled())
+        ):
+            return None
+        ensure_awake = getattr(self.coordinator, "async_ensure_awake", None)
+        if not callable(ensure_awake):
+            return None
+        from .coordinator import WakeStatus
+
+        outcome = await ensure_awake()
+        if outcome.status == WakeStatus.ALREADY_AWAKE:
+            return None
+        if outcome.status == WakeStatus.WOKEN:
+            return max(0.0, float(outcome.remaining_seconds))
+        if outcome.status == WakeStatus.TIMEOUT:
+            _LOGGER.warning(
+                "Live view aborted for %s: %s",
+                getattr(self, "entity_id", None) or self._attr_name,
+                outcome.message or "Camera did not wake before timeout",
+            )
+        else:
+            _LOGGER.debug(
+                "Live view wake skipped/failed for %s: status=%s",
+                getattr(self, "entity_id", None) or self._attr_name,
+                outcome.status.value,
+            )
+        return False
+
+    async def _async_handle_midview_sleep(self, reason: str, gen: int) -> None:
+        """Attempt at most one bounded cloud re-wake when a camera sleeps mid-view.
+
+        Always returns so the caller closes the dead HTTP response cleanly (EOF)
+        without splicing ffmpeg mid-response. Coalesces concurrent viewers from
+        the same dead generation onto one task, enforces a one-per-session cap
+        plus a per-camera cooldown, and refuses unreachable/disabled states.
+        """
+        if reason not in SLEEP_EXIT_REASONS:
+            return
+        if self.coordinator.creds.transport_uid or not self._is_low_power():
+            return
+        if self._resolve_power_state() not in UNREACHABLE_STATES:
+            self.coordinator.power_state = CameraPowerState.SLEEPING
+        existing = self._auto_rewake_task
+        if (
+            self._auto_rewake_inflight_gen == gen
+            and existing is not None
+            and not existing.done()
+        ):
+            await asyncio.shield(existing)
+            return
+        is_enabled = getattr(self.coordinator, "_is_wake_enabled", None)
+        if not callable(is_enabled) or not is_enabled():
+            return
+        if self._resolve_power_state() in UNREACHABLE_STATES:
+            return
+        manager = self._liveview_manager
+        if manager is not None:
+            idle_count = manager.stats().idle_teardowns
+            if idle_count != self._auto_rewake_idle_mark:
+                self._auto_rewake_idle_mark = idle_count
+                self._auto_rewake_session_used = False
+        if self._auto_rewake_session_used:
+            return
+        now = self._mono_clock()
+        if (
+            self._last_auto_rewake_at is not None
+            and (now - self._last_auto_rewake_at) < self._auto_rewake_cooldown
+        ):
+            return
+        ensure_awake = getattr(self.coordinator, "async_ensure_awake", None)
+        if not callable(ensure_awake):
+            return
+
+        self._auto_rewake_session_used = True
+        self._last_auto_rewake_at = now
+        self._auto_rewake_inflight_gen = gen
+        entity_label = getattr(self, "entity_id", None) or self._attr_name
+        _LOGGER.debug(
+            "Mid-view sleep (%s) for %s; attempting bounded auto re-wake",
+            reason,
+            entity_label,
+        )
+
+        async def _run_rewake() -> None:
+            try:
+                await ensure_awake()
+            except Exception as err:  # noqa: BLE001 - never block clean EOF
+                _LOGGER.warning(
+                    "Mid-view auto re-wake failed for %s: %s",
+                    entity_label,
+                    type(err).__name__,
+                )
+
+        def _on_rewake_done(done_task: asyncio.Task[object]) -> None:
+            if self._auto_rewake_task is done_task:
+                self._auto_rewake_task = None
+                self._auto_rewake_inflight_gen = None
+            if not done_task.cancelled():
+                done_task.exception()
+
+        task = asyncio.create_task(_run_rewake())
+        self._auto_rewake_task = task
+        task.add_done_callback(_on_rewake_done)
+        await asyncio.shield(task)
 
     def _ensure_liveview_server(self) -> tuple[LiveViewSessionManager, LoopbackLiveViewServer]:
         if self._liveview_manager is None:
@@ -393,7 +586,11 @@ class OkamP2PSnapshotCamera(OkamEntity, Camera):
             )
             self.coordinator.liveview_proxy = self._liveview_manager
         if self._liveview_server is None:
-            self._liveview_server = LoopbackLiveViewServer(self._liveview_manager)
+            self._liveview_server = LoopbackLiveViewServer(
+                self._liveview_manager,
+                before_acquire=self._async_before_liveview_acquire,
+                on_sleep_disconnect=self._async_handle_midview_sleep,
+            )
         return self._liveview_manager, self._liveview_server
 
     async def stream_source(self) -> str | None:
@@ -424,12 +621,7 @@ class OkamP2PSnapshotCamera(OkamEntity, Camera):
             except ValueError:
                 pass
         if not bool(getattr(self.coordinator, "last_update_success", True)):
-            low_power = (
-                (status.get("support_low_power") or "").strip()
-                if isinstance(status, dict)
-                else ""
-            )
-            if low_power and low_power != "0":
+            if self._is_low_power():
                 return CameraPowerState.SLEEPING
             return CameraPowerState.OFFLINE
         return CameraPowerState.AWAKE
@@ -447,6 +639,8 @@ class OkamP2PSnapshotCamera(OkamEntity, Camera):
             try:
                 return await self.hass.async_add_executor_job(_grab_from_live)
             except OkamError:
+                if manager.is_streaming:
+                    return None
                 # Stream stopped between check and grab; fall back to short-lived grab.
                 pass
         return await self.hass.async_add_executor_job(
@@ -510,6 +704,15 @@ class OkamP2PSnapshotCamera(OkamEntity, Camera):
         self._liveview_server = None
         if server is not None:
             await server.close()
+        rewake_task = self._auto_rewake_task
+        self._auto_rewake_task = None
+        self._auto_rewake_inflight_gen = None
+        if rewake_task is not None and not rewake_task.done():
+            rewake_task.cancel()
+            try:
+                await rewake_task
+            except asyncio.CancelledError:
+                pass
         manager = self._liveview_manager
         self._liveview_manager = None
         if manager is not None:

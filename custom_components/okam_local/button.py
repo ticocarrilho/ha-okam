@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Mapping
 
 from homeassistant.components.button import ButtonDeviceClass, ButtonEntity
 from homeassistant.config_entries import ConfigEntry
@@ -12,8 +13,11 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.util import dt as dt_util
 
+from .const import CONF_IS_LOW_POWER
 from .coordinator import OkamCoordinator
 from .entity import OkamEntity
+
+WAKE_TIMEOUT_SECONDS = 20.0
 
 # How long the motor is driven per nudge. Measured on ZH161: steps ~= 520/s
 # after a ~0.3s start-up, so 0.3s gave ~105 steps and 0.75s gives ~330.
@@ -38,6 +42,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
     coordinator: OkamCoordinator = entry.runtime_data
     has_motor = coordinator.data.status.get("haveMotor", "1") != "0"
     buttons: list[ButtonEntity] = []
+    entry_data = entry.data if isinstance(getattr(entry, "data", None), Mapping) else {}
+    is_low_power = entry_data.get(CONF_IS_LOW_POWER) is True
     if coordinator.is_coexist:
         # Keep-App mode: ONVIF ContinuousMove/Stop works over TCP 10080
         if has_motor:
@@ -46,6 +52,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
                 for d in ("up", "down", "left", "right")
             ]
             buttons.append(OkamPTZStop(coordinator, entry.entry_id, "ptz_stop"))
+        if is_low_power:
+            buttons.append(OkamWakeCamera(coordinator, entry.entry_id, "wake_camera"))
         async_add_entities(buttons)
         return
     if has_motor:
@@ -57,6 +65,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
             for d in ("up", "down", "left", "right")
         ]
         buttons.append(OkamPTZStop(coordinator, entry.entry_id, "ptz_stop"))
+    if is_low_power:
+        buttons.append(OkamWakeCamera(coordinator, entry.entry_id, "wake_camera"))
     buttons.append(OkamResetImageSettings(coordinator, entry.entry_id, "reset_image_settings"))
     buttons.append(OkamEnableRtspOnvif(coordinator, entry.entry_id, "enable_rtsp_onvif"))
     buttons.append(OkamSyncClock(coordinator, entry.entry_id, "sync_clock"))
@@ -161,8 +171,11 @@ class OkamPTZMove(OkamEntity, ButtonEntity):
         self.coordinator.ptz_busy = True
         direction = self._direction
         coord = self.coordinator
+        generation = coord._stop_generation
 
         def _p2p_move(client, session) -> None:
+            if generation != coord._stop_generation:
+                raise HomeAssistantError("Movement cancelled by Stop.")
             client.ptz_move(session, direction, speed=10)
 
         tasks: list[asyncio.Task] = []
@@ -232,7 +245,7 @@ class OkamPTZMove(OkamEntity, ButtonEntity):
                 and not onvif_task.cancelled()
                 and onvif_task.exception() is None
             )
-            if not onvif_ok and not coord.is_coexist:
+            if not onvif_ok and not coord.is_coexist and generation == coord._stop_generation:
                 _register_move(coord.async_command(_p2p_move, motor=True, owned=True))
             pending = set(tasks)
             while pending:
@@ -293,7 +306,6 @@ class OkamPTZStop(OkamEntity, ButtonEntity):
         super().__init__(coordinator, entry_id, suffix)
 
     async def async_press(self) -> None:
-        self.coordinator.cancel_ptz_timer()
         if self.coordinator.is_coexist:
             await self.coordinator.async_onvif_stop()
             return
@@ -402,7 +414,7 @@ class OkamReboot(OkamEntity, ButtonEntity):
 
     async def async_press(self) -> None:
         await self.coordinator.async_command(
-            lambda client, session: client.reboot(session))
+            lambda client, session: client.reboot(session), replay=False)
 
 
 class OkamFactoryReset(OkamEntity, ButtonEntity):
@@ -421,4 +433,33 @@ class OkamFactoryReset(OkamEntity, ButtonEntity):
 
     async def async_press(self) -> None:
         await self.coordinator.async_command(
-            lambda client, session: client.restore_factory(session))
+            lambda client, session: client.restore_factory(session), replay=False)
+
+
+class OkamWakeCamera(OkamEntity, ButtonEntity):
+    """Explicit opt-in cloud wake button for low-power battery cameras.
+
+    Stays visible and tappable while sleeping (and even before opt-in is enabled)
+    so users can discover the option directly or retry after charging a camera.
+    Passive stills and dashboards never call this button.
+    """
+
+    _attr_translation_key = "wake_camera"
+    _attr_icon = "mdi:power-standby"
+
+    def __init__(self, coordinator: OkamCoordinator, entry_id: str, suffix: str) -> None:
+        super().__init__(coordinator, entry_id, suffix)
+
+    @property
+    def available(self) -> bool:
+        return True
+
+    async def async_press(self) -> None:
+        from .coordinator import WakeStatus
+
+        outcome = await self.coordinator.async_ensure_awake(
+            timeout=WAKE_TIMEOUT_SECONDS
+        )
+        if outcome.status in (WakeStatus.ALREADY_AWAKE, WakeStatus.WOKEN):
+            return
+        raise HomeAssistantError(outcome.message or "Cloud wake request failed.")

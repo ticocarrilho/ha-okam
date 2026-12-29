@@ -43,7 +43,8 @@ Requirements and defaults:
 - The `Motion` sensor turns on when the camera detects a person or motion.
 - The **Last motion** image updates with the snapshot included in the motion alert (if an alert arrives without an image, the previous snapshot is kept). It is cleared when Home Assistant restarts or when switching back to **O-KAM app**.
 - The `Motion` sensor turns off after the hold time. The default hold time is 60 seconds, new alerts extend it, and the timer resets to off when Home Assistant restarts.
-- Switching **Motion alerts** back to **O-KAM app** removes the local redirect and restores your saved camera settings (including restoring **Motion detection** to off if it was off before you switched to Home Assistant).
+- Local setup waits until Home Assistant can save the original alert schedule and motion detection setting.
+- Switching **Motion alerts** back to **O-KAM app** removes the local redirect and checks that the camera restored those settings. If the camera is offline or cannot confirm the change, the destination shows as unknown and the saved settings stay available. Check **Settings → System → Repairs**, then select **O-KAM app** again with the camera online. Phone alerts may be interrupted until this succeeds.
 - Your phone will stop getting O-KAM push alerts while **Motion alerts** is set to **Home Assistant**.
 
 ## Hold time
@@ -54,8 +55,8 @@ The hold time is configurable from 10 to 600 seconds using **Motion hold time** 
 
 - On Home Assistant startup, cameras with **Motion alerts** set to **Home Assistant** start local detection in a staggered background task (deterministic 0-30 second delay, up to 3 cameras at a time), briefly reporting `status: starting` on the `Motion` sensor until setup finishes.
 - The local alert redirect is stored in camera RAM, so it is cleared when the camera reboots. Home Assistant checks it automatically and restores it if missing. Failed setup or repair attempts retry after 60 seconds, then 5, 15, and 60 minutes. A repair warning appears after 3 consecutive failures.
-- Setup, repair, and removal run in brief, automatically closed maintenance sessions on the camera.
-- On plain-HTTP Home Assistant, camera events arrive on the normal Home Assistant port (8123). If Home Assistant uses HTTPS, the camera cannot use TLS, so Home Assistant opens a plain-HTTP listener on port 3002 by default. You can change that port under **Configure -> Advanced**.
+- Setup, repair, and removal temporarily enable Telnet on the camera. Home Assistant attempts to disable it even after a timeout and checks for a refused connection. If closure cannot be confirmed, a persistent warning appears under **Settings → System → Repairs**. Keep the camera isolated from untrusted networks until you confirm Telnet is off.
+- On plain-HTTP Home Assistant, camera events arrive on the normal Home Assistant port (8123). If Home Assistant uses HTTPS, the camera cannot use TLS, so Home Assistant opens a plain-HTTP listener on port 3002 by default. You can change that port under **Configure -> Camera settings -> Advanced** (or **Configure -> Advanced** when no menu is shown).
 - A camera reboot can create a short gap before automatic repair finishes. During that gap, one test upload may still go to the vendor cloud before the local redirect is restored.
 - For protocol-level details, see the [protocol reference](protocol/cgi-reference.md).
 
@@ -63,5 +64,5 @@ The hold time is configurable from 10 to 600 seconds using **Motion hold time** 
 
 - This is a motion trigger, not true presence. It has no all-clear event.
 - It may miss people standing still.
-- Opening the stock O-KAM app can overwrite camera alarm settings. Home Assistant checks and repairs the local-detection setting automatically, but exact app behavior is still being tested.
+- Opening the stock O-KAM app can overwrite camera alarm settings. Home Assistant checks and repairs the local-detection setting automatically, but app behavior can vary by version.
 - If you need stationary-person presence or Keep App no-login mode, use external RTSP detection such as Frigate. See the [RTSP & Frigate guide](rtsp-frigate.md).

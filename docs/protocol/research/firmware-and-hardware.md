@@ -172,16 +172,23 @@ Not separately re-analyzed on `10.201.120.54` (verify live): `TimingPlanProc` bi
       coalescing via `asyncio.shield`, stale-on-error serving up to
       `DEFAULT_SNAPSHOT_GRACE_SECONDS=300.0 s` / 5 min, `DEFAULT_SNAPSHOT_CACHE_MAX_BYTES=16 MiB`
       LRU eviction; failures never cached; token-free `snapshot_cache` counters in diagnostics).
-      Pure-stdlib `960x540` sleeping/waking placeholder PNGs (`placeholders.py`) exist only as
-      internal/preparatory fallbacks in `resolve_for_state(..., allow_wake=False)`  -  because
-      `OkamP2PSnapshotCamera.available` inherits coordinator availability, entities become
-      `unavailable` in Home Assistant while a camera sleeps (cards show Unavailable rather than
-      placeholders), and no wake client is shipped.
+      Pure-stdlib `960x540` sleeping/waking placeholder PNGs (`placeholders.py`) serve as
+      fallbacks in `resolve_for_state(..., allow_wake=False)`. Sleeping/waking low-power
+      cameras now stay `available` in Home Assistant (cached still or placeholder) instead
+      of going `unavailable`; only reported powered-off / low-battery-off / offline states
+      are unavailable. An opt-in, experimental cloud wake client is implemented
+      (`okam/wake.py` + `wake_store.py`, SHA-256-pinned SDK key fetch cached privately,
+      single-flight coordinator orchestration, LAN-authoritative reachability probe,
+      live-view pre-acquire hook, poll deferral while streaming, and one bounded
+      mid-view re-wake per viewing session) but is not yet live-verified in-integration
+      on hardware. Per-camera caches share one process-wide `96 MiB` budget
+      (`DEFAULT_GLOBAL_MAX_TOTAL_BYTES`, cross-cache LRU).
     - `camera.py` gates on closed RTSP ports (`10554..10558`) plus `support_Plaintext_Pwd=0` or
       non-zero `support_low_power` (ignoring the stubbed `support_rtspTls=1`), creating a single
       `OkamP2PSnapshotCamera` (`CameraEntityFeature.STREAM` on classic `PPPP` when host `ffmpeg`
-      is found, otherwise `CameraEntityFeature(0)`; serialized snapshot grabs via `asyncio.Lock`,
-      no wake, no polling). `HLP2P` non-zero channel framing remains unverified, so `HLP2P`
+      is found, otherwise `CameraEntityFeature(0)`; serialized snapshot grabs via `asyncio.Lock`;
+      stills never wake the camera, but tapping live view can wake it when cloud wake is
+      opted in, and background polling pauses while a live view is streaming). `HLP2P` non-zero channel framing remains unverified, so `HLP2P`
       no-RTSP entities report `available=False` with no stream, and `session.py`/`livestream.py`/
       `liveview_proxy.py` refuse `HLP2P` channel-1 capture.
     - **Parameter deviation noted statically:** on `BW4-Plus` `vp_project` (`0x432fa8`,

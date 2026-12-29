@@ -25,9 +25,7 @@ app and run locally without internet access.
 
 - **Best fit:** mains-powered WiFi or wired Ethernet O-KAM, EVERSECU, and VStarCam-family cameras
   (single-lens, pan-tilt-zoom (PTZ), or multi-lens).
-- **Battery cameras:** limited support. Local setups cannot wake a sleeping battery camera, so
-  entities go unavailable while the camera sleeps. Snapshot and live view without Real Time
-  Streaming Protocol (RTSP) are experimental and only work while the camera is already awake.
+- **Battery cameras:** limited support. Sleeping battery cameras stay visible with cached stills or a sleeping placeholder and never wake from dashboards. When opted in under **Configure -> Camera settings -> Advanced** (or **Configure -> Advanced** when no camera-settings menu is shown), tapping live view or pressing **Wake camera** can request an experimental cloud wake on classic `PPPP` battery cameras (see the [Setup guide](docs/setup-guide.md#optional-cloud-wake-for-battery-cameras-experimental)); snapshot and live view without Real Time Streaming Protocol (RTSP) remain experimental.
   The live view proxy defaults to 8 active viewers and 16 HTTP connections.
 - **Unlisted models:** other VStarCam-family models may work because the integration detects
   lenses, motors, and WiFi automatically, though behavior varies by firmware.
@@ -43,15 +41,16 @@ Maintainer-owned hardware used for development and verification:
 
 Community-reported hardware:
 
-- **O-KAM BW4-Plus battery camera** (firmware `20.121.102.41`, classic `PPPP` transport): basic
-  awake connection and direct LAN frame delivery reported only. Experimental snapshot decoding and
-  live view remain untested on this model, and battery sleep/wake and full controls are not
-  supported.
+- **O-KAM BW4-Plus battery camera** (firmware `20.121.102.41`, classic `PPPP` transport): awake
+  connection and direct LAN frame delivery reported. Battery sleep/wake remains experimental
+  and opt-in.
 
 If you test another model or firmware, sharing a report with the camera compatibility issue
 template helps other users.
 
 ## Quick start
+
+Requires Home Assistant Core **2026.2.3** or later. Upgrade Core before updating O-KAM Local.
 
 [![Open your Home Assistant instance and open a repository inside the Home Assistant Community Store.](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=ticocarrilho&repository=ha-okam&category=integration)
 
@@ -70,7 +69,7 @@ template helps other users.
 | **Keep app + all controls (1-time login)** | Yes | One-time O-KAM login (not saved) | Nothing while push alerts stay on **O-KAM app**; phone push stops if switched to **Home Assistant** |
 | **Keep app + video & PTZ (no login)** | Yes | Plaintext password set in the app | Full camera controls (spotlight, siren, night settings, presets, tracking, local motion) |
 | **Fully local (removes app)** | No | None (creates local credentials) | O-KAM app access, remote cloud viewing, and vendor phone push alerts |
-| **QR code WiFi pairing (experimental)** | No | Your 2.4 GHz WiFi password (in memory only) | Same as Fully local; Quick Response (QR) pairing skips the app for new or reset cameras |
+| **QR code WiFi pairing (experimental)** | No | Your 2.4 GHz WiFi password (in memory only) | Same as Fully local; Quick Response (QR) pairing skips the app for new or reset cameras. Confirm your cameras in Home Assistant before setup |
 
 > **Warning (Fully local):** Removing a camera with **Delete Device** in the O-KAM app transfers
 > control to Home Assistant and stops O-KAM app access and cloud alerts. Do **not** hold the
@@ -88,8 +87,8 @@ unbound cameras, or
   scanning across a virtual LAN (VLAN), cloud-free QR pairing (experimental), and automatic RTSP
   and Open Network Video Interface Forum (ONVIF) unlock after camera identity confirmation.
 - **Live video & sidebar panel:** automatic multi-lens camera entities, built-in Home Assistant
-  streaming (optional external `go2rtc`), experimental awake-only LAN live view for cameras
-  without local RTSP, and an opt-in **O-KAM cameras** sidebar panel.
+  streaming (optional external `go2rtc`), experimental LAN live view (with optional cloud wake) for
+  cameras without local RTSP, and an opt-in **O-KAM cameras** sidebar panel.
 - **PTZ, lighting & audio:** pan, tilt, stop, center, patrol switches, presets 1-5, default preset
   return, automation services, spotlight switch and brightness, siren, and microphone/speaker
   volume sliders.
@@ -111,9 +110,11 @@ limitations, see [Features and roadmap](docs/features-and-roadmap.md).
   Home Assistant. For another VLAN or subnet, enter the camera IP or `/24` subnet manually.
 - **Password rejected:** in **Keep app + video & PTZ** mode, confirm **Enable clear text password**
   is turned on and saved in the O-KAM app.
-- **Live video missing or unavailable:** battery cameras go unavailable while asleep; wake the
-  camera or check [Debug logging](docs/debug-logging.md). For cameras with RTSP disabled, try the
-  diagnostic **Enable RTSP / ONVIF** button.
+- **Live video missing or unavailable:** sleeping battery cameras stay visible with cached stills
+  or a placeholder; tap live view or press **Wake camera** (when cloud wake is enabled under
+  **Configure -> Camera settings -> Advanced**, or **Configure -> Advanced** when no menu is shown), wake the camera manually, or check
+  [Debug logging](docs/debug-logging.md). For cameras with RTSP disabled, try the diagnostic
+  **Enable RTSP / ONVIF** button.
 - **Reporting a bug:** use **Download diagnostics** on the device page and review the file
   for private information before attaching it to your issue. See [Debug logging](docs/debug-logging.md).
 

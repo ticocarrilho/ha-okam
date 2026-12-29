@@ -9,6 +9,7 @@ import asyncio
 import importlib.util
 import json
 import sys
+import tempfile
 import types
 import unittest
 from pathlib import Path
@@ -401,6 +402,166 @@ class TestBulkSetupHelpers(unittest.IsolatedAsyncioTestCase):
 
 
 class TestBulkEngineAndFlow(unittest.IsolatedAsyncioTestCase):
+    async def test_interrupted_binding_recovers_only_on_confirmed_camera(self):
+        _, cf = _load_modules()
+        host = "192.0.2.75"
+        hass, _, _ = _make_fake_hass(cf)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / ".storage").mkdir()
+            hass.config = types.SimpleNamespace(path=root.joinpath)
+            path = cf.recovery.record_path(hass, host)
+            identity = cf.okam_adopt.AdoptionIdentity(host, device_ids=("cam",))
+            factory = MagicMock()
+            factory.__enter__.return_value = factory
+            factory.request.side_effect = ['result=0;deviceid="cam";', OSError("lost bind reply")]
+            with (
+                patch.object(cf.okam_adopt, "OkamSession", side_effect=[factory, OSError("offline")]),
+                self.assertRaises(OSError),
+            ):
+                cf.okam_adopt.adopt(host, "1", "Hall", expected=identity, pending_path=path)
+            record, saved = cf.recovery.load(path)
+            self.assertEqual(record["previous_password"], cf.okam_adopt.factory_credentials(host).owner_password)
+            for device in ("replacement", "cam"):
+                retry = cf.OkamConfigFlow()
+                retry.hass, retry.context = hass, {}
+                prompt = await retry.async_step_manual({"host": host})
+                self.assertEqual(prompt["step_id"], "recover_adoption")
+                bound, verified = MagicMock(), MagicMock()
+                bound.__enter__.return_value = bound
+                verified.__enter__.return_value = verified
+                bound.request.side_effect = [f'result=0;deviceid="{device}";', OSError("lost rotation reply")]
+                verified.request.return_value = 'result=0;deviceid="cam";'
+                probe = MagicMock()
+                probe.__enter__.return_value = probe
+                probe.request.side_effect = OSError("still bound")
+                _side_effect = (
+                    [cf.OkamError("password rejected"), bound, probe]
+                    if device == "replacement"
+                    else [cf.OkamError("password rejected"), bound, verified]
+                )
+                with patch.object(
+                    cf.okam_adopt, "OkamSession",
+                    side_effect=_side_effect,
+                ) as login:
+                    result = await retry.async_step_recover_adoption({})
+                self.assertTrue(path.exists())
+                attempts = [c.args[0] for c in login.call_args_list]
+                self.assertEqual(attempts[0], saved)
+                self.assertEqual(attempts[1].owner_password, record["previous_password"])
+                # Token-authenticated attempts always carry the staged token;
+                # the final read-only factory-state probe (empty token) only
+                # runs after the token path fails and never writes.
+                self.assertEqual(attempts[0].login_token, saved.login_token)
+                self.assertEqual(attempts[1].login_token, saved.login_token)
+                if device == "replacement":
+                    # Read-only factory-state probe: factory credentials only.
+                    self.assertEqual(attempts[2].login_token, "")
+                    self.assertEqual(
+                        attempts[2].owner_password,
+                        cf.okam_adopt.factory_credentials(host).owner_password,
+                    )
+                calls = [c.args[0] for c in bound.request.call_args_list]
+                if device == "replacement":
+                    self.assertEqual(result["reason"], "recovery_unconfirmed")
+                    self.assertEqual(calls, ["get_status.cgi"])
+                    self.assertEqual(len(attempts), 3)
+                    continue
+                self.assertEqual(calls, ["get_status.cgi", "set_users.cgi"])
+                self.assertEqual(dict(bound.request.call_args.args[1])["pwd3"], saved.owner_password)
+                self.assertEqual(attempts[-1], saved)
+                self.assertEqual(attempts[-1].login_token, saved.login_token)
+                self.assertEqual(verified.request.call_args_list[0].args[0], "get_status.cgi")
+                self.assertEqual(result["type"], "create_entry")
+                self.assertEqual(result["data"]["owner_password"], saved.owner_password)
+                self.assertEqual(result["data"]["login_token"], saved.login_token)
+
+    async def test_recovered_entry_must_reach_disk_before_retirement(self):
+        _, cf = _load_modules()
+        host = "192.0.2.75"
+        creds = cf.Credentials(host, "new", "1", login_token="example", vuid="cam")
+        identity = cf.okam_adopt.AdoptionIdentity(host, device_ids=("cam",))
+        data = cf.OkamConfigFlow._credential_data(creds, "video", "Hall", "", "")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "pending"
+            core = path.with_name("core.config_entries")
+            cf.recovery.stage(path, identity, creds, "Hall", "video")
+            with patch.object(cf.recovery, "_PROCESS", "next-process"):
+                def after_refresh():
+                    cf.recovery.retire(path, creds, "", "video", "one", data, {})
+
+                after_refresh()
+                self.assertTrue(path.exists())
+                for entry in (
+                    {"entry_id": "other", "data": data},
+                    {"entry_id": "one", "data": {**data, "owner_password": "old"}},
+                    {"entry_id": "one", "data": data, "options": {"login_token": "old"}},
+                ):
+                    core.write_text(json.dumps({"data": {"entries": [entry]}}))
+                    after_refresh()
+                    self.assertTrue(path.exists())
+                core.write_text(json.dumps({"data": {"entries": [{"entry_id": "one", "data": data}]}}))
+                after_refresh()
+                self.assertFalse(path.exists())
+
+    async def test_recover_after_bulk_save_failure_requires_matching_live_identity(self):
+        _, cf = _load_modules()
+        host = "192.0.2.75"
+        hass, stored, _ = _make_fake_hass(cf)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / ".storage").mkdir()
+            hass.config = types.SimpleNamespace(path=root.joinpath)
+            flow = cf.OkamConfigFlow()
+            flow.hass = hass
+            flow._bulk_targets = [(host, "Hall")]
+            flow._observations[host] = cf.okam_adopt.AdoptionIdentity(host, device_ids=("cam",))
+            with (
+                patch.object(cf.okam_adopt, "OkamSession") as factory,
+                patch.object(hass.config_entries.flow, "async_init", side_effect=OSError("disk")),
+            ):
+                session = factory.return_value.__enter__.return_value
+                session.request.return_value = 'result=0;deviceid="cam";'
+                await flow._async_run_bulk_adopt()
+            self.assertEqual(flow._bulk_results[0].status, "failed")
+            self.assertEqual(stored, [])
+            path = cf.recovery.record_path(hass, host)
+            _, saved = cf.recovery.load(path)
+            self.assertTrue(saved.login_token)
+            for device in ("replacement", "cam"):
+                retry = cf.OkamConfigFlow()
+                retry.hass, retry.context = hass, {}
+                prompt = await retry.async_step_manual({"host": host})
+                self.assertEqual(prompt["step_id"], "recover_adoption")
+                self.assertNotIn(saved.login_token, str(prompt))
+                with patch.object(cf.okam_adopt, "OkamSession") as login:
+                    session = login.return_value.__enter__.return_value
+                    session.request.return_value = f'result=0;deviceid="{device}";'
+                    result = await retry.async_step_recover_adoption({})
+                    self.assertEqual([c.args[0] for c in session.request.call_args_list], ["get_status.cgi"])
+                self.assertTrue(path.exists())
+                if device == "replacement":
+                    self.assertEqual(result["reason"], "recovery_unconfirmed")
+                else:
+                    self.assertEqual(result["type"], "create_entry")
+                    self.assertEqual(result["data"]["owner_password"], saved.owner_password)
+                    self.assertEqual(result["data"]["login_token"], saved.login_token)
+
+    async def test_bulk_storage_failure_pauses_before_second_rotation(self):
+        _, cf = _load_modules()
+        flow = cf.OkamConfigFlow()
+        flow.hass, _, _ = _make_fake_hass(cf)
+        flow._bulk_targets = [("192.0.2.1", "One"), ("192.0.2.2", "Two")]
+        flow._bulk_sleep_fn = lambda _: asyncio.sleep(0)
+        result = cf.okam_adopt.AdoptionResult(cf.Credentials("192.0.2.1", "new", "1", vuid="cam"))
+        with (
+            patch.object(cf.okam_adopt, "adopt", return_value=result) as rotate,
+            patch.object(flow.hass.config_entries.flow, "async_init", side_effect=OSError("disk")),
+        ):
+            await flow._async_run_bulk_adopt()
+        rotate.assert_called_once()
+        self.assertEqual([r.status for r in flow._bulk_results], ["failed", "failed"])
+
     async def test_engine_persists_before_next_adopt_handles_failures_dedupe_and_rtsp_pending(
         self,
     ) -> None:

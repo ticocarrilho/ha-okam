@@ -16,6 +16,7 @@ import re
 import socket
 import threading
 import time
+from collections.abc import Callable
 from xml.sax.saxutils import escape
 
 ONVIF_PORT = 10080
@@ -62,6 +63,8 @@ def _soap_post(
     password: str,
     port: int = ONVIF_PORT,
     timeout: float = 4.0,
+    *,
+    check_cancelled: Callable[[], None] | None = None,
 ) -> tuple[int, str]:
     if timeout <= 0:
         raise TimeoutError("ONVIF request deadline expired")
@@ -99,6 +102,8 @@ def _soap_post(
         sock = getattr(conn, "sock", None)
         if sock is not None:
             sock.settimeout(remaining)
+        if check_cancelled is not None:
+            check_cancelled()
         conn.request(
             "POST",
             path,
@@ -163,7 +168,10 @@ class OnvifPtzClient:
         self._profile_token = "Profile_0"
         return self._profile_token
 
-    def move(self, direction: str, speed: float = 0.5, timeout: float = 4.0) -> bool:
+    def move(
+        self, direction: str, speed: float = 0.5, timeout: float = 4.0,
+        *, check_cancelled: Callable[[], None] | None = None,
+    ) -> bool:
         vectors = {
             "up": (0.0, speed),
             "down": (0.0, -speed),
@@ -183,6 +191,8 @@ class OnvifPtzClient:
             "</Velocity>"
             "</ContinuousMove>"
         )
+        if check_cancelled is not None:
+            check_cancelled()
         status, _ = _soap_post(
             self.host,
             _PTZ_PATH,
@@ -191,6 +201,7 @@ class OnvifPtzClient:
             self.password,
             self.port,
             timeout=_remaining(deadline),
+            check_cancelled=check_cancelled,
         )
         return status == 200
 

@@ -31,6 +31,10 @@ from .cipher import (
 from .discovery import extract_pppp_fingerprint
 
 P2P_PORT = 32108
+SINGLE_SEND = frozenset({
+    "set_wifi.cgi", "reboot.cgi", "restore_factory.cgi",
+    "set_ipc_binding_info.cgi", "set_users.cgi",
+})
 MEDIA_CHANNEL = 1
 MEDIA_MAGIC = b"\x55\xaa\x15\xa8"  # 0xa815aa55 LE
 MEDIA_HEADER_SIZE = 32
@@ -94,6 +98,7 @@ class SessionConfig:
     request_timeout: float = 4.0   # tight: an offline camera must not hog the
     grace_window: float = 0.6     # executor thread pool for ~30s per poll
     retries: int = 2
+    expected_fingerprint: str = ""
 
 
 def encode_query(fields: dict[str, str] | list[tuple[str, str]]) -> str:
@@ -126,6 +131,101 @@ def is_ok_result(vars_: dict[str, str]) -> bool:
 
 class OkamError(RuntimeError):
     pass
+
+
+def probe_pppp_reachable(
+    credentials: Credentials,
+    timeout: float = 0.5,
+    expected_fingerprint: str = "",
+) -> bool:
+    """Send a bounded encrypted PPPP discovery probe on UDP/32108.
+
+    Reuses ``build_pppp_key_order`` and ``match_pppp_discovery_reply`` with the
+    entry's configured key order (never unencrypted or hardcoded single-key probes).
+    Returns ``False`` immediately for HLP2P entries (``transport_uid`` set) so
+    they are never probed on UDP/32108.
+    """
+    if credentials.transport_uid:
+        return False
+    host = (credentials.host or "").strip()
+    if not host or "\x00" in host:
+        return False
+    budget = max(0.05, float(timeout))
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.settimeout(min(0.25, budget))
+        target = socket.gethostbyname(host)
+        preferred_key = normalize_p2p_key(credentials.p2p_key)
+        key_order = build_pppp_key_order(preferred_key)
+        candidates = [(key, P2PCipher(key)) for key in key_order]
+        probes = [cipher.encrypt(b"\xf1\x30\x00\x00") for _, cipher in candidates]
+        start = time.monotonic()
+        deadline = start + budget
+        fallback_after = start + min(0.5, budget * 0.4)
+        fallback_active = False
+        last_probe = start
+        probe_interval = 0.25
+
+        def _send_probes(now_ts: float) -> None:
+            nonlocal fallback_active, last_probe
+            if not fallback_active and now_ts >= fallback_after and len(probes) > 1:
+                fallback_active = True
+            targets = probes if fallback_active else probes[:1]
+            for probe in targets:
+                sock.sendto(probe, (target, P2P_PORT))
+            last_probe = now_ts
+
+        sock.sendto(probes[0], (target, P2P_PORT))
+        while (now := time.monotonic()) < deadline:
+            remaining = deadline - now
+            if remaining <= 0:
+                break
+            if (
+                not fallback_active
+                and now >= fallback_after
+                and len(probes) > 1
+            ) or now - last_probe >= probe_interval:
+                _send_probes(now)
+            sock.settimeout(max(0.01, min(0.25, remaining)))
+            try:
+                packet, address = sock.recvfrom(65535)
+            except TimeoutError:
+                now_after = time.monotonic()
+                if now_after < deadline:
+                    _send_probes(now_after)
+                continue
+            if address[0] != target:
+                continue
+            post_rx = time.monotonic()
+            if (
+                not fallback_active
+                and post_rx >= fallback_after
+                and len(probes) > 1
+            ):
+                _send_probes(post_rx)
+            active_candidates = candidates if fallback_active else candidates[:1]
+            matched = match_pppp_discovery_reply(packet, active_candidates)
+            if matched is None:
+                continue
+            _matched_key, _matched_cipher, plain = matched
+            if plain[:2] not in (b"\xf1\x41", b"\xf1\x42", b"\xf1\x43"):
+                continue
+            if expected_fingerprint:
+                fp = extract_pppp_fingerprint(plain) or ""
+                expected = expected_fingerprint.strip().lower()
+                if expected.startswith("ppp:"):
+                    expected = expected[4:]
+                if fp != expected:
+                    continue
+            return True
+        return False
+    except (OSError, UnicodeError):
+        return False
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
 
 
 class OkamSession:
@@ -270,6 +370,8 @@ class OkamSession:
 
     def _handle_media_drw(self, plain: bytes, address: tuple[str, int], *, capture: bool) -> None:
         """ACK and optionally reassemble a PPPP channel-1 (d1 01) DRW packet."""
+        if address != self.peer:
+            return
         if len(plain) < 8:
             self._media_invalid_headers += 1
             return
@@ -278,7 +380,6 @@ class OkamSession:
             self._media_invalid_headers += 1
             return
         seq_bytes = plain[6:8]
-        self.peer = address
         if not capture:
             self._ack(seq_bytes, channel=MEDIA_CHANNEL)
             return
@@ -333,21 +434,19 @@ class OkamSession:
                 packet, address = self.sock.recvfrom(65535)
             except TimeoutError:
                 continue
+            if address != self.peer:
+                continue
             plain = self.cipher.decrypt(packet)
             ptype = plain[:2]
             if ptype == b"\xf1\x41":
-                self.peer = address
                 self.sock.sendto(packet, address)
                 continue
             if ptype == b"\xf1\x42":
-                self.peer = address
                 self._send_p2p_rdy_ack(address)
                 continue
             if ptype == b"\xf1\x43":
-                self.peer = address
                 continue
             if ptype == b"\xf1\xe0":
-                self.peer = address
                 self.sock.sendto(self.cipher.encrypt(b"\xf1\xe1\x00\x00"), address)
                 continue
             if ptype == b"\xf1\xf0":
@@ -388,10 +487,11 @@ class OkamSession:
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.settimeout(0.25)
         try:
+            target = socket.gethostbyname(self.creds.host)
             key_order = build_pppp_key_order(self.p2p_key)
             candidates = [(key, P2PCipher(key)) for key in key_order]
             probes = [cipher.encrypt(b"\xf1\x30\x00\x00") for _, cipher in candidates]
-            self.sock.sendto(probes[0], (self.creds.host, P2P_PORT))
+            self.sock.sendto(probes[0], (target, P2P_PORT))
             start = time.monotonic()
             deadline = start + self.config.discovery_timeout
             fallback_after = start + min(0.5, self.config.discovery_timeout * 0.4)
@@ -405,7 +505,7 @@ class OkamSession:
                     fallback_active = True
                 targets = probes if fallback_active else probes[:1]
                 for probe in targets:
-                    self.sock.sendto(probe, (self.creds.host, P2P_PORT))
+                    self.sock.sendto(probe, (target, P2P_PORT))
                 last_probe = now_ts
 
             while (now := time.monotonic()) < deadline:
@@ -420,6 +520,8 @@ class OkamSession:
                 except TimeoutError:
                     _send_probes(time.monotonic())
                     continue
+                if address[0] != target:
+                    continue
                 post_rx = time.monotonic()
                 if (
                     not fallback_active
@@ -433,6 +535,9 @@ class OkamSession:
                     continue
                 matched_key, matched_cipher, plain = matched
                 self.ppp_fingerprint = extract_pppp_fingerprint(plain) or ""
+                if (self.config.expected_fingerprint
+                        and self.ppp_fingerprint != self.config.expected_fingerprint):
+                    raise OkamError("Camera identity changed before authentication")
                 self.p2p_key = matched_key
                 self.cipher = matched_cipher
                 if plain[:2] == b"\xf1\x41":
@@ -563,15 +668,17 @@ class OkamSession:
         request = f"GET /{path}?{query}".encode() if "?" not in path else \
             f"GET /{path}{query}".encode()
         errors: list[str] = []
-        for attempt in range(1, self.config.retries + 1):
+        replay = path.lstrip("/").partition("?")[0] not in SINGLE_SEND
+        attempts = self.config.retries if replay else 1
+        for attempt in range(attempts):
             try:
-                return self._request_once(request, expect, grace=grace)
+                return self._request_once(request, expect, grace=grace, replay=replay)
             except OkamError as err:
                 errors.append(str(err))
-        raise OkamError(f"request failed after {self.config.retries} attempts: {errors[-1]}")
+        raise OkamError(f"request failed after {attempts} attempts: {errors[-1]}")
 
     def _request_once(
-        self, request: bytes, expect: str, grace: float | None = None
+        self, request: bytes, expect: str, grace: float | None = None, *, replay: bool = True
     ) -> str:
         grace_window = self.config.grace_window if grace is None else grace
         # drain any stale frames already queued before asking (bounded so an
@@ -604,9 +711,11 @@ class OkamSession:
             try:
                 packet, address = self.sock.recvfrom(65535)  # type: ignore[union-attr]
             except TimeoutError:
-                if not got_result and time.monotonic() - last_command > 0.8:
+                if replay and not got_result and time.monotonic() - last_command > 0.8:
                     self._send_control(request, self._seq)
                     last_command = time.monotonic()
+                continue
+            if address != self.peer:
                 continue
             plain = self.cipher.decrypt(packet)
             ptype = plain[:2]
@@ -614,21 +723,18 @@ class OkamSession:
                 self._handle_media_drw(
                     plain, address, capture=self._media_capture_enabled
                 )
-                if not got_result and time.monotonic() - last_command > 0.8:
+                if replay and not got_result and time.monotonic() - last_command > 0.8:
                     self._send_control(request, self._seq)
                     last_command = time.monotonic()
                 continue
             last_rx = time.monotonic()
             if ptype == b"\xf1\x41":
-                self.peer = address
                 self.sock.sendto(packet, address)  # type: ignore[union-attr]
                 continue
             if ptype == b"\xf1\x42":
-                self.peer = address
                 self._send_p2p_rdy_ack(address)
                 continue
             if ptype == b"\xf1\x43":
-                self.peer = address
                 continue
             if ptype == b"\xf1\xd0" and plain[4:6] == b"\xd1\x00":
                 seq_bytes = plain[6:8]
@@ -672,12 +778,11 @@ class OkamSession:
 
     def _handle_stale(self, packet: bytes, address) -> bool:
         """Ack whatever arrives during drain; the frame itself is discarded."""
+        if address != self.peer:
+            return True
         plain = self.cipher.decrypt(packet)
         if plain[:2] == b"\xf1\x42":
-            self.peer = address
             self._send_p2p_rdy_ack(address)
-        elif plain[:2] == b"\xf1\x43":
-            self.peer = address
         elif plain[:2] == b"\xf1\xd0" and plain[4:6] == b"\xd1\x01":
             self._handle_media_drw(
                 plain, address, capture=self._media_capture_enabled

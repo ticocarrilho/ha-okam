@@ -64,6 +64,7 @@ def _make_ha_stubs() -> dict[str, types.ModuleType]:
 
     ha_exc = types.ModuleType("homeassistant.exceptions")
     ha_exc.HomeAssistantError = _FakeHomeAssistantError
+    ha_exc.ConfigEntryNotReady = Exception
 
     ha_helpers = types.ModuleType("homeassistant.helpers")
     ha_entity = types.ModuleType("homeassistant.helpers.entity")
@@ -109,9 +110,14 @@ def _make_ha_stubs() -> dict[str, types.ModuleType]:
 
     const_mod = types.ModuleType("custom_components.okam_local.const")
     const_mod.CONF_LOCAL_DETECTION = "local_detection"
+    const_mod.CONF_RESTORE_PENDING = "detection_restore_pending"
     const_mod.DEFAULT_LOCAL_DETECTION = False
     const_mod.CONF_SIDEBAR_PANEL = "sidebar_panel"
     const_mod.DEFAULT_SIDEBAR_PANEL = False
+    const_mod.CONF_IS_LOW_POWER = "is_low_power"
+    const_mod.CONF_IS_NO_RTSP = "is_no_rtsp"
+    const_mod.CONF_WAKE_ENABLED = "wake_enabled"
+    const_mod.DEFAULT_WAKE_ENABLED = False
     const_mod.CONF_DETECTION_HOLD_SECONDS = "detection_hold_seconds"
     const_mod.DEFAULT_DETECTION_HOLD_SECONDS = 60
     const_mod.CONF_RTSP_PASSWORD = "rtsp_password"

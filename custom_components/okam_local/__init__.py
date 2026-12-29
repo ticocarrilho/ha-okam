@@ -9,6 +9,7 @@ import inspect
 import json
 import logging
 import time
+from collections.abc import Mapping
 from pathlib import Path
 
 import voluptuous as vol
@@ -17,7 +18,7 @@ from homeassistant.components.http import HomeAssistantView
 from homeassistant.config_entries import SOURCE_INTEGRATION_DISCOVERY, ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant, ServiceCall
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import discovery_flow
 from homeassistant.helpers import entity_registry as er
@@ -28,11 +29,13 @@ from .const import (
     CONF_DEVICE_PASSWORD,
     CONF_EVENT_TOKEN,
     CONF_HOST,
+    CONF_IS_LOW_POWER,
     CONF_LOCAL_DETECTION,
     CONF_LOGIN_TOKEN,
     CONF_OWNER_PASSWORD,
     CONF_P2P_KEY,
     CONF_PPP_FINGERPRINT,
+    CONF_RESTORE_PENDING,
     CONF_RTSP_PASSWORD,
     CONF_SIDEBAR_PANEL,
     CONF_TRANSPORT_UID,
@@ -51,6 +54,7 @@ from .const import (
 )
 from .coordinator import OkamCoordinator
 from .local_detection import LocalDetectionManager
+from .okam import recovery
 from .okam.cipher import DEFAULT_P2P_KEY, normalize_p2p_key
 from .okam.discovery import (
     discover,
@@ -63,6 +67,7 @@ from .okam.discovery import (
 )
 from .okam.nvr import MAX_OSD_TEXT_LEN
 from .okam.session import Credentials
+from .okam.snapshot_cache import CameraPowerState
 from .qr_session import (
     QR_SESSION_TTL_SECONDS,
     STATE_RUNNING,
@@ -86,7 +91,14 @@ COEXIST_PLATFORMS = [
     Platform.BUTTON,
     Platform.SENSOR,
 ]
-_COEXIST_BUTTON_SUFFIXES = ("_ptz_up", "_ptz_down", "_ptz_left", "_ptz_right", "_ptz_stop")
+_COEXIST_BUTTON_SUFFIXES = (
+    "_ptz_up",
+    "_ptz_down",
+    "_ptz_left",
+    "_ptz_right",
+    "_ptz_stop",
+    "_wake_camera",
+)
 _RETIRED_ENTITY_SUFFIXES = ("_hue", "_zoom_in", "_zoom_out", "_zoom_stop")
 
 _LOGGER = logging.getLogger(__name__)
@@ -144,7 +156,7 @@ def _boot_detection_jitter_seconds(entry: ConfigEntry, vuid: str = "") -> float:
     """Return a deterministic stagger in [0.0, _BOOT_DETECTION_JITTER_MAX_SECONDS)."""
     entry_id = getattr(entry, "entry_id", "")
     data = getattr(entry, "data", None)
-    host = data.get(CONF_HOST, "") if isinstance(data, dict) else ""
+    host = data.get(CONF_HOST, "") if isinstance(data, Mapping) else ""
     identity = str(vuid or entry_id or host)
     digest = hashlib.sha256(identity.encode("utf-8")).digest()
     bucket = int.from_bytes(digest[:4], "big") % 1000
@@ -372,21 +384,21 @@ li .st-failed{color:#c5221f;font-weight:600;}
 li .st-already_added{color:#5f6368;font-weight:600;}
 </style></head><body>
 <div class="qr" id="qrBox">__QR_SVG__</div>
-<p class="hint">Hold 15-25 cm in front of each camera lens until it chimes and says Wireless connected, then move to the next camera. Tap Stop session here or Submit in Home Assistant when done.</p>
+<p class="hint">Hold 15-25 cm in front of each camera lens until it chimes and says Wireless connected, then move to the next camera. Tap Stop session here or Submit in Home Assistant when done. Confirm your cameras in Home Assistant.</p>
 <div class="panel">
   <div class="top">
     <span id="stateBadge" class="badge">Pairing</span>
     <span id="timerText" class="timer">30:00 left</span>
   </div>
   <div class="counts" aria-live="polite">
-    <span class="ok">Added: <span id="addedCount">0</span></span>
+    <span class="ok">Ready for review: <span id="addedCount">0</span></span>
     <span class="err">Failed: <span id="failedCount">0</span></span>
   </div>
   <div class="actions">
     <button id="soundBtn" type="button">Enable sound alerts</button>
     <button id="stopBtn" class="stop" type="button">Stop session</button>
   </div>
-  <p class="note">Optional: enable sound on this screen for added/error chimes (if your browser supports audio). Warning: this QR encodes your WiFi password; shred any printout after setup.</p>
+  <p class="note">Optional: enable sound on this screen for discovery/error chimes (if your browser supports audio). Warning: this QR encodes your WiFi password; shred any printout after setup.</p>
   <ul id="resultList"></ul>
 </div>
 <script>
@@ -539,7 +551,7 @@ li .st-already_added{color:#5f6368;font-weight:600;}
 
   function applySnapshot(data) {
     if (!active) return;
-    var added = Number(data.added) || 0;
+    var added = Number(data.candidates) || 0;
     var failed = Number(data.failed) || 0;
     if (lastAdded !== null && added > lastAdded) playAddedChime();
     else if (lastFailed !== null && failed > lastFailed) playErrorTone();
@@ -768,6 +780,7 @@ PTZ_MOVE_SCHEMA = cv.make_entity_service_schema(
             vol.Coerce(int), vol.Range(min=1, max=10)
         ),
         vol.Optional(ATTR_ONESTEP, default=False): cv.boolean,
+        vol.Optional("panel_hold", default=False): cv.boolean,
     }
 )
 PTZ_STOP_SCHEMA = cv.make_entity_service_schema(
@@ -1029,7 +1042,9 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
         direction = call.data[ATTR_DIRECTION]
         speed = call.data[ATTR_SPEED]
         onestep = call.data[ATTR_ONESTEP]
-        await coordinator.async_ptz_service_move(direction, speed, onestep)
+        await coordinator.async_ptz_service_move(
+            direction, speed, onestep, panel_hold=call.data.get("panel_hold", False)
+        )
 
     async def handle_ptz_stop(call: ServiceCall) -> None:
         coordinator = _coordinator_for(hass, call)
@@ -1160,6 +1175,7 @@ async def _async_cleanup_failed_setup(
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    setup_data, setup_options = entry.data, entry.options
     user_id = entry.data[CONF_USER_ID]
     is_coexist = not bool(user_id)
     owner_password = (
@@ -1185,8 +1201,35 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     forwarded = False
     try:
         async with _get_boot_refresh_semaphore(hass):
-            await coordinator.async_config_entry_first_refresh()
+            try:
+                await coordinator.async_config_entry_first_refresh()
+            except ConfigEntryNotReady:
+                if (
+                    not isinstance(entry.data, Mapping)
+                    or entry.data.get(CONF_IS_LOW_POWER) is not True
+                ):
+                    raise
+                _LOGGER.info(
+                    "Low-power camera %s did not respond during startup; "
+                    "continuing in sleeping state",
+                    entry.title or creds.host,
+                )
+                coordinator.last_update_success = False
+                if hasattr(coordinator, "_last_poll_failed"):
+                    coordinator._last_poll_failed = True
+                if hasattr(coordinator, "power_state"):
+                    coordinator.power_state = CameraPowerState.SLEEPING
 
+        pending = recovery.record_path(hass, creds.host)
+        if pending is not None and not is_coexist:
+            try:
+                await hass.async_add_executor_job(
+                    recovery.retire, pending, creds,
+                    setup_data.get(CONF_PPP_FINGERPRINT, ""), setup_data.get(CONF_RTSP_PASSWORD, ""),
+                    entry.entry_id, setup_data, setup_options,
+                )
+            except (OSError, recovery.RecoveryError):
+                _LOGGER.warning("Could not retire a camera recovery record")
         entry.runtime_data = coordinator
         entry.async_on_unload(entry.add_update_listener(_async_update_listener))
 
@@ -1253,7 +1296,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         forwarded = True
         await hass.config_entries.async_forward_entry_setups(entry, platforms)
         if coordinator.detection_manager is not None:
-            if local_detection_enabled:
+            if entry.data.get(CONF_RESTORE_PENDING):
+                if await coordinator.detection_manager.async_uninstall():
+                    await coordinator.async_update_options_without_reload({CONF_LOCAL_DETECTION: False})
+            elif local_detection_enabled:
                 mgr = coordinator.detection_manager
                 if hasattr(mgr, "mark_starting"):
                     mgr.mark_starting()
@@ -1326,10 +1372,23 @@ async def _async_update_listener(hass: HomeAssistant, entry: ConfigEntry) -> Non
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     coordinator: OkamCoordinator = entry.runtime_data
+    # Cancel any in-flight wake first so it cannot refresh or update
+    # listeners while platforms unload underneath it.
+    wake_task = getattr(coordinator, "_wake_task", None)
+    if wake_task is not None and not wake_task.done():
+        wake_task.cancel()
+        try:
+            await wake_task
+        except asyncio.CancelledError:
+            pass
+        if getattr(coordinator, "_wake_task", None) is wake_task:
+            coordinator._wake_task = None
     platforms = coordinator.platforms or PLATFORMS
     unload_ok = await hass.config_entries.async_unload_platforms(entry, platforms)
     if not unload_ok:
         return False
+    stop_panel = getattr(coordinator, "async_stop_panel_on_unload", None)
+    retry_panel_stop = stop_panel is not None and await stop_panel() is False
     start_task = getattr(coordinator, "detection_start_task", None)
     if start_task is not None:
         coordinator.detection_start_task = None
@@ -1342,12 +1401,35 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if coordinator.detection_manager is not None:
         await coordinator.detection_manager.async_stop()
         coordinator.detection_manager = None
+    if retry_panel_stop:
+        return await coordinator.async_close_with_pending_stop()
     await hass.async_add_executor_job(coordinator.close)
     return True
 
 
 async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
     """Best-effort cleanup of `/tmp/push.ini` and baseline when entry is deleted."""
+    # Drop a staged recovery record whose credentials match this entry: the
+    # rotation was persisted, so keeping it would lock this IP into recovery
+    # forever now that the entry is gone. A genuinely unpersisted rotation
+    # (credentials differ) is kept for manual recovery.
+    host = entry.data.get(CONF_HOST, "") if isinstance(entry.data, Mapping) else ""
+    pending = recovery.record_path(hass, host) if host else None
+    if pending is not None:
+        options_login = (
+            entry.options.get(CONF_LOGIN_TOKEN)
+            if isinstance(entry.options, Mapping)
+            else None
+        )
+        await hass.async_add_executor_job(
+            recovery.discard_if_matches, pending,
+            owner_password=(
+                entry.data.get(CONF_OWNER_PASSWORD) if isinstance(entry.data, Mapping) else None
+            ),
+            login_token=options_login or (
+                entry.data.get(CONF_LOGIN_TOKEN) if isinstance(entry.data, Mapping) else None
+            ),
+        )
     has_persisted_detection = (
         CONF_EVENT_TOKEN in entry.data or CONF_DETECTION_BASELINE in entry.data
     )

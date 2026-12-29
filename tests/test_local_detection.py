@@ -12,9 +12,11 @@ import logging
 import re
 import shlex
 import struct
+import subprocess
 import sys
 import types
 import unittest
+from functools import partial
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -224,12 +226,16 @@ class _FakeClient:
         self.push_plan_response: dict[str, str] = {"result": "0", "motion_push_enable": "5", "motion_push_plan1": str(PUSH_PLAN1_ALL_DAY)}
         self.push_plan_writes: list[tuple[int, int]] = []
         self.motion_arming_calls: list[tuple[bool, int]] = []
+        self.initial_armed = "1"
         self.probe_calls: list[int] = []
         self.fail_telnet_disable_times = 0
         self.on_probe = None
 
     def motion_arming(self, session, enable: bool, sensitivity: int = 2) -> None:
         self.motion_arming_calls.append((bool(enable), int(sensitivity)))
+
+    def motion_armed_status(self, session):
+        return str(int(self.motion_arming_calls[-1][0])) if self.motion_arming_calls else self.initial_armed
 
     def telnet(self, session, enable: bool) -> None:
         self.telnet_calls.append(enable)
@@ -567,16 +573,24 @@ class TestPushIni(unittest.TestCase):
 
     def test_guarded_cycle_reports_port23_open(self) -> None:
         client = _FakeClient()
-        result, closed = run_guarded_telnet_cycle(
-            client,
-            object(),
-            lambda _tn: "done",
-            telnet_factory=lambda _h: _FakeTelnet(),
-            port_check=lambda _h, _p: True,
-            sleep_fn=lambda _s: None,
-        )
-        self.assertEqual(result, "done")
-        self.assertFalse(closed)
+        from okam.push_ini import TelnetClosureError
+
+        with self.assertRaises(TelnetClosureError):
+            run_guarded_telnet_cycle(
+                client, object(), lambda _tn: "done",
+                telnet_factory=lambda _h: _FakeTelnet(),
+                port_check=lambda _h, _p: True, sleep_fn=lambda _s: None,
+            )
+        self.assertEqual(client.telnet_calls, [True, False])
+
+    def test_lost_enable_still_disables_and_checks_closure(self):
+        client = _FakeClient()
+        client.telnet = MagicMock(side_effect=[OkamError("lost"), None])
+        check = MagicMock(return_value=False)
+        with self.assertRaisesRegex(OkamError, "lost"):
+            run_guarded_telnet_cycle(client, object(), MagicMock(), port_check=check)
+        self.assertEqual([c.args[1] for c in client.telnet.call_args_list], [True, False])
+        check.assert_called_once_with(client.creds.host, 23)
 
     def test_remove_push_ini(self) -> None:
         client = _FakeClient()
@@ -1006,6 +1020,23 @@ class TestLocalDetectionManager(unittest.IsolatedAsyncioTestCase):
         self.ha_ir.async_create_issue.reset_mock()
         self.ha_ir.async_delete_issue.reset_mock()
 
+    async def test_clear_persisted_state_clears_lone_restore_pending(self) -> None:
+        hass = _FakeHass()
+        entry = _FakeEntry(data={"detection_restore_pending": True, "host": "198.51.100.9"})
+        coord = _FakeCoordinator(_FakeClient())
+        def _apply_update(_mgr_self=None, **kw):
+            data = kw.get("data")
+            if data is not None:
+                entry.data.clear()
+                entry.data.update(data)
+            return None
+
+        coord.update_entry_without_reload = MagicMock(side_effect=_apply_update)
+        mgr = self.ld_mod.LocalDetectionManager(hass, entry, coord)
+        mgr._clear_persisted_state()
+        self.assertNotIn("detection_restore_pending", entry.data)
+        self.assertEqual(entry.data.get("host"), "198.51.100.9")
+
     async def test_hold_timer_extend_dedupe_and_action40_filtering(self) -> None:
         hass = _FakeHass()
         entry = _FakeEntry(options={"detection_hold_seconds": 10})
@@ -1058,6 +1089,7 @@ class TestLocalDetectionManager(unittest.IsolatedAsyncioTestCase):
         coord = _FakeCoordinator(client)
         mgr = self.ld_mod.LocalDetectionManager(hass, entry, coord)
 
+        self.assertTrue(await mgr._ensure_baseline())
         # Already 5 (live ZH161 key shape) -> no write
         client.push_plan_response = {"result": "0", "motion_push_enable": "5"}
         self.assertFalse(await mgr.async_run_axis_a_check())
@@ -1092,6 +1124,7 @@ class TestLocalDetectionManager(unittest.IsolatedAsyncioTestCase):
         coord = _FakeCoordinator(client)
         mgr = self.ld_mod.LocalDetectionManager(hass, entry, coord)
 
+        coord.data.motion_armed = "0"  # stale coordinator default, live camera is armed
         baseline = await mgr._async_capture_baseline()
         self.assertEqual(
             baseline,
@@ -1484,6 +1517,91 @@ class TestLocalDetectionManager(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(mgr.state.consecutive_misses, 0)
         self.assertFalse(mgr._needs_install_repair)
 
+    async def test_missing_baseline_blocks_install_and_health_writes(self):
+        client = _FakeClient()
+        mgr = self.ld_mod.LocalDetectionManager(_FakeHass(), _FakeEntry(), _FakeCoordinator(client))
+        mgr._async_capture_baseline = unittest.mock.AsyncMock(return_value=None)
+        await mgr._async_initial_setup("unused")
+        self.assertEqual(mgr.state.status, "degraded")
+        self.assertFalse(await mgr.async_run_axis_a_check())
+        mgr._endpoint = MagicMock()
+        mgr._next_repair_allowed_mono = 0
+        self.assertEqual(await mgr.async_run_axis_b_check(), "repair_failed")
+        self.assertFalse(client.telnet_calls or client.push_plan_writes or client.motion_arming_calls)
+
+    async def test_ambiguous_removal_keeps_restore_pending_and_warns(self):
+        for output in (b"", b"unexpected", b"__YES__\n__NO__", b"__STATUS_0__\n__STATUS_1__"):
+            with self.subTest(output=output):
+                await self._assert_removal_pending(lambda cmd: output)
+
+    async def test_removal_failure_and_test_exit_two_keep_restore_pending(self):
+        def failing_test(cmd):
+            # Run only the file check, overriding the shell builtin to simulate an error.
+            return subprocess.check_output(["sh", "-c", "test() { return 2; }; " + cmd])
+
+        await self._assert_removal_pending(failing_test)
+
+    async def _assert_removal_pending(self, check):
+        baseline = {"motion_push_plan_enable": 1, "motion_push_plan1": 23, "motion_armed": 0}
+        original = {"event_token": "a" * 32, "detection_baseline": baseline}
+        self.ha_ir.async_create_issue.reset_mock()
+        entry = _FakeEntry(data=original)
+        client = _FakeClient()
+        telnet = MinimalTelnetClient(client.creds.host)
+        mgr = self.ld_mod.LocalDetectionManager(
+            _FakeHass(), entry, _FakeCoordinator(client),
+            telnet_factory=lambda _: telnet, port_check=lambda *_: False,
+        )
+
+        def shell(cmd):
+            if cmd.startswith("rm -f "):
+                return b"rm: permission denied"
+            self.assertTrue(cmd.startswith("test -f "))
+            return check(cmd)
+
+        with (
+            patch.object(telnet, "_run", side_effect=shell) as run,
+            patch.object(self.ld_mod, "remove_push_ini", partial(remove_push_ini, sleep_fn=lambda _: None)),
+        ):
+            self.assertFalse(await mgr.async_uninstall())
+        self.assertIn("rm -f", run.call_args_list[0].args[0])
+        self.assertIn("test -f", run.call_args_list[1].args[0])
+        self.assertEqual(client.telnet_calls, [True, False])
+        self.assertFalse(client.push_plan_writes or client.motion_arming_calls)
+        self.assertEqual(entry.data, {**original, "detection_restore_pending": True})
+        self.assertEqual(mgr.state.status, "restore_pending")
+        issue = self.ha_ir.async_create_issue.call_args.kwargs
+        self.assertEqual(issue["translation_key"], "restore_pending")
+        self.assertEqual(issue["severity"], self.ha_ir.IssueSeverity.WARNING)
+        self.assertTrue(issue["is_persistent"])
+
+    async def test_restore_offline_open_port_and_readback_failures_remain_pending(self):
+        baseline = {"motion_push_plan_enable": 1, "motion_push_plan1": 23, "motion_armed": 0}
+        entry = _FakeEntry(data={"event_token": "a" * 32, "detection_baseline": baseline})
+        client = _FakeClient()
+        coord = _FakeCoordinator(client)
+        check = MagicMock(return_value=True)
+        mgr = self.ld_mod.LocalDetectionManager(
+            _FakeHass(), entry, coord, telnet_factory=lambda _: _FakeTelnet(), port_check=check,
+        )
+        with patch.object(coord, "async_call", side_effect=OSError()):
+            self.assertFalse(await mgr.async_uninstall())
+        self.assertEqual(entry.data["detection_baseline"], baseline)
+        self.assertTrue(entry.data["detection_restore_pending"])
+        self.assertFalse(await mgr.async_uninstall())
+        await asyncio.sleep(0)
+        self.assertTrue(any(c.kwargs.get("translation_key") == "telnet_closure"
+                            and c.kwargs["is_persistent"]
+                            for c in self.ha_ir.async_create_issue.call_args_list))
+        self.assertFalse(client.push_plan_writes)
+        check.return_value = False
+        with patch.object(client, "get_push_plan", return_value={}):
+            self.assertFalse(await mgr.async_uninstall())
+        self.assertEqual(mgr.state.status, "restore_pending")
+        self.assertEqual(entry.data["detection_baseline"], baseline)
+        self.assertTrue(await mgr.async_uninstall())
+        self.assertEqual(entry.data, {})
+
     async def test_uninstall_restores_saved_baseline_not_blind_zero(self) -> None:
         hass = _FakeHass()
         entry = _FakeEntry(
@@ -1526,6 +1644,7 @@ class TestLocalDetectionManager(unittest.IsolatedAsyncioTestCase):
         client = _FakeClient()
         coord = _FakeCoordinator(client)
         coord.data.motion_armed = "0"
+        client.initial_armed = "0"
         shared: dict[str, bytes] = {}
 
         def _factory(_host: str) -> _FakeTelnet:
@@ -1596,6 +1715,7 @@ class TestLocalDetectionManager(unittest.IsolatedAsyncioTestCase):
         client = _FakeClient()
         coord = _FakeCoordinator(client)
         coord.data.motion_armed = "0"
+        client.initial_armed = "0"
         shared: dict[str, bytes] = {}
 
         def _factory(_host: str) -> _FakeTelnet:
@@ -1787,6 +1907,12 @@ class _FakePtySocket:
             return b""
         if self.fail_match and self.fail_match in cmd:
             return b""
+        match = re.fullmatch(r"test -f (\S+)", cmd)
+        if match:
+            self._test_status = 0 if shlex.split(match[1])[0] in self.files else 1
+            return b""
+        if cmd == "echo __STATUS_$?__":
+            return f"__STATUS_{self._test_status}__\r\n".encode("ascii")
         m = re.fullmatch(r"echo\s+(.+)", cmd)
         if m:
             return (m.group(1).strip() + "\r\n").encode("ascii")
@@ -2079,6 +2205,7 @@ class TestDevicePageControlsAndReloadSuppression(unittest.IsolatedAsyncioTestCas
         coord_mod, sw_mod, sel_mod, num_mod = self._load_platform_modules()
         hass = _FakeHass()
         entry = _FakeEntry(entry_id="e1", options={})
+        entry.update_listeners = [lambda *_args: None]
         creds = Credentials(host="198.51.100.10", owner_password="pw", user_id="123456")
         coord = coord_mod.OkamCoordinator(hass, entry, creds)
         mgr = types.SimpleNamespace(
@@ -2149,6 +2276,14 @@ class TestDevicePageControlsAndReloadSuppression(unittest.IsolatedAsyncioTestCas
         self.assertEqual(coord.async_update_listeners.call_count, 1)
         with self.assertRaises(asyncio.CancelledError):
             await pending_on
+
+        mgr.async_uninstall.return_value = False
+        with self.assertRaisesRegex(RuntimeError, "unconfirmed"):
+            await sel.async_select_option("O-KAM app")
+        self.assertTrue(entry.options["local_detection"])
+        mgr.async_uninstall.assert_awaited_once()
+        mgr.async_uninstall.reset_mock()
+        mgr.async_uninstall.return_value = True
 
         pending_off = asyncio.create_task(asyncio.sleep(30))
         coord.detection_start_task = pending_off
@@ -2326,6 +2461,10 @@ class TestConfigFlowQrAndOptions(unittest.IsolatedAsyncioTestCase):
         ha_def.section = lambda schema, options=None: _Section(schema, options)
         ha_helpers = types.ModuleType("homeassistant.helpers")
         ha_sel = types.ModuleType("homeassistant.helpers.selector")
+        ha_sel.SelectOptionDict = lambda **kw: kw
+        ha_sel.SelectSelector = lambda cfg: cfg
+        ha_sel.SelectSelectorConfig = lambda **kw: kw
+        ha_sel.SelectSelectorMode = types.SimpleNamespace(LIST="list")
         ha_sel.TextSelector = lambda cfg: cfg
         ha_sel.TextSelectorConfig = lambda **kw: kw
         ha_sel.TextSelectorType = types.SimpleNamespace(PASSWORD="password")
@@ -2391,10 +2530,11 @@ class TestConfigFlowQrAndOptions(unittest.IsolatedAsyncioTestCase):
             return {"type": "create_entry"}
 
         flow.hass = types.SimpleNamespace(
+            data={},
             async_add_executor_job=_exec,
             async_create_task=asyncio.create_task,
             config_entries=types.SimpleNamespace(
-                flow=types.SimpleNamespace(async_init=_flow_init)
+                async_entries=lambda _: [], flow=types.SimpleNamespace(async_init=_flow_init)
             ),
         )
         flow._async_current_entries = lambda: []
@@ -2431,21 +2571,33 @@ class TestConfigFlowQrAndOptions(unittest.IsolatedAsyncioTestCase):
             patch.object(
                 cf_mod,
                 "_safe_discover_pppp_with_details",
-                return_value=(["198.51.100.20"], {}, {}),
+                return_value=(["198.51.100.19", "198.51.100.20"], {}, {}),
             ),
             patch.object(cf_mod, "_safe_discover_hlp2p", return_value={}),
             patch.object(
                 cf_mod,
                 "_probe_factory_state",
-                return_value=("unbound", "HLP2P-TUID-TEST"),
+                side_effect=lambda host, *_: (
+                    "unbound", "HLP2P-TUID-TEST" if host.endswith(".20") else "OTHER"
+                ),
             ),
             patch.object(cf_mod.okam_adopt, "adopt", side_effect=_fake_adopt),
         ):
             res_show = await flow.async_step_qr_show()
             self.assertEqual(res_show["type"], "form")
             self.assertEqual(res_show["step_id"], "qr_show")
-            await asyncio.wait_for(adopted_done.wait(), timeout=2.0)
-            res_summary = await flow.async_step_qr_show({})
+            await flow._qr_session.task
+            self.assertFalse(adopted_done.is_set())
+            review = await flow.async_step_qr_show({})
+            self.assertEqual(review["step_id"], "qr_confirm")
+            self.assertEqual(next(iter(review["data_schema"].schema)).default, [])
+            self.assertEqual(len(flow._qr_session.candidates), 2)
+            self.assertFalse(adopted_done.is_set())
+            flow.async_show_progress = lambda **kw: kw
+            progress = await flow.async_step_qr_confirm({"cameras": ["198.51.100.20"]})
+            await asyncio.wait_for(progress["progress_task"], timeout=2)
+            self.assertTrue(adopted_done.is_set())
+            res_summary = await flow.async_step_qr_summary()
 
         self.assertEqual(res_summary["type"], "form")
         self.assertEqual(res_summary["step_id"], "qr_summary")

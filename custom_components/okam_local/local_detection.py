@@ -46,6 +46,7 @@ from .const import (
     CONF_EVENT_PORT,
     CONF_EVENT_STRICT_PEER,
     CONF_EVENT_TOKEN,
+    CONF_RESTORE_PENDING,
     DEFAULT_DETECTION_HOLD_SECONDS,
     DEFAULT_EVENT_PORT,
     DEFAULT_EVENT_STRICT_PEER,
@@ -63,6 +64,7 @@ from .okam.event_parser import ParsedEvent
 from .okam.push_ini import (
     PUSH_PLAN1_ALL_DAY,
     PUSH_PLAN_ENABLE_HUMANOID,
+    TelnetClosureError,
     TelnetTransport,
     build_push_url,
     check_push_server_configured_telnet,
@@ -254,10 +256,12 @@ class LocalDetectionManager:
         if (
             CONF_EVENT_TOKEN not in self.entry.data
             and CONF_DETECTION_BASELINE not in self.entry.data
+            and CONF_RESTORE_PENDING not in self.entry.data
         ):
             return
         new_data = dict(self.entry.data)
         new_data.pop(CONF_EVENT_TOKEN, None)
+        new_data.pop(CONF_RESTORE_PENDING, None)
         new_data.pop(CONF_DETECTION_BASELINE, None)
         self._update_entry_data(new_data)
 
@@ -323,6 +327,8 @@ class LocalDetectionManager:
         """Register HTTP endpoint, install `/tmp/push.ini`, and start health loop."""
         async with self._lifecycle_lock:
             if self._endpoint is not None or self._health_task is not None:
+                return
+            if self.entry.data.get(CONF_RESTORE_PENDING):
                 return
             self._stopped = False
             self._needs_install_repair = False
@@ -441,28 +447,57 @@ class LocalDetectionManager:
         async with self._lifecycle_lock:
             await self._async_stop_locked()
 
-    async def async_uninstall(self) -> None:
-        """Clean uninstall: remove `/tmp/push.ini`, restore saved baseline, delete token."""
+    def _warn(self, key: str) -> None:
+        ir.async_create_issue(
+            self.hass, DOMAIN, f"{key}_{self.entry.entry_id}",
+            is_fixable=False, is_persistent=True, severity=ir.IssueSeverity.WARNING,
+            translation_key=key,
+            translation_placeholders={"camera": getattr(self.entry, "title", self.entry.entry_id)},
+        )
+
+    async def _camera_call(self, fn):
+        # Report closure failures even if the requesting task was cancelled
+        # while the executor was finishing the disable cycle.
+        loop = asyncio.get_running_loop()
+
+        def guarded(client, session):
+            try:
+                return fn(client, session)
+            except TelnetClosureError:
+                loop.call_soon_threadsafe(self._warn, "telnet_closure")
+                raise
+
+        try:
+            return await self.coordinator.async_call(guarded)
+        except TelnetClosureError as err:
+            raise OkamError("Telnet closure unconfirmed") from err
+
+    async def async_uninstall(self) -> bool:
+        """Keep recovery data and a visible pending state until verified."""
         async with self._lifecycle_lock:
-            await self._async_stop_locked()
             baseline = self.entry.data.get(CONF_DETECTION_BASELINE)
-            if not self.coordinator.is_coexist:
+            restore = baseline is not None or bool(self.entry.data.get(CONF_EVENT_TOKEN))
+            if restore:
+                self._update_entry_data({**self.entry.data, CONF_RESTORE_PENDING: True})
+            await self._async_stop_locked()
+            if restore:
                 try:
-                    await self.coordinator.async_call(
-                        lambda client, session: self._uninstall_sync(
-                            client, session, baseline
-                        )
+                    if self.coordinator.is_coexist:
+                        raise OkamError("Owner controls required to restore phone alerts")
+                    await self._camera_call(
+                        lambda client, session: self._uninstall_sync(client, session, baseline)
                     )
-                except (OkamError, OSError) as err:
-                    _LOGGER.warning(
-                        "Camera offline during local detection uninstall (%s); "
-                        "/tmp/push.ini clears automatically on next camera reboot",
-                        err,
-                    )
+                except (OkamError, OSError, TypeError, ValueError):
+                    self.state.status = "restore_pending"
+                    self._warn("restore_pending")
+                    self._notify()
+                    return False
             self._clear_persisted_state()
+            ir.async_delete_issue(self.hass, DOMAIN, f"restore_pending_{self.entry.entry_id}")
             self._delete_repair_issue()
             self.state.status = "disabled"
             self._notify()
+            return True
 
     def _uninstall_sync(
         self, client, session, baseline: dict[str, Any] | None
@@ -473,37 +508,53 @@ class LocalDetectionManager:
             telnet_factory=self._telnet_factory,
             port_check=self._port_check,
         )
-        if not res.ok:
-            _LOGGER.warning("Could not confirm /tmp/push.ini removal: %s", res.error)
-        if isinstance(baseline, dict) and "motion_push_plan_enable" in baseline:
-            saved_enable = int(baseline["motion_push_plan_enable"])
-            saved_plan1 = int(baseline.get("motion_push_plan1", PUSH_PLAN1_ALL_DAY))
-            client.set_push_plan(session, saved_enable, saved_plan1)
-            _LOGGER.info(
-                "Restored saved push plan baseline (enable=%d)", saved_enable
-            )
-        if (
-            isinstance(baseline, dict)
-            and "motion_armed" in baseline
-            and int(baseline["motion_armed"]) == 0
-        ):
-            client.motion_arming(session, False)
-            if hasattr(self.coordinator.data, "motion_armed"):
-                self.coordinator.data.motion_armed = "0"
-            _LOGGER.info("Restored saved motion_armed baseline (0)")
+        if not res.ok or not res.port23_closed:
+            raise OkamError("Could not confirm alert redirect removal")
+        if baseline is None:
+            # Endpoint registration may have failed before any camera writes.
+            return
+        if not self._valid_baseline(baseline):
+            raise OkamError("Incomplete alert settings")
+        enable = baseline["motion_push_plan_enable"]
+        plan = baseline["motion_push_plan1"]
+        armed = str(baseline["motion_armed"])
+        client.set_push_plan(session, enable, plan)
+        if client.motion_armed_status(session) != armed:
+            client.motion_arming(session, armed == "1")
+        if (parse_push_plan_vars(client.get_push_plan(session)) != (enable, plan)
+                or client.motion_armed_status(session) != armed):
+            raise OkamError("Camera did not confirm restored alert settings")
+        if hasattr(self.coordinator.data, "motion_armed"):
+            self.coordinator.data.motion_armed = armed
+
+    @staticmethod
+    def _valid_baseline(value):
+        return (
+            isinstance(value, dict)
+            and value.get("motion_armed") in (0, 1)
+            and isinstance(value.get("motion_push_plan_enable"), int)
+            and isinstance(value.get("motion_push_plan1"), int)
+        )
+
+    async def _ensure_baseline(self):
+        if CONF_DETECTION_BASELINE not in self.entry.data:
+            baseline = await self._async_capture_baseline()
+            if self._valid_baseline(baseline):
+                self._save_baseline(baseline)
+        return self._valid_baseline(self.entry.data.get(CONF_DETECTION_BASELINE))
 
     # -- setup & baseline capture --------------------------------------------
 
     async def _async_initial_setup(self, push_url: str) -> None:
         # 1. Capture baseline BEFORE any camera write (if not already stored).
-        if CONF_DETECTION_BASELINE not in self.entry.data:
-            baseline = await self._async_capture_baseline()
-            if baseline is not None:
-                self._save_baseline(baseline)
+        if not await self._ensure_baseline():
+            delay = self._record_repair_failure("degraded")
+            _LOGGER.warning("Original alert settings unavailable. Retrying in %.0fs", delay)
+            return
 
         # 2. Install `/tmp/push.ini` + assert push plan `enable=5`.
         try:
-            install_res = await self.coordinator.async_call(
+            install_res = await self._camera_call(
                 lambda client, session: self._install_and_assert_sync(
                     client, session, push_url
                 )
@@ -515,7 +566,7 @@ class LocalDetectionManager:
             )
             return
 
-        if not install_res.ok:
+        if not install_res.ok or not install_res.port23_closed:
             delay = self._record_repair_failure("error_telnet")
             _LOGGER.error(
                 "Failed to install /tmp/push.ini: %s (next retry in %.0fs)",
@@ -535,7 +586,7 @@ class LocalDetectionManager:
 
         # 4. Silent self-test -> check H4 pre-check (empty pushServer.ini / guard_report).
         try:
-            configured = await self.coordinator.async_call(
+            configured = await self._camera_call(
                 lambda client, session: check_push_server_configured_telnet(
                     client,
                     session,
@@ -566,28 +617,23 @@ class LocalDetectionManager:
             )
 
     async def _async_capture_baseline(self) -> dict[str, int] | None:
-        raw_armed = getattr(self.coordinator.data, "motion_armed", None)
-        if raw_armed is None:
-            raw_armed = self.coordinator.data.status.get("alarm_motion_armed", "0")
-        try:
-            motion_armed = int(raw_armed)
-        except (TypeError, ValueError):
-            motion_armed = 0
-
         def _read_baseline(client, session) -> dict[str, int] | None:
+            # The poll cache can contain a default or an older value.
+            raw_armed = client.motion_armed_status(session)
+            if raw_armed not in ("0", "1"):
+                return None
+            motion_armed = int(raw_armed)
             # Prefer cmd=2017&command=11 readback if parseable.
             try:
                 vars_ = client.get_push_plan(session)
                 parsed = parse_push_plan_vars(vars_)
             except OkamError:
                 parsed = None
-            if parsed is not None:
+            if parsed is not None and parsed[1] is not None:
                 enable, plan1 = parsed
                 return {
                     "motion_push_plan_enable": enable,
-                    "motion_push_plan1": (
-                        plan1 if plan1 is not None else PUSH_PLAN1_ALL_DAY
-                    ),
+                    "motion_push_plan1": plan1,
                     "motion_armed": motion_armed,
                 }
             # Fallback: guarded telnet read of timingPlanInfo.ini (ints only).
@@ -603,7 +649,7 @@ class LocalDetectionManager:
             return t_base
 
         try:
-            return await self.coordinator.async_call(_read_baseline)
+            return await self._camera_call(_read_baseline)
         except (OkamError, OSError) as err:
             _LOGGER.warning("Could not capture push-plan baseline: %s", err)
             return None
@@ -616,7 +662,7 @@ class LocalDetectionManager:
             telnet_factory=self._telnet_factory,
             port_check=self._port_check,
         )
-        if res.ok:
+        if res.ok and res.port23_closed:
             client.set_push_plan(
                 session, PUSH_PLAN_ENABLE_HUMANOID, PUSH_PLAN1_ALL_DAY
             )
@@ -693,7 +739,7 @@ class LocalDetectionManager:
 
         Returns True if a re-assert write was issued, False otherwise.
         """
-        if self._stopped or self.coordinator.is_coexist:
+        if self._stopped or self.coordinator.is_coexist or not await self._ensure_baseline():
             return False
 
         def _check_and_repair(client, session) -> bool:
@@ -721,7 +767,7 @@ class LocalDetectionManager:
             return False
 
         try:
-            return bool(await self.coordinator.async_call(_check_and_repair))
+            return bool(await self._camera_call(_check_and_repair))
         except (OkamError, OSError) as err:
             _LOGGER.debug("Axis A push-plan check failed: %s", err)
             return False
@@ -729,7 +775,7 @@ class LocalDetectionManager:
     async def _async_send_and_wait_probe(self) -> bool:
         self._probe_event.clear()
         try:
-            await self.coordinator.async_call(
+            await self._camera_call(
                 lambda client, session: client.trigger_alarm_probe(session, 10)
             )
         except (OkamError, OSError) as err:
@@ -764,6 +810,10 @@ class LocalDetectionManager:
         if now_mono < self._next_repair_allowed_mono:
             return "skipped_backoff"
 
+        if not await self._ensure_baseline():
+            self._record_repair_failure("degraded")
+            return "repair_failed"
+
         if not self._needs_install_repair:
             arrived = await self._async_send_and_wait_probe()
             if arrived:
@@ -788,7 +838,7 @@ class LocalDetectionManager:
             return "error_url_too_long"
 
         try:
-            res = await self.coordinator.async_call(
+            res = await self._camera_call(
                 lambda client, session: install_push_ini(
                     client,
                     session,
@@ -801,7 +851,7 @@ class LocalDetectionManager:
             res_ok = False
             res_err = str(err)
         else:
-            res_ok = res.ok
+            res_ok = res.ok and res.port23_closed
             res_err = res.error or "unknown error"
 
         if res_ok:

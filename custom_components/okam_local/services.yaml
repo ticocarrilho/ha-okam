@@ -28,7 +28,14 @@ ptz_move:
           step: 1
     onestep:
       name: Single step
-      description: Move one step only, then auto-stop.
+      description: Move one step only, then auto-stop. Unavailable in no-login mode.
+      default: false
+      selector:
+        boolean:
+
+    panel_hold:
+      name: Limit hold
+      description: Send Stop after five seconds if the panel disconnects.
       default: false
       selector:
         boolean:

@@ -73,6 +73,7 @@ from .const import (
     CONF_EVENT_STRICT_PEER,
     CONF_GO2RTC_URL,
     CONF_HOST,
+    CONF_IS_LOW_POWER,
     CONF_LOCAL_DETECTION,
     CONF_LOGIN_TOKEN,
     CONF_NAME,
@@ -84,6 +85,7 @@ from .const import (
     CONF_TRANSPORT_UID,
     CONF_USER_ID,
     CONF_VUID,
+    CONF_WAKE_ENABLED,
     DEFAULT_AREA,
     DEFAULT_DETECTION_HOLD_SECONDS,
     DEFAULT_DEVICE_PASSWORD,
@@ -92,6 +94,7 @@ from .const import (
     DEFAULT_GO2RTC_URL,
     DEFAULT_LOCAL_DETECTION,
     DEFAULT_SIDEBAR_PANEL,
+    DEFAULT_WAKE_ENABLED,
     DISCOVERY_FLEET,
     DISCOVERY_HLP2P_UIDS,
     DISCOVERY_HOSTS,
@@ -106,6 +109,7 @@ from .credential_store import _resolve_camera_entry as _resolve_camera_entry
 from .credential_store import _save_credentials as _save_credentials
 from .flow_validation import MAX_HOST_CHARS, MAX_NAME_CHARS, _validate_text_length
 from .okam import adopt as okam_adopt
+from .okam import recovery
 from .okam.cipher import DEFAULT_P2P_KEY, normalize_p2p_key
 from .okam.cloud_import import (
     CloudCameraRecord,
@@ -801,6 +805,10 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         self._manual_host = ""
         self._observations: dict[str, okam_adopt.AdoptionIdentity] = {}
         self._adopted_unbound: bool = False
+        self._verified_adoption = None
+        self._adoption_entry = None
+        self._pending_recovery = None
+        self._rotation_paused = False
         self._adopted_finish_committed: bool = False
         self._repair_entry = None
         self._local_detection: bool = False
@@ -813,6 +821,7 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         self._qr_rtsp_password: str = DEFAULT_DEVICE_PASSWORD
         self._qr_sidebar_panel: bool = DEFAULT_SIDEBAR_PANEL
         self._qr_session: QrPairingSession | None = None
+        self._qr_confirmed: dict[str, tuple[str, str]] = {}
         self._qr_sleep_fn = None
         self._bulk_unbound: list[str] = []
         self._bulk_owned: list[str] = []
@@ -1213,6 +1222,29 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 else:
                     _set_session_default(self.hass, "manual_target", host)
                     self._selected_host = self._manual_host = host
+                    path = recovery.record_path(self.hass, host)
+                    if path is not None:
+                        try:
+                            self._pending_recovery = await self.hass.async_add_executor_job(
+                                recovery.load, path
+                            )
+                        except recovery.RecoveryError:
+                            return self.async_abort(reason="credential_save_failed")
+                        if self._pending_recovery:
+                            record, saved = self._pending_recovery
+                            try:
+                                target = _resolve_camera_entry(
+                                    self.hass, saved, record["identity"].get("fingerprint", "")
+                                )
+                            except ValueError:
+                                return self.async_abort(reason="camera_identity_conflict")
+                            if not target or not _credentials_saved(target, {
+                                CONF_OWNER_PASSWORD: saved.owner_password,
+                                CONF_LOGIN_TOKEN: saved.login_token,
+                                CONF_USER_ID: saved.user_id,
+                            }):
+                                return await self.async_step_recover_adoption()
+                            self._pending_recovery = None
                     if raw_device_uid and _validate_text_length(
                         raw_device_uid, MAX_ID_CHARS
                     ):
@@ -1549,6 +1581,56 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             errors=errors,
         )
 
+    async def async_step_recover_adoption(self, user_input=None):
+        """Verify the staged login and finish an interrupted password change."""
+        record, creds = self._pending_recovery
+        if user_input and getattr(self, "_discard_recovery", False):
+            # Confirmed: the camera is still factory-fresh (or was replaced /
+            # reset), so the staged record was never applied. Drop it and let
+            # the user set the camera up normally.
+            path = recovery.record_path(self.hass, self._selected_host)
+            if path is not None:
+                await self.hass.async_add_executor_job(path.unlink, missing_ok=True)
+            self._pending_recovery = None
+            self._discard_recovery = False
+            return await self.async_step_manual()
+        if user_input is None:
+            return self.async_show_form(
+                step_id="recover_adoption", data_schema=vol.Schema({}),
+                description_placeholders={"host": self._selected_host},
+            )
+        try:
+            identity = okam_adopt.AdoptionIdentity(**record["identity"])
+        except TypeError:
+            return self.async_abort(reason="credential_save_failed")
+        if (identity.host != self._selected_host or creds.host != identity.host
+                or not (identity.device_ids or identity.transport_uid or identity.fingerprint)):
+            return self.async_abort(reason="camera_identity_conflict")
+        try:
+            result = await self.hass.async_add_executor_job(
+                okam_adopt.recover_adoption, creds, identity, record
+            )
+        except recovery.RecoveryError:
+            # The camera never left factory state, so the staged record was
+            # never used. Let the user confirm the discard instead of
+            # blocking this IP in recovery forever.
+            self._discard_recovery = True
+            return self.async_show_form(
+                step_id="recover_adoption", data_schema=vol.Schema({}),
+                description_placeholders={"host": self._selected_host},
+            )
+        except (OkamError, OSError):
+            return self.async_abort(reason="recovery_unconfirmed")
+        self._verified_adoption = identity
+        self._adopted_unbound = True
+        self._new_creds = result.credentials
+        self._camera_name = record["name"]
+        self._rtsp_password = record["rtsp_password"]
+        return await self.async_step_finish()
+
+    def _pause_rotation(self):
+        self._rotation_paused = True
+
     def _adoption_identity(self, host, tuid, fingerprint, *, manual=False):
         observed = self._observations.get(host, okam_adopt.AdoptionIdentity(host))
         if (
@@ -1556,10 +1638,29 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             or (fingerprint and observed.fingerprint and fingerprint != observed.fingerprint)
         ):
             raise OkamError("Camera identity changed during selection")
-        return replace(
+        identity = replace(
             observed, transport_uid=tuid, fingerprint=fingerprint or observed.fingerprint,
             manual=manual,
         )
+        if self._rotation_paused:
+            raise recovery.RecoveryError("Check camera storage before continuing")
+        target = Credentials(
+            host, "", "", transport_uid=tuid,
+            vuid=identity.device_ids[0] if identity.device_ids else "",
+        )
+        try:
+            existing = _resolve_camera_entry(self.hass, target, identity.fingerprint)
+        except ValueError:
+            raise OkamError("Conflicting camera identity") from None
+        if getattr(existing, "source", None) == "ignore":
+            existing = None
+        if existing and not manual:
+            raise OkamError("Camera already configured")
+        if manual:
+            if host in self._observations and not (identity.device_ids or tuid or identity.fingerprint):
+                raise OkamError("Camera identity unavailable")
+            self._adoption_entry = existing
+        return identity
 
     async def _async_run_bulk_adopt(self) -> None:
         """Adopt selected unbound cameras one by one, persisting each immediately."""
@@ -1602,7 +1703,11 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 result = await self.hass.async_add_executor_job(
                     okam_adopt.adopt, host, user_id, name, DEFAULT_AREA,
                     rtsp_pwd, None, known_tuid, known_p2p_key or DEFAULT_P2P_KEY, identity,
+                    recovery.record_path(self.hass, host),
                 )
+            except recovery.RecoveryError as err:
+                self._rotation_paused = True
+                raise BulkPrepareError("Check storage and retry by manual IP") from err
             except (OkamError, OSError, RuntimeError) as err:
                 _LOGGER.warning("Bulk adoption failed for %s: %s", host, err)
                 raise BulkPrepareError("could not adopt camera") from err
@@ -1620,10 +1725,11 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 local_detection=local_det,
                 sidebar_panel=want_sidebar and not sidebar_assigned,
                 rtsp_unlocked=result.rtsp_unlocked,
+                on_save_failure=self._pause_rotation,
                 ppp_fingerprint=(
                     ""
                     if result.credentials.transport_uid
-                    else known_fp
+                    else identity.fingerprint
                 ),
             )
 
@@ -2429,6 +2535,14 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 else (self._ppp_fingerprints.get(host, "") or "").strip().lower()
             )
             hass = self.hass
+            try:
+                identity = self._adoption_identity(
+                    host, known_tuid, ppp_fp, manual=host == self._manual_host,
+                )
+            except OkamError:
+                return self.async_abort(reason="camera_identity_conflict")
+            ppp_fp = identity.fingerprint
+            selected_entry = self._adoption_entry
             state = {"cancelled": False, "persisted": False}
 
             async def _persist_detached(result: Any) -> None:
@@ -2452,7 +2566,10 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 ignore_source = getattr(config_entries, "SOURCE_IGNORE", "ignore")
 
                 def resolve_entry():
-                    return _resolve_camera_entry(hass, creds, eff_fp)
+                    target = _resolve_camera_entry(hass, creds, eff_fp)
+                    if selected_entry is not None and target is not selected_entry:
+                        raise ValueError("Selected camera entry changed")
+                    return target
 
                 async def find_entry():
                     for attempt in range(2):
@@ -2563,14 +2680,12 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
             async def _run_adopt_shielded() -> tuple[str, Any]:
                 try:
-                    identity = self._adoption_identity(
-                        host, known_tuid, ppp_fp, manual=host == self._manual_host,
-                    )
                     result = await hass.async_add_executor_job(
                         okam_adopt.adopt, host, user_id, camera_name, DEFAULT_AREA,
                         rtsp_pwd, None, known_tuid, host_key or DEFAULT_P2P_KEY, identity,
+                        recovery.record_path(hass, host),
                     )
-                except (OkamError, RuntimeError) as err:
+                except (OkamError, OSError, RuntimeError) as err:
                     return ("error", err)
                 if state["cancelled"] and not state["persisted"]:
                     state["persisted"] = True
@@ -2593,6 +2708,8 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 raise
 
             if status == "error":
+                if isinstance(payload_or_err, recovery.RecoveryError):
+                    return self.async_abort(reason="credential_save_failed")
                 errors["base"] = "adopt_failed"
                 _LOGGER.warning("adoption failed: %s", payload_or_err)
             else:
@@ -2605,6 +2722,7 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                         host,
                     )
                 _set_session_default(hass, "rtsp_password", rtsp_pwd)
+                self._verified_adoption = identity
                 self._new_creds = result.credentials
                 self._camera_name = camera_name
                 self._rtsp_password = rtsp_pwd
@@ -3228,15 +3346,15 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 host=self._selected_host or "",
                 owner_password=user_input[CONF_OWNER_PASSWORD],
                 user_id=user_input[CONF_USER_ID],
-                login_token=user_input[CONF_LOGIN_TOKEN],
+                login_token=user_input.get(CONF_LOGIN_TOKEN, ""),
                 device_password=DEFAULT_DEVICE_PASSWORD,
-                vuid=user_input[CONF_VUID],
+                vuid=user_input.get(CONF_VUID, "").strip(),
                 transport_uid=self._hlp2p_uids.get(self._selected_host or "", ""),
                 p2p_key=normalize_p2p_key(
                     self._ppp_keys.get(self._selected_host or "", "")
                 ),
             )
-            def _check() -> str:
+            def _check():
                 with OkamSession(creds) as session:
                     resp = session.request(
                         "get_status.cgi",
@@ -3253,18 +3371,25 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                         creds.p2p_key = normalize_p2p_key(
                             getattr(session, "p2p_key", creds.p2p_key)
                         )
-                    return resp
+                    return resp, getattr(session, "ppp_fingerprint", "")
 
             try:
-                body = await self.hass.async_add_executor_job(_check)
+                body, fingerprint = await self.hass.async_add_executor_job(_check)
             except OkamError as err:
                 errors["base"] = "auth_failed" if _is_auth_rejection(err) else "cannot_connect"
                 _LOGGER.warning("credential check failed: %s", err)
             else:
-                if "result= 0" in body or "result=0" in body:
-                    if not creds.vuid:
-                        vars_ = parse_vars(body)
-                        creds.vuid = vars_.get("realdeviceid", "") or vars_.get("deviceid", "")
+                status = parse_vars(body)
+                if is_ok_result(status):
+                    ids = _extract_live_device_ids(status)
+                    if not ids or (creds.vuid and creds.vuid not in ids):
+                        return self.async_show_form(
+                            step_id="have_creds", data_schema=schema,
+                            errors={"base": "identity_unavailable" if not ids else "identity_mismatch"},
+                        )
+                    creds.vuid = creds.vuid or ids[0]
+                    if not creds.transport_uid and isinstance(fingerprint, str) and fingerprint:
+                        self._ppp_fingerprints[creds.host] = fingerprint
                     self._new_creds = creds
                     self._camera_name = user_input[CONF_NAME]
                     self._rtsp_password = user_input.get(CONF_RTSP_PASSWORD) or DEFAULT_DEVICE_PASSWORD
@@ -3390,6 +3515,7 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                         self._qr_fullscreen_url = f"{base_url}{rel_url}"
                     except NoURLAvailableError:
                         self._qr_fullscreen_url = rel_url
+                    self._qr_confirmed = {}
                     self._qr_token = token
                     self._qr_name_prefix = prefix
                     self._qr_rtsp_password = effective_rtsp
@@ -3429,6 +3555,12 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             return await _async_discover_merged(self.hass, 2.0, 1.5)
 
         async def _scan_with_fps() -> tuple[list[str], dict[str, str], dict[str, str]]:
+            if session.confirmed:
+                return (
+                    list(session.confirmed),
+                    {h: uid for h, (uid, _) in session.confirmed.items() if uid},
+                    {h: fp for h, (_, fp) in session.confirmed.items() if fp},
+                )
             hosts, uids, fps, keys = await _async_discover_merged_with_details(
                 self.hass, 2.0, 1.5
             )
@@ -3437,6 +3569,9 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             return hosts, uids, fps
 
         async def _probe(host: str, known_tuid: str) -> tuple[str, str]:
+            if session.confirmed:
+                # Revalidate the frozen selection inside adopt's write session.
+                return "unbound", known_tuid
             return await self.hass.async_add_executor_job(
                 _probe_factory_state, host, known_tuid, self._observations
             )
@@ -3448,12 +3583,16 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             user_id = str(secrets.randbelow(900_000_000) + 100_000_000)
             try:
                 identity = self._adoption_identity(
-                    host, known_tuid, self._ppp_fingerprints.get(host, ""),
+                    host, known_tuid, session.confirmed.get(host, ("", ""))[1],
                 )
                 result = await self.hass.async_add_executor_job(
                     okam_adopt.adopt, host, user_id, name, DEFAULT_AREA,
                     rtsp_pwd, None, known_tuid, known_p2p_key or DEFAULT_P2P_KEY, identity,
+                    recovery.record_path(self.hass, host),
                 )
+            except recovery.RecoveryError as err:
+                self._rotation_paused = True
+                raise BulkPrepareError("Check storage and retry by manual IP") from err
             except (OkamError, OSError, RuntimeError) as err:
                 _LOGGER.warning("QR pairing adoption failed for %s: %s", host, err)
                 raise BulkPrepareError("could not adopt camera") from err
@@ -3470,6 +3609,8 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 rtsp_password=rtsp_pwd,
                 local_detection=True,
                 sidebar_panel=False,
+                ppp_fingerprint=identity.fingerprint,
+                on_save_failure=self._pause_rotation,
                 rtsp_unlocked=result.rtsp_unlocked,
             )
 
@@ -3494,6 +3635,8 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         qr_token = self._qr_token
         session = QrPairingSession(
             token=qr_token,
+            confirmed=dict(self._qr_confirmed),
+            single_pass=bool(self._qr_confirmed),
             name_prefix=self._qr_name_prefix,
             rtsp_password=self._qr_rtsp_password,
             local_detection=True,
@@ -3523,12 +3666,14 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             if self._qr_token:
                 drop_qr_svg(self._qr_token)
             self._qr_image_uri = ""
-            self._qr_rtsp_password = ""
             if self._qr_session is not None:
                 try:
                     await self._qr_session.async_stop()
                 except TimeoutError:
                     return self.async_abort(reason="qr_cleanup_pending")
+                if self._qr_session.candidates:
+                    return await self.async_step_qr_confirm()
+            self._qr_rtsp_password = ""
             return await self.async_step_qr_summary()
         session = self._ensure_qr_session()
         snap = (
@@ -3541,13 +3686,57 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             description_placeholders={
                 "qr_image": self._qr_image_uri,
                 "qr_url": self._qr_fullscreen_url,
-                "added_count": str(snap["added"]),
+                "added_count": str(snap.get("candidates", 0)),
                 "failed_count": str(snap["failed"]),
                 "minutes_left": str(max(1, (int(snap["seconds_remaining"]) + 59) // 60))
                 if snap["seconds_remaining"] > 0
                 else "0",
             },
         )
+
+    async def async_step_qr_confirm(self, user_input=None) -> FlowResult:
+        """Only the authenticated config flow can authorize ownership changes."""
+        assert self._qr_session is not None
+        candidates = self._qr_session.candidates
+        if user_input is not None:
+            chosen = user_input.get("cameras", [])
+            if not isinstance(chosen, list) or not chosen or any(h not in candidates for h in chosen):
+                return self.async_abort(reason="invalid_input")
+            self._qr_confirmed = {h: candidates[h] for h in chosen}
+            async with QR_STARTUP_LOCK:
+                try:
+                    await async_stop_active_qr_sessions()
+                except TimeoutError:
+                    return self.async_abort(reason="qr_cleanup_pending")
+                self._qr_token = secrets.token_urlsafe(32)
+                self._qr_session = None
+                self._ensure_qr_session()
+                self._qr_rtsp_password = ""
+            return await self.async_step_qr_progress()
+
+        options = [
+            selector.SelectOptionDict(value=h, label=format_camera_label(h, uid, fp))
+            for h, (uid, fp) in candidates.items()
+        ]
+        return self.async_show_form(
+            step_id="qr_confirm",
+            data_schema=vol.Schema({
+                vol.Required("cameras", default=[]): selector.SelectSelector(
+                    selector.SelectSelectorConfig(
+                        options=options, multiple=True, mode=selector.SelectSelectorMode.LIST
+                    )
+                ),
+            }),
+        )
+
+    async def async_step_qr_progress(self, user_input=None) -> FlowResult:
+        assert self._qr_session is not None
+        task = self._qr_session.task
+        if task is not None and not task.done():
+            return self.async_show_progress(
+                step_id="qr_progress", progress_action="bulk_adopting", progress_task=task
+            )
+        return self.async_show_progress_done(next_step_id="qr_summary")
 
     async def async_step_qr_summary(
         self, user_input: dict[str, Any] | None = None
@@ -3622,6 +3811,8 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             if self._new_creds.transport_uid
             else (self._ppp_fingerprints.get(self._new_creds.host, "") or "").strip().lower()
         )
+        if self._verified_adoption is not None:
+            ppp_fp = self._verified_adoption.fingerprint
         raw_cred_key = (self._new_creds.p2p_key or "").strip()
         raw_disc_key = (self._ppp_keys.get(self._new_creds.host, "") or "").strip()
         if self._new_creds.transport_uid:
@@ -3639,7 +3830,10 @@ class OkamConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             uid, raise_on_progress=not self._adopted_unbound
         )
         def resolve_entry():
-            return _resolve_camera_entry(self.hass, self._new_creds, ppp_fp)
+            target = _resolve_camera_entry(self.hass, self._new_creds, ppp_fp)
+            if self._adoption_entry is not None and target is not self._adoption_entry:
+                raise ValueError("Selected camera entry changed")
+            return target
 
         try:
             target = resolve_entry()
@@ -3882,6 +4076,12 @@ class OkamOptionsFlow(config_entries.OptionsFlow):
         current_sidebar_panel = bool(
             self._entry.options.get(CONF_SIDEBAR_PANEL, DEFAULT_SIDEBAR_PANEL)
         )
+        # Strict identity checks, matching every other consumer: a legacy
+        # string "false" must not expose or enable cloud wake.
+        is_low_power = self._entry.data.get(CONF_IS_LOW_POWER) is True
+        current_wake_enabled = (
+            self._entry.options.get(CONF_WAKE_ENABLED, DEFAULT_WAKE_ENABLED) is True
+        )
         current_host = str(self._entry.data.get(CONF_HOST, ""))
         default_host = current_host
         uses_https = bool(
@@ -3986,6 +4186,12 @@ class OkamOptionsFlow(config_entries.OptionsFlow):
                     cleaned[CONF_EVENT_STRICT_PEER] = bool(
                         adv.get(CONF_EVENT_STRICT_PEER, current_strict_peer)
                     )
+                if is_low_power:
+                    cleaned[CONF_WAKE_ENABLED] = bool(
+                        adv.get(CONF_WAKE_ENABLED, current_wake_enabled)
+                    )
+                elif CONF_WAKE_ENABLED in self._entry.options:
+                    cleaned[CONF_WAKE_ENABLED] = current_wake_enabled
                 if host_changed:
                     merged = dict(self._entry.data)
                     merged[CONF_HOST] = target_host
@@ -4000,6 +4206,16 @@ class OkamOptionsFlow(config_entries.OptionsFlow):
                     else:
                         self.hass.config_entries.async_update_entry(
                             self._entry, data=merged
+                        )
+                    # The staged recovery record is keyed by the old IP; drop
+                    # it when the persisted credentials already match so the
+                    # old address is not locked into recovery forever.
+                    old_path = recovery.record_path(self.hass, current_host)
+                    if old_path is not None:
+                        await self.hass.async_add_executor_job(
+                            recovery.discard_if_matches, old_path,
+                            owner_password=merged.get(CONF_OWNER_PASSWORD),
+                            login_token=merged.get(CONF_LOGIN_TOKEN),
                         )
                 return self.async_create_entry(title="", data=cleaned)
 
@@ -4017,6 +4233,10 @@ class OkamOptionsFlow(config_entries.OptionsFlow):
                     vol.Coerce(int), vol.Range(min=1024, max=65535)
                 )
             adv_fields[vol.Optional(CONF_EVENT_STRICT_PEER, default=current_strict_peer)] = (
+                bool
+            )
+        if is_low_power:
+            adv_fields[vol.Optional(CONF_WAKE_ENABLED, default=current_wake_enabled)] = (
                 bool
             )
         fields: dict[Any, Any] = {

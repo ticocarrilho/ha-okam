@@ -66,6 +66,10 @@ _MAX_READ_CHUNK_BYTES = 256 * 1024  # well below the ~4 MB telnet write stall
 _WRITE_CHUNK_SIZE = 128  # safe for embedded PTY line buffers
 
 
+class TelnetClosureError(RuntimeError):
+    """Port closure was not confirmed. Never convert this to a successful install."""
+
+
 class PushIniError(RuntimeError):
     """Raised when `/tmp/push.ini` install/read/remove fails."""
 
@@ -206,7 +210,7 @@ def is_telnet_port_open(host: str, port: int = TELNET_PORT, timeout: float = 0.8
     try:
         with socket.create_connection((host, port), timeout=timeout):
             return True
-    except OSError:
+    except ConnectionRefusedError:
         return False
 
 
@@ -427,8 +431,12 @@ class MinimalTelnetClient:
 
     def file_exists(self, path: str) -> bool:
         quoted = shlex.quote(path)
-        out = self._run(f"test -f {quoted} && echo __YES__ || echo __NO__")
-        return b"__YES__" in {line.strip() for line in out.splitlines() if line.strip()}
+        status = self._run(f"test -f {quoted}; echo __STATUS_$?__").strip()
+        if status == b"__STATUS_0__":
+            return True
+        if status == b"__STATUS_1__":
+            return False
+        raise PushIniError(f"failed or ambiguous file check for {path}")
 
     def close(self) -> None:
         if self._sock is not None:
@@ -460,16 +468,16 @@ def run_guarded_telnet_cycle(
 ) -> tuple[object, bool]:
     """Run `fn(tn)` inside a single cmd=2101 enable/disable cycle.
 
-    Always retries `cmd=2101 command=2` in `finally:` and checks TCP port 23
-    refused best-effort. Caller MUST already hold `coordinator._lock`.
-    Returns `(result_of_fn, port23_closed)`.
+    Always attempt disable and check that TCP port 23 refuses connections.
+    Raise TelnetClosureError when closure is uncertain, including on failure.
+    The caller holds the coordinator lock throughout the cycle.
     """
     factory = telnet_factory or _default_telnet_factory
     check_open = port_check or (lambda h, p: is_telnet_port_open(h, p, timeout=0.8))
     host = client.creds.host
     tn: TelnetTransport | None = None
-    client.telnet(session, True)
     try:
+        client.telnet(session, True)
         if connect_delay > 0:
             sleep_fn(connect_delay)
         max_attempts = max(1, connect_retries)
@@ -490,31 +498,36 @@ def run_guarded_telnet_cycle(
                 tn.close()
             except Exception:  # noqa: BLE001
                 pass
-        last_err: Exception | None = None
-        for attempt in range(_TELNET_DISABLE_RETRIES):
+        try:
+            last_err: Exception | None = None
+            for attempt in range(_TELNET_DISABLE_RETRIES):
+                try:
+                    if attempt == 0:
+                        client.telnet(session, False)
+                    elif fresh_session_factory is not None:
+                        with fresh_session_factory() as fresh_session:
+                            client.telnet(fresh_session, False)
+                    elif isinstance(session, OkamSession):
+                        with OkamSession(client.creds, session.config) as fresh_session:
+                            client.telnet(fresh_session, False)
+                    else:
+                        client.telnet(session, False)
+                    last_err = None
+                    break
+                except (OkamError, OSError) as err:
+                    last_err = err
+                    if attempt + 1 < _TELNET_DISABLE_RETRIES:
+                        sleep_fn(_TELNET_RETRY_DELAY_SECONDS)
+            if last_err is not None:
+                _LOGGER.warning("Failed to disable telnet on %s after retries: %s", host, last_err)
+        finally:
             try:
-                if attempt == 0:
-                    client.telnet(session, False)
-                elif fresh_session_factory is not None:
-                    with fresh_session_factory() as fresh_session:
-                        client.telnet(fresh_session, False)
-                elif isinstance(session, OkamSession):
-                    with OkamSession(client.creds, session.config) as fresh_session:
-                        client.telnet(fresh_session, False)
-                else:
-                    client.telnet(session, False)
-                last_err = None
-                break
-            except (OkamError, OSError) as err:
-                last_err = err
-                if attempt + 1 < _TELNET_DISABLE_RETRIES:
-                    sleep_fn(_TELNET_RETRY_DELAY_SECONDS)
-        if last_err is not None:
-            _LOGGER.warning("Failed to disable telnet on %s after retries: %s", host, last_err)
-    port23_closed = not check_open(host, TELNET_PORT)
-    if not port23_closed:
-        _LOGGER.warning("TCP port %d still appears open on %s after telnet disable", TELNET_PORT, host)
-    return result, port23_closed
+                closed = check_open(host, TELNET_PORT) is False
+            except Exception as err:
+                raise TelnetClosureError("Could not verify telnet closure") from err
+            if not closed:
+                raise TelnetClosureError("Telnet may still be open")
+    return result, True
 
 
 def install_push_ini(
@@ -611,7 +624,7 @@ def remove_push_ini(
 
     def _remove_and_check(tn: TelnetTransport) -> bool:
         tn.remove_file(PUSH_INI_PATH)
-        return not tn.file_exists(PUSH_INI_PATH)
+        return tn.file_exists(PUSH_INI_PATH) is False
 
     try:
         absent, closed = run_guarded_telnet_cycle(

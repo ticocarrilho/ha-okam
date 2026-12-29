@@ -172,6 +172,7 @@ def _load_modules():
     )
     ha_exc = types.ModuleType("homeassistant.exceptions")
     ha_exc.HomeAssistantError = Exception
+    ha_exc.ConfigEntryNotReady = Exception
     ha_helpers = types.ModuleType("homeassistant.helpers")
     ha_cv = types.ModuleType("homeassistant.helpers.config_validation")
     ha_cv.make_entity_service_schema = lambda s: s
@@ -379,6 +380,33 @@ class TestQrSessionEngine(unittest.IsolatedAsyncioTestCase):
 
         return _fn
 
+    async def test_watcher_only_stages_existing_and_late_arrivals_without_confirmation(self):
+        hass = _make_fake_hass()
+        session = self.qr_mod.QrPairingSession(token="review", name_prefix="Cam", rtsp_password="pw")
+        old, intended, other = "192.0.2.1", "192.0.2.2", "192.0.2.3"
+        scans = iter(([old], [old, intended, other]))
+
+        async def scan():
+            hosts = next(scans)
+            return hosts, {host: "uid-" + host[-1] for host in hosts}
+
+        async def probe(host, uid):
+            return "unbound", uid
+
+        async def wait(_seconds):
+            if intended in session.candidates:
+                session.request_stop()
+
+        session.sleep_fn = wait
+        writes = MagicMock()
+        await self.qr_mod.async_run_qr_session(
+            session, hass, scan_fn=scan, probe_fn=probe, adopt_fn=writes,
+            configured_identities_fn=self._configured_fn(hass), existing_names_fn=lambda: [],
+        )
+        self.assertEqual(set(session.candidates), {old, intended, other})
+        writes.assert_not_called()
+        self.assertEqual(hass._stored, [])
+
     async def test_watcher_adopts_only_new_unbound_unconfigured_and_ignores_owned(self) -> None:
         clock = _FakeClock()
         hass = _make_fake_hass(
@@ -420,6 +448,7 @@ class TestQrSessionEngine(unittest.IsolatedAsyncioTestCase):
 
         session = self.qr_mod.QrPairingSession(
             token="tok-1",
+            confirmed={'198.51.100.30': ('TUID-NEW-1', ''), '198.51.100.40': ('TUID-NEW-2', '')},
             name_prefix="Cam",
             rtsp_password="secret-rtsp-value",
             monotonic_fn=clock,
@@ -537,6 +566,7 @@ class TestQrSessionEngine(unittest.IsolatedAsyncioTestCase):
 
         session = self.qr_mod.QrPairingSession(
             token="tok-cool",
+            confirmed={'198.51.100.50': ('TUID-RETRY', '')},
             name_prefix="Garage",
             rtsp_password="pw",
             monotonic_fn=clock,
@@ -677,6 +707,7 @@ class TestQrSessionEngine(unittest.IsolatedAsyncioTestCase):
 
         session = self.qr_mod.QrPairingSession(
             token="tok-stop",
+            confirmed={'198.51.100.30': ('', ''), '198.51.100.40': ('', '')},
             name_prefix="Yard",
             rtsp_password="pw",
             monotonic_fn=clock,
@@ -817,6 +848,7 @@ class TestQrViewsAndWizard(unittest.IsolatedAsyncioTestCase):
             set(payload.keys()),
             {
                 "state",
+                "candidates",
                 "added",
                 "rtsp_pending",
                 "already_added",
@@ -1022,6 +1054,7 @@ class TestQrViewsAndWizard(unittest.IsolatedAsyncioTestCase):
             await real_stop()
 
         def start(session, hass, **kwargs):
+            session.confirmed = {"198.51.100.88": ("TUID-OVERLAP", "")}
             registered.append(session.token)
             hass._events.append("register")
             return real_start(session, hass, scan_fn=scan, probe_fn=probe, adopt_fn=adopt,
@@ -1131,6 +1164,7 @@ class TestQrViewsAndWizard(unittest.IsolatedAsyncioTestCase):
 
         session = self.qr_mod.QrPairingSession(
             token="tok-sidebar",
+            confirmed={'198.51.100.41': ('TUID-FAIL', ''), '198.51.100.42': ('TUID-OK-1', ''), '198.51.100.43': ('TUID-OK-2', '')},
             name_prefix="Cam",
             rtsp_password="pw",
             sidebar_panel=True,
@@ -1186,6 +1220,7 @@ class TestQrViewsAndWizard(unittest.IsolatedAsyncioTestCase):
 
         s1 = self.qr_mod.QrPairingSession(
             token="tok-expire-adopt",
+            confirmed={'198.51.100.88': ('TUID-OVERLAP', '')},
             name_prefix="Cam",
             rtsp_password="secret",
             ttl_seconds=10.0,

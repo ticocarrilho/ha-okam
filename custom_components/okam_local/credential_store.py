@@ -7,12 +7,17 @@ import logging
 from homeassistant import config_entries
 
 from .const import (
+    CONF_DETECTION_BASELINE,
     CONF_DEVICE_PASSWORD,
+    CONF_EVENT_TOKEN,
     CONF_HOST,
+    CONF_IS_LOW_POWER,
+    CONF_IS_NO_RTSP,
     CONF_LOGIN_TOKEN,
     CONF_OWNER_PASSWORD,
     CONF_P2P_KEY,
     CONF_PPP_FINGERPRINT,
+    CONF_RESTORE_PENDING,
     CONF_RTSP_PASSWORD,
     CONF_TRANSPORT_UID,
     CONF_USER_ID,
@@ -112,7 +117,16 @@ async def _save_credentials(hass, entry, resolve, title, data, options, attempts
             await fail_closed()
         try:
             changed = manager.async_update_entry(
-                entry, title=title, data=dict(data), options=dict(options)
+                entry, title=title, data={
+                    **{key: entry.data[key] for key in (
+                        CONF_EVENT_TOKEN,
+                        CONF_DETECTION_BASELINE,
+                        CONF_RESTORE_PENDING,
+                        CONF_IS_LOW_POWER,
+                        CONF_IS_NO_RTSP,
+                    ) if key in entry.data},
+                    **data,
+                }, options=dict(options)
             )
         except Exception:
             continue

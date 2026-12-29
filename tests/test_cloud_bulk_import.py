@@ -13,7 +13,7 @@ import time
 import types
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 _ROOT = Path(__file__).resolve().parents[1]
 _INTEGRATION_DIR = _ROOT / "custom_components" / "okam_local"
@@ -2500,6 +2500,85 @@ class TestSafetyFixes(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(flow._new_creds)
         self.assertFalse(any(c[1] == "enable_rtsp_onvif" for c in calls))
 
+    async def test_manual_switch_through_picker_and_direct_probe(self):
+        host, fp = "192.0.2.42", "ab" * 16
+        for mode in ("interactive", "cancel", "conflict"):
+            _, cf = _load_modules()
+            entry = _FakeEntry("original", "Old", {
+                "host": host, "vuid": "camera", "ppp_fingerprint": fp, "owner_password": "old",
+                "event_token": "t" * 32, "detection_baseline": {"motion_armed": 1},
+                "detection_restore_pending": True,
+            }, unique_id="camera")
+            hass, stored, _ = _make_fake_hass(cf, [entry])
+            hass.config_entries.async_reload = AsyncMock()
+            hass.config_entries.async_update_entry = lambda e, **kw: vars(e).update(kw)
+            flow = cf.OkamConfigFlow()
+            flow.hass = hass
+            flow.context = {}
+            with patch.object(cf, "_async_discover_merged_with_details", return_value=(
+                [host], {}, {host: fp}, {}
+            )):
+                await flow.async_step_user()
+            self.assertNotIn(host, flow._ppp_fingerprints)
+            self.assertEqual((await flow.async_step_user({"host": "__manual__"}))["step_id"], "manual")
+            session = MagicMock(ppp_fingerprint=fp if mode != "conflict" else "c" * 32)
+            session.__enter__.return_value = session
+            session.request.return_value = 'result=0;realdeviceid="camera";'
+            with patch.object(cf, "OkamSession", return_value=session):
+                form = await flow.async_step_manual({"host": host})
+            self.assertEqual(form["step_id"], "adopt_unbound")
+            started, release = threading.Event(), threading.Event()
+
+            def rotate(*args):
+                self.assertEqual(args[8].fingerprint, fp)
+                self.assertEqual(args[8].device_ids, ("camera",))
+                started.set()
+                release.wait(2)
+                return cf.okam_adopt.AdoptionResult(cf.Credentials(host, "fresh", "1", vuid="camera"))
+
+            hass.async_add_executor_job = asyncio.to_thread
+            with patch.object(cf.okam_adopt, "adopt", side_effect=rotate) as adopt:
+                task = asyncio.create_task(flow.async_step_adopt_unbound({"name": "Hall"}))
+                if mode == "conflict":
+                    self.assertEqual((await task)["reason"], "camera_identity_conflict")
+                    adopt.assert_not_called()
+                    self.assertEqual(entry.data["owner_password"], "old")
+                    continue
+                self.assertTrue(await asyncio.to_thread(started.wait, 1))
+                if mode == "cancel":
+                    task.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await task
+                release.set()
+                if mode == "interactive":
+                    self.assertEqual((await task)["reason"], "reconfigured")
+                await asyncio.gather(*cf._IN_FLIGHT_ADOPTIONS)
+            self.assertEqual(stored, [entry])
+            self.assertEqual(entry.data["owner_password"], "fresh")
+            self.assertEqual(entry.data["ppp_fingerprint"], fp)
+            self.assertEqual(entry.data["event_token"], "t" * 32)
+            self.assertTrue(entry.data["detection_restore_pending"])
+            self.assertEqual(entry.data["detection_baseline"], {"motion_armed": 1})
+
+    async def test_manual_id_must_match_live_camera_before_entry_lookup(self):
+        _, cf = _load_modules()
+        entries = [_FakeEntry(k, k, {"host": host, "vuid": k}, unique_id=k)
+                   for k, host in (("A", "192.0.2.1"), ("B", "192.0.2.2"))]
+        flow = cf.OkamConfigFlow()
+        flow.hass, _, _ = _make_fake_hass(cf, entries)
+        flow._selected_host = "192.0.2.2"
+        flow.async_set_unique_id = AsyncMock()
+        for response, error in (('result=0;deviceid="B";', "identity_mismatch"),
+                                ("result=0;", "identity_unavailable")):
+            with patch.object(cf, "OkamSession") as session:
+                session.return_value.__enter__.return_value.request.return_value = response
+                result = await flow.async_step_have_creds({
+                    "name": "Hall", "user_id": "1", "owner_password": "example", "vuid": "A",
+                })
+            self.assertEqual(result["errors"]["base"], error)
+            flow.async_set_unique_id.assert_not_called()
+            self.assertIsNone(flow._new_creds)
+
     async def test_interactive_identity_and_reactivation(self):
         from okam.session import Credentials
 
@@ -2638,6 +2717,10 @@ class TestSafetyFixes(unittest.IsolatedAsyncioTestCase):
             if outcome == "disabled":
                 created[0].disabled_by = "user"
 
+        # A competing entry appears after preflight, during the rotation.
+        concurrent = list(created)
+        created.clear()
+
         async def enable(entry_id, disabled_by):
             if disabled_by:
                 events.append("disable")
@@ -2713,8 +2796,8 @@ class TestSafetyFixes(unittest.IsolatedAsyncioTestCase):
                     {"name": "Driveway", "rtsp_password": "rtsp-44"}
                 )
             )
-            while not rotated_event.is_set():
-                await asyncio.sleep(0.005)
+            self.assertTrue(await asyncio.to_thread(rotated_event.wait, 2))
+            created.extend(concurrent)
             if outcome == "finish_error":
                 with patch.object(flow, "async_step_finish", side_effect=RuntimeError("finish")):
                     release_event.set()
@@ -2790,7 +2873,10 @@ class TestSafetyFixes(unittest.IsolatedAsyncioTestCase):
         flow = cf_mod.OkamConfigFlow()
         flow.hass = hass
         flow.context = {}
-        flow._selected_host = "198.51.100.45"
+        flow._selected_host = flow._manual_host = "198.51.100.45"
+        flow._observations[flow._selected_host] = cf_mod.okam_adopt.AdoptionIdentity(
+            flow._selected_host, device_ids=("VUID-45",)
+        )
 
         rotated_event = threading.Event()
         release_event = threading.Event()
@@ -2819,8 +2905,7 @@ class TestSafetyFixes(unittest.IsolatedAsyncioTestCase):
                     {"name": "Gate 45", "rtsp_password": "rtsp-45"}
                 )
             )
-            while not rotated_event.is_set():
-                await asyncio.sleep(0.005)
+            self.assertTrue(await asyncio.to_thread(rotated_event.wait, 2))
             task.cancel()
             with self.assertRaises(asyncio.CancelledError):
                 await task

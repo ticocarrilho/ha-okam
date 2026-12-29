@@ -57,6 +57,7 @@ def _load_init_module(panel_custom_mod=None, *, include_static_path_config: bool
 
     ha_exc = types.ModuleType("homeassistant.exceptions")
     ha_exc.HomeAssistantError = Exception
+    ha_exc.ConfigEntryNotReady = Exception
 
     ha_helpers = types.ModuleType("homeassistant.helpers")
     ha_cv = types.ModuleType("homeassistant.helpers.config_validation")
@@ -818,6 +819,7 @@ assert.strictEqual(
   JSON.stringify({ domain: "light", service: "turn_on", data: { entity_id: "light.cam_a_spotlight", brightness: 128 } })
 );
 
+(async () => {
 // PTZ hold starts ptz_move and window pointerup sends ptz_stop
 calls.length = 0;
 const ptzUpBtn = panel.shadowRoot.querySelectorAll("button.ctrl-btn").find((b) => textContentOf(b) === "Up");
@@ -827,13 +829,26 @@ for (const fn of ptzUpBtn.listeners.pointerdown || []) {
 }
 assert.strictEqual(
   JSON.stringify(calls[0]),
-  JSON.stringify({ domain: "okam_local", service: "ptz_move", data: { entity_id: camA, direction: "up" } })
+  JSON.stringify({ domain: "okam_local", service: "ptz_move", data: { entity_id: camA, direction: "up", panel_hold: true } })
 );
 for (const fn of windowListeners.pointerup || []) fn();
 assert.strictEqual(
   JSON.stringify(calls[1]),
   JSON.stringify({ domain: "okam_local", service: "ptz_stop", data: { entity_id: camA, direction: "up" } })
 );
+
+await new Promise(setImmediate);
+assert.strictEqual(panel._activePtz, null);
+panel._activePtz = { entityId: camA, direction: "up" };
+panel._hass.callService = () => Promise.reject(new Error("disconnected"));
+await panel._stopActivePtz();
+assert.strictEqual(panel._activePtz.direction, "up");
+assert.ok(textContentOf(panel._stopWarning).includes("Retry Stop"));
+panel._hass.callService = callService;
+panel._stopWarning.remove = () => {};
+await panel._stopActivePtz();
+assert.strictEqual(panel._activePtz, null);
+assert.strictEqual(panel._stopWarning, null);
 
 // entity_picture disappearing triggers full _render() to remove preview img
 renderCalls = 0;
@@ -1015,6 +1030,7 @@ assert.notStrictEqual(fbSrc1[1], fbSrc0[1], "fallback refreshes camB");
 const panelObserver = panel._previewObserver;
 panel.disconnectedCallback();
 assert.strictEqual(panelObserver.disconnected, true, "observer disconnected on unmount");
+})().catch(err => { console.error(err); process.exitCode = 1; });
 """
         proc = subprocess.run(
             ["node", "-e", script, str(js_path)],

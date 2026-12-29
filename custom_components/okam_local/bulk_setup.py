@@ -152,6 +152,7 @@ class BulkCameraPayload:
     sidebar_panel: bool = False
     rtsp_unlocked: bool = True
     ppp_fingerprint: str = ""
+    on_save_failure: Callable[[], None] | None = None
 
     @property
     def unique_id(self) -> str:
@@ -463,6 +464,8 @@ async def async_run_bulk_engine(
         res = await async_create_bulk_entry(
             hass, prepared, flow_init_fn=flow_init_fn
         )
+        if prepared.on_save_failure and res.status not in (STATUS_ADDED, STATUS_ADDED_RTSP_PENDING):
+            prepared.on_save_failure()
         return _record(res)
 
     if max_concurrency <= 1:

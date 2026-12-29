@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 from homeassistant.components.diagnostics import async_redact_data
@@ -25,6 +26,16 @@ from .const import (
 from .coordinator import OkamCoordinator
 
 _REDACTED = "**REDACTED**"
+
+_WAKE_DIAGNOSTICS_KEYS = (
+    "attempts",
+    "success",
+    "lan_confirmed",
+    "timeout",
+    "refused",
+    "failures",
+    "last_cloud_state",
+)
 
 TO_REDACT: set[str] = {
     # Config entry secrets & identifiers
@@ -82,6 +93,18 @@ TO_REDACT: set[str] = {
     "stream_source",
     "stream_url",
     "timingPlanInfo",
+    # Wake client signing credentials, device identifier, and node address
+    "AccessKey",
+    "secretKey",
+    "access_key",
+    "secret_key",
+    "wake_access_key",
+    "wake_secret_key",
+    "did",
+    "wake_did",
+    "node_ip",
+    "wake_node_ip",
+    "signature",
 }
 
 _LOWER_REDACT_KEYS: frozenset[str] = frozenset(k.lower() for k in TO_REDACT)
@@ -162,6 +185,14 @@ async def async_get_config_entry_diagnostics(
         "snapshot_cache": (
             _redact_mapping(coordinator.snapshot_cache.stats.as_dict())
             if getattr(coordinator, "snapshot_cache", None) is not None
+            else {"status": "disabled"}
+        ),
+        "wake": (
+            {
+                key: coordinator.wake_stats.get(key)
+                for key in _WAKE_DIAGNOSTICS_KEYS
+            }
+            if isinstance(getattr(coordinator, "wake_stats", None), Mapping)
             else {"status": "disabled"}
         ),
         "status": _redact_mapping(dict(data.status)),

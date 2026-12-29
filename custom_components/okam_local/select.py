@@ -11,7 +11,7 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.restore_state import RestoreEntity
 
-from .const import CONF_LOCAL_DETECTION, DEFAULT_LOCAL_DETECTION
+from .const import CONF_LOCAL_DETECTION, CONF_RESTORE_PENDING, DEFAULT_LOCAL_DETECTION
 from .coordinator import OkamCoordinator
 from .entity import OkamEntity
 
@@ -319,7 +319,14 @@ class OkamMotionAlertsSelect(OkamEntity, SelectEntity):
         super().__init__(coordinator, entry_id, "motion_alerts")
 
     @property
-    def current_option(self) -> str:
+    def current_option(self) -> str | None:
+        if self.coordinator.config_entry.data.get(CONF_RESTORE_PENDING):
+            return None
+        mgr = self.coordinator.detection_manager
+        if getattr(getattr(mgr, "state", None), "status", None) in (
+            "degraded", "error_telnet", "error_empty_push_server", "restore_pending"
+        ):
+            return None
         enabled = bool(
             self.coordinator.config_entry.options.get(
                 CONF_LOCAL_DETECTION, DEFAULT_LOCAL_DETECTION
@@ -331,9 +338,6 @@ class OkamMotionAlertsSelect(OkamEntity, SelectEntity):
         if option not in self._attr_options:
             raise HomeAssistantError(f"Unsupported motion alerts option: {option}")
         enable = option == MOTION_ALERTS_HA
-        await self.coordinator.async_update_options_without_reload(
-            {CONF_LOCAL_DETECTION: enable}
-        )
         pending = getattr(self.coordinator, "detection_start_task", None)
         if hasattr(self.coordinator, "detection_start_task"):
             self.coordinator.detection_start_task = None
@@ -345,10 +349,15 @@ class OkamMotionAlertsSelect(OkamEntity, SelectEntity):
                 pass
         mgr = self.coordinator.detection_manager
         if mgr is not None:
+            if not enable or self.coordinator.config_entry.data.get(CONF_RESTORE_PENDING):
+                if await mgr.async_uninstall() is False:
+                    self.async_write_ha_state()
+                    raise HomeAssistantError("Phone alerts unconfirmed. Check the camera and retry.")
             if enable:
                 await mgr.async_start()
-            else:
-                await mgr.async_uninstall()
+        await self.coordinator.async_update_options_without_reload(
+            {CONF_LOCAL_DETECTION: enable}
+        )
         if hasattr(self.coordinator, "async_update_listeners"):
             self.coordinator.async_update_listeners()
         self.async_write_ha_state()

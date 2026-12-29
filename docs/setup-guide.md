@@ -1,5 +1,7 @@
 # Setup guide
 
+**Upgrade requirement** — This release requires Home Assistant Core **2026.2.3** or later. Upgrade Core before installing or updating O-KAM Local. If you need to stay on an earlier Core version, keep your existing integration version.
+
 This guide explains every setup path in **O-KAM Local**, what each mode gives you, and what happens under the hood. No Wireshark, no SSH/telnet, and no manual tokens required.
 
 ---
@@ -25,7 +27,7 @@ You can run your camera **100% locally** (no O-KAM app) or **keep the O-KAM app 
 
 Text overlay works in no-login mode too. Person sensitivity (`Level 0` - `Level 3`, experimental, owner mode) adjusts how readily built-in person detection triggers; try the levels live to see which works best in your scene. Clock date format remembers the last choice made in Home Assistant (the camera does not report its current date format, so changes made in the O-KAM app will not update HA). Save a preset first (**Save preset 1-5**, hidden by default under **Configuration** on the device page) before picking it as **Default preset** (under **Configuration**) so the camera has a stored position to return to after sitting idle (fixed built-in delay).
 
-> **Cameras without local RTSP (experimental):** some models do not run a local RTSP or ONVIF server. On supported classic-transport models, Home Assistant creates a camera entity with cached dashboard stills and experimental live view **while the camera is awake** (requires `ffmpeg` on the Home Assistant host; no camera wake). See [Cameras without local RTSP (experimental)](#cameras-without-local-rtsp-experimental) below.
+> **Cameras without local RTSP (experimental):** some models do not run a local RTSP or ONVIF server. On supported classic-transport models, Home Assistant creates a camera entity with cached dashboard stills and experimental live view (requires `ffmpeg` on the Home Assistant host; sleeping battery cameras stay visible and can optionally wake when you tap live view or press **Wake camera**). See [Cameras without local RTSP (experimental)](#cameras-without-local-rtsp-experimental) below.
 
 ---
 
@@ -62,7 +64,7 @@ Copy `custom_components/okam_local` into your Home Assistant `<config>/custom_co
 
 ### Path A: Not on WiFi yet (fresh or factory-reset) - 100% cloud-free
 
-> **Experimental:** Multi-camera QR pairing sessions are experimental and have not yet been live-verified on a real multi-camera Home Assistant setup.
+> **Experimental:** Multi-camera QR pairing sessions are experimental; keep QR setup handy if a camera needs attention during setup.
 
 No O-KAM app or vendor account is ever needed. The same **30-minute pairing session** works for 1 camera or an assembly line of many:
 
@@ -75,11 +77,11 @@ No O-KAM app or vendor account is ever needed. The same **30-minute pairing sess
    - **RTSP stream password**: prefilled from your current session default (or `888888`).
    - **Show O-KAM cameras sidebar panel**: off by default; when checked, enables the sidebar panel on the **first added camera** in the session (turn it off later under **Configure** and restart Home Assistant).
 5. Turn screen brightness up and hold the QR code **15-25 cm** in front of each camera lens:
-   - Wait for the chime and *"Wireless connected"*, then move to the next camera. Home Assistant watches your LAN in the background, skips cameras already configured or paired to an app, and adopts and saves each new unbound camera one by one (with motion alerts routed to **Home Assistant** by default, changeable anytime on each camera's device page).
-   - If you are not watching the live link below, wait **~15-20 seconds** after the last camera says *"Wireless connected"* before tapping **Submit** so Home Assistant finishes adding it.
-   - **Second screen or printout:** open the full-screen QR link shown below the QR on a tablet/laptop/second browser tab to see the live count, countdown timer, per-camera status list, **Stop session** button, and optional screen wake-lock + added/error chimes (browsers may require tapping **Enable sound alerts** first; if audio or wake-lock is unavailable, setup still works silently). **Warning:** the QR code encodes your WiFi password in plain text — if you print it, **shred the printout** when you are done.
-6. When finished, tap **Stop session** on the QR page or **Submit** in Home Assistant. Stopping invalidates the QR code link immediately (while keeping final status visible briefly on an open second screen), and any camera currently being saved completes before the session closes. Closing the Home Assistant dialog without tapping **Submit** leaves the background session running so a second screen can keep pairing — tap **Stop session** on the QR page when done, start a new QR session (which automatically stops the previous one), or let it **auto-stop after 30 minutes**.
-7. Review the summary (added, live video pending, already in Home Assistant, failed; per-camera lines list failures and live-video-pending items first) and tap **Submit** to close the wizard.
+   - Wait for *Wireless connected*, then move to the next camera. Allow **15–20 seconds** after the last chime for discovery.
+   - The full-screen link shows a countdown and a count of cameras ready for review. Optional sound alerts announce discoveries. The QR code contains your WiFi password. Shred any printout when done.
+6. Tap **Submit** in Home Assistant to stop discovery and review the list. **Stop session** on the second screen ends discovery and invalidates the link. Return to Home Assistant and tap **Submit** to review. Closing the wizard without confirming leaves discovery running for up to 30 minutes and changes no camera ownership.
+7. **Select only cameras you own.** The list can include wired cameras and other devices that were already on the network. Check each address against your router. If unsure, cancel setup. Tap **Submit** to change the selected cameras' passwords and give Home Assistant control. Motion alerts go to Home Assistant by default.
+8. Review the summary and tap **Submit** to close the wizard.
    - If **0 cameras** joined: confirm you used **2.4 GHz** WiFi, confirm the camera is in pairing mode (hold the physical reset button if it was paired before), or choose **Add integration -> O-KAM Local -> Enter IP address or scan subnet** (useful on Docker/VLANs or when re-adding a reset camera).
    - If a camera shows **added (live video pending)**: open its device page, enable **Enable RTSP / ONVIF** under **Diagnostic**, and press it.
 
@@ -95,7 +97,7 @@ No WiFi, no QR code, and no O-KAM app needed.
 
 ### Bulk local adoption (multiple unbound cameras)
 
-> **Experimental:** Bulk local adoption is experimental and has not yet been live-verified on a real multi-camera Home Assistant setup. For cameras not on WiFi yet, use the experimental [Path A QR pairing session](#path-a-not-on-wifi-yet-fresh-or-factory-reset---100-cloud-free).
+> **Experimental:** Bulk local adoption is experimental. For cameras not on WiFi yet, use the experimental [Path A QR pairing session](#path-a-not-on-wifi-yet-fresh-or-factory-reset---100-cloud-free).
 
 Use this when you have two or more factory-fresh or app-deleted (unbound) cameras already on your network (for example via Ethernet or after WiFi setup):
 
@@ -148,7 +150,7 @@ No O-KAM login required; gives live video (all lenses), ONVIF pan/tilt, and CPU/
 
 ### Import many cameras from your O-KAM account
 
-> **Experimental:** Bulk import from an O-KAM account is experimental and has not yet been live-verified on a real multi-camera Home Assistant setup.
+> **Experimental:** Bulk import from an O-KAM account is experimental.
 
 Use this when you have several cameras already paired to the O-KAM app and want to add them all with **one 1-time login** while keeping the app working:
 
@@ -196,14 +198,20 @@ When you enter a camera name (and optionally a custom RTSP password, which defau
 
 1. **Connects with the factory default** (`888888`).
 2. **Generates private local secrets** right inside Home Assistant: a random owner password, a random 64-byte login token, and a random numeric account ID (never sent to any cloud).
-3. **Binds the camera to Home Assistant** and rotates the camera's owner password away from `888888` so nothing else on your LAN can take it over.
+3. **Stores a private recovery copy** tied to the camera identity, then **binds the camera to Home Assistant** and rotates the camera's owner password away from `888888` so nothing else on your LAN can take it over.
 4. **Verifies the new credentials** and reads the camera's unique device ID.
 5. **Unlocks local RTSP** (port `10554` for the main lens, plus `10555+` on multi-lens models) and **ONVIF** (`10080`) immediately, with no reboot required, on models that support them (no-RTSP models skip this step).
 6. **Saves the credentials immediately** in Home Assistant's config entry storage, creates all entities, and routes motion alerts to **Home Assistant** by default (changeable anytime on the camera's device page).
 
 ---
 
+### Recover an interrupted setup
+
+If setup loses contact or cannot save the camera entry, fix any storage problem and choose **Add integration → O-KAM Local → Enter IP address or scan subnet**. Enter the same address and confirm **Recover camera setup**. Home Assistant verifies the camera and retries the save without another password change. If verification fails, keep the recovery data and check the camera address. Protect your Home Assistant configuration and backups, which contain local credentials. The recovery copy is removed after a later Home Assistant restart loads matching credentials and successfully connects.
+
 ## Switching modes later
+
+When you enter existing local credentials, the camera must report its identity. If you enter a device ID, it must match one of the IDs the camera reports.
 
 - **From Keep O-KAM App to Full Local**: go to **Settings -> Devices & services -> Add integration -> O-KAM Local**, choose **Enter IP address or scan subnet** (already-configured cameras are hidden from the picker), enter the camera's IP address, choose **Fully local (removes app)**, tap **Delete Device** in the O-KAM app, and finish **Set up this camera**. Home Assistant updates the existing entry in place and unlocks all full-local entities.
 - **From Full Local back to the O-KAM App**: enable and press **Factory reset (keeps WiFi)** in the device's **Diagnostic** card (disabled by default) or hold the physical reset button, then pair the camera in the O-KAM app. To keep it in HA too, either delete the old HA entry first and re-add normally, or go to **Add integration -> O-KAM Local**, choose **Enter IP address or scan subnet**, enter the camera's IP address, and pick **Keep app + all controls (1-time login)** or **Keep app + video & PTZ (no login)** to update the existing entry in place.
@@ -245,7 +253,7 @@ WiFi cameras set up in **Full Local** or **Keep app + all controls** mode can sw
 2. Tap **Change WiFi network** and pick a **2.4 GHz** network (or enter a hidden network manually).
 3. If the new network is on a different router or subnet, turn on **New WiFi is on a different subnet**, tap **Submit** to reveal the field, and enter its `/24` subnet, wildcard, or an IP address on that subnet (for example `192.168.20.0/24`, `192.168.20.*`, or `192.168.20.50`) before continuing.
 4. Enter the WiFi password (skipped automatically for open networks), then confirm that Home Assistant can reach the new network.
-5. Home Assistant sends the change once and waits up to 90 seconds to find and verify the camera again (checking the old IP, LAN broadcast discovery, your primary `/24` subnet, and any target subnet you entered).
+5. Home Assistant sends the change once per confirmation. Even if the reply is lost, it waits up to 90 seconds to find and verify the camera again (checking the old IP, LAN broadcast discovery, your primary `/24` subnet, and any target subnet you entered).
 
 Keep in mind:
 
@@ -265,6 +273,8 @@ The **O-KAM cameras** sidebar panel is optional and off by default. To enable it
 1. Open any camera under **Settings -> Devices & services -> O-KAM Local** and tap **Configure** (on online WiFi cameras in Full Local or Keep app + all controls mode, choose **Camera settings**), **or** check **Show O-KAM cameras sidebar panel** during [Path A (QR setup)](#path-a-not-on-wifi-yet-fresh-or-factory-reset---100-cloud-free), [Bulk local adoption](#bulk-local-adoption-multiple-unbound-cameras), or [Import many cameras from your O-KAM account](#import-many-cameras-from-your-o-kam-account) (which enables it on the first added camera in that batch or session).
 2. Turn on **Show O-KAM cameras sidebar panel** and tap **Submit**.
 3. Enabling reloads the camera entry and adds **O-KAM cameras** to the sidebar (it also loads automatically on Home Assistant startup while enabled on any camera).
+
+Each directional hold in the panel requests a stop after five seconds, even if the browser disconnects. Release and press again to continue. If stopping fails, check the camera and use **Retry Stop**. Home Assistant blocks further movement until a stop succeeds. In no-login mode, use directional buttons for short moves. The single-step service option requires owner controls.
 
 The panel groups each camera's controls into **Image**, **Night and light**, **Motion**, **PTZ**, and a collapsed **Details** section (omitting anything your camera model or setup mode does not expose). When the camera exposes an image, the top of each camera section shows a **still image preview** (not a live video stream) that loads only as you scroll near it and refreshes only visible cameras on staggered intervals that lengthen automatically for larger fleets (10 s for up to 10 cameras, 20 s for 11-19, 30 s for 20+) while the browser tab is visible. Updates to sensors inside a collapsed **Details** section are skipped until you expand **Details**, camera picture/token-only updates patch the preview in place, and other control state changes update only the affected camera's section in place while keeping each camera's card, preview image, and **Details** state intact—preventing collateral preview re-fetches on other cameras while the changed camera itself still updates (the panel only rebuilds on structural changes such as adding, removing, or reordering cameras, or changing status notices). Above the preview, each camera includes an identify bar:
 
@@ -289,11 +299,24 @@ To keep new setups clean, **Save preset 1-5**, **Anti-flicker**, **Clock time fo
 
 Some O-KAM / VStarCam-family models do not expose local RTSP or ONVIF servers. When Home Assistant detects a no-RTSP camera on the classic `PPPP` transport, it creates a single camera entity instead of RTSP streams:
 
-- **Experimental live view while awake:** when `ffmpeg` is available on the Home Assistant host, opening the camera stream starts an on-demand local loopback stream on the Home Assistant host **while the camera is awake** (protected by a local stream address that stays the same while the camera entity is loaded in Home Assistant and stops working when the camera is removed or Home Assistant restarts; no background streaming for dashboard stills, and no stream opens until you view it). After you close live view, Home Assistant's stream worker can hold the local stream connection open for roughly **5 minutes** before disconnecting (after which the proxy closes the camera stream on idle), so the camera stays awake for a few minutes after you stop watching. Leave Home Assistant's **Preload stream** option turned off on battery cameras so Home Assistant does not keep the stream open continuously.
+- **Experimental live view:** when `ffmpeg` is available on the Home Assistant host, opening the camera stream starts an on-demand local loopback stream on the Home Assistant host **while the camera is awake (or after waking it when optional cloud wake is enabled below)** (protected by a local stream address that stays the same while the camera entity is loaded in Home Assistant and stops working when the camera is removed or Home Assistant restarts; no background streaming for dashboard stills, and no stream opens until you view it). After you close live view, Home Assistant's stream worker can hold the local stream connection open for roughly **5 minutes** before disconnecting (after which the proxy closes the camera stream on idle), so the camera stays awake for a few minutes after you stop watching. Leave Home Assistant's **Preload stream** option turned off on battery cameras so Home Assistant does not keep the stream open continuously.
 - **Cached on-demand stills:** dashboard cards reuse a cached still for **10 seconds** (coalescing concurrent refreshes into a single grab, or reusing the active stream while live view is open) to avoid repeatedly opening sessions against the camera, within a shared **96 MiB** process-wide snapshot cache cap across cameras (oversize frames are delivered directly without being cached). Failed grabs are never cached; instead, Home Assistant serves the last good still for up to **5 minutes** on transient errors without waking the camera (or returns no image if none is cached).
-- **No wake or battery management:** Home Assistant does not wake sleeping cameras, and full battery-camera operation is not supported. Entities become **unavailable** whenever the camera goes to sleep.
+- **No wake on passive stills:** Home Assistant never wakes sleeping cameras from dashboard refreshes or passive stills. Battery cameras stay visible while sleeping (showing the last cached still or a sleeping placeholder) until awake, or until you opt in to cloud wake below (manual button or tapping live view).
 - **Host `ffmpeg` requirement:** live view and JPEG snapshot conversion require `ffmpeg` on the Home Assistant host (included in standard Home Assistant OS and Container installations). If `ffmpeg` is missing, live view is disabled and snapshots degrade cleanly (no image is returned, without failing the integration).
 - **Newer `HLP2P` models without RTSP:** snapshots and live view are currently unavailable on `HLP2P` no-RTSP cameras; the camera entity stays **unavailable** with no stream until that transport is supported.
+
+While live view is open on a classic-transport no-RTSP camera, Home Assistant reduces background polling and serves snapshot requests from the active stream to avoid extra connections to the camera. If multiple viewers or the phone app cause a stall, closing and reopening live view recovers cleanly. If a battery camera falls asleep mid-view and cloud wake is enabled, Home Assistant automatically attempts one re-wake per live-view session (with a cooldown between attempts) and closes the ended stream cleanly so playback reconnects rather than looping retries.
+
+### Optional: Cloud wake for battery cameras (experimental)
+
+Battery cameras stay visible in Home Assistant while sleeping (showing the last cached still or a sleeping placeholder). Passive dashboard refreshes and still snapshots **never** wake the camera:
+
+- **How to enable:** open the camera's **Configure -> Camera settings -> Advanced** settings (or **Configure -> Advanced** when no camera-settings menu is shown) and turn on **Allow cloud wake (battery cameras)** (off by default). The option and the **Wake camera** button appear after the camera has been recognized as a battery/low-power model on an awake connection. Cloud wake is only supported on classic `PPPP` battery cameras, not on newer `HLP2P` models.
+- **Waking from live view or the button:** once enabled, tapping live view on a sleeping camera requests a wake, waits for the camera to answer on your local network, and then opens the stream. You can also press **Wake camera** on the device page to wake it manually; both share the same request so simultaneous taps do not send duplicate wakes. Cameras reported as powered off, offline, or in low-battery shutdown are never sent a wake request and show as **unavailable** (like offline mains cameras); **Wake camera** stays pressable so you can retry after charging. Tapping live view on a sleeping camera with cloud wake off returns an error without opening a stream.
+- **Startup time and timeout:** a cold wake typically takes roughly **5-20 seconds** before the first video frame appears. If the camera does not respond in time, live view returns an error without opening a stream (you can tap again to retry).
+- **Stills never wake:** dashboard cards and passive snapshot requests never wake sleeping cameras, even when cloud wake is enabled.
+- **Battery impact:** each wake drains battery, and Home Assistant's stream worker holds a live stream connection open for roughly **5 minutes** after you close live view. Keep **Preload stream** off and avoid `camera_view: live` on dashboard cards for battery cameras.
+- **Firewall / egress requirements:** when enabled, Home Assistant needs outbound TCP `32320` (and fallback TCP `12320` attempts) access to `liteos-master*.eye4.cn` and the assigned wake node, plus outbound TCP to the dynamic TCP port returned for the assigned wake node, and a one-time HTTPS `443` download of the vendor SDK archive (~42 MB) from `doraemon-hongkong.camera666.com` to fetch signing keys. If you block internet egress, leave cloud wake disabled.
 
 ## Optional: Local motion detection (experimental)
 
@@ -308,5 +331,5 @@ In **Full Local** mode, the camera does not need internet access, though its fir
 ## Next steps
 
 - **Frigate / NVR**: see the [RTSP & Frigate guide](rtsp-frigate.md).
-- **Sub-second WebRTC live view**: see the [go2rtc guide](go2rtc.md) (built-in HA stream works out of the box; external `go2rtc` is opt-in under **Configure -> Advanced**).
+- **Sub-second WebRTC live view**: see the [go2rtc guide](go2rtc.md) (built-in HA stream works out of the box; external `go2rtc` is opt-in under **Configure -> Camera settings -> Advanced** (or **Configure -> Advanced** when no menu is shown)).
 - **Troubleshooting & bug reports**: see the [Debug logging guide](debug-logging.md). If streams do not load on an older setup, enable and press **Enable RTSP / ONVIF** in the device's **Diagnostic** card (disabled by default).

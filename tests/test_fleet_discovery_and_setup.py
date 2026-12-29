@@ -67,6 +67,7 @@ def _load_init_mod():
     ha_core.ServiceCall = object
     ha_exc = types.ModuleType("homeassistant.exceptions")
     ha_exc.HomeAssistantError = Exception
+    ha_exc.ConfigEntryNotReady = Exception
     ha_helpers = types.ModuleType("homeassistant.helpers")
     ha_cv = types.ModuleType("homeassistant.helpers.config_validation")
     ha_cv.make_entity_service_schema = lambda s: s
@@ -323,6 +324,7 @@ def _load_coordinator_mod():
     ha_core.HomeAssistant = object
     ha_exc = types.ModuleType("homeassistant.exceptions")
     ha_exc.HomeAssistantError = Exception
+    ha_exc.ConfigEntryNotReady = Exception
     ha_helpers = types.ModuleType("homeassistant.helpers")
     ha_event = types.ModuleType("homeassistant.helpers.event")
     ha_event.async_call_later = MagicMock()
@@ -945,7 +947,10 @@ class TestConfigFlowPhase1(unittest.IsolatedAsyncioTestCase):
             unique_id="VUID-40",
         )
         cf_mod2, flow_reconf = self._make_flow(entries=[existing_coexist])
-        flow_reconf._selected_host = "198.51.100.40"
+        flow_reconf._selected_host = flow_reconf._manual_host = "198.51.100.40"
+        flow_reconf._observations[flow_reconf._selected_host] = cf_mod.okam_adopt.AdoptionIdentity(
+            flow_reconf._selected_host, device_ids=("VUID-40",)
+        )
         with patch.object(
             cf_mod2.okam_adopt,
             "adopt",
@@ -966,7 +971,10 @@ class TestConfigFlowPhase1(unittest.IsolatedAsyncioTestCase):
             unique_id="VUID-40",
         )
         cf_mod3, flow_off = self._make_flow(entries=[existing_off])
-        flow_off._selected_host = "198.51.100.40"
+        flow_off._selected_host = flow_off._manual_host = "198.51.100.40"
+        flow_off._observations[flow_off._selected_host] = cf_mod.okam_adopt.AdoptionIdentity(
+            flow_off._selected_host, device_ids=("VUID-40",)
+        )
         with patch.object(
             cf_mod3.okam_adopt,
             "adopt",

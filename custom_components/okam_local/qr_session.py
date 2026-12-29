@@ -95,6 +95,9 @@ class QrPairingSession:
     expires_at: float = field(init=False)
     state: str = STATE_RUNNING
     results: list[BulkCameraResult] = field(default_factory=list)
+    candidates: dict[str, tuple[str, str]] = field(default_factory=dict)
+    confirmed: dict[str, tuple[str, str]] = field(default_factory=dict)
+    single_pass: bool = False
     seen_identities: set[str] = field(default_factory=set)
     failed_cooldowns: dict[str, float] = field(default_factory=dict)
     stop_event: asyncio.Event = field(default_factory=asyncio.Event)
@@ -214,6 +217,7 @@ class QrPairingSession:
         summary = summarize_bulk_results(self.results)
         return {
             "state": self.state,
+            "candidates": len(self.candidates),
             "added": summary.total_added,
             "rtsp_pending": summary.rtsp_pending,
             "already_added": summary.already_added,
@@ -385,7 +389,7 @@ async def async_run_qr_session(
     configured_host_fps_fn: ConfiguredHostFpsFn | None = None,
     backfill_fn: BackfillFn | None = None,
 ) -> None:
-    """Watch the LAN until stopped or expired and adopt new unbound cameras one by one.
+    """Stage ready cameras for review. Only explicitly confirmed identities may be adopted.
 
     - Scans both PPPP and HLP2P via `scan_fn`.
     - Filters configured entries and already-seen/owned/adopted identities.
@@ -506,6 +510,11 @@ async def async_run_qr_session(
                     continue
                 if state != "unbound":
                     _set_cooldown(session, host, effective_ident, now)
+                    continue
+
+                if session.confirmed.get(host) != (effective_tuid, effective_fp):
+                    session.candidates[host] = (effective_tuid, effective_fp)
+                    _mark_seen(session, host, effective_tuid, ppp_fingerprint=effective_fp)
                     continue
 
                 if adopted_any and session.stagger_seconds > 0:
@@ -630,7 +639,7 @@ async def async_run_qr_session(
                     # Handled inside async_run_bulk_engine; kept as defensive guard.
                     _set_cooldown(session, host, effective_ident, session.monotonic_fn())
 
-            if session.stop_event.is_set() or session.state == STATE_EXPIRED:
+            if session.single_pass or session.stop_event.is_set() or session.state == STATE_EXPIRED:
                 break
             remaining = max(0.0, session.expires_at - session.monotonic_fn())
             if remaining <= 0:

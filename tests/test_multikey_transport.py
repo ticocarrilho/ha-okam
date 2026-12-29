@@ -284,6 +284,76 @@ class TestMultiKeyDiscovery(unittest.TestCase):
 
 
 class TestSessionFallbackAndReadiness(unittest.TestCase):
+    def test_pppp_pins_resolved_target_through_drain_and_control(self):
+        cipher = P2PCipher()
+        peer = ("192.0.2.50", 40234)
+        stray = ("192.0.2.51", 40234)
+        wrong_port = (peer[0], 40235)
+        hello = cipher.encrypt(_synthetic_f142())
+        body = b"\xf1\xd0\x00\x15\xd1\x00" + bytes(10)
+        sock = MagicMock()
+        sock.recvfrom.side_effect = [
+            (hello, stray), (hello, peer), (hello, stray), (hello, wrong_port), TimeoutError(),
+            (cipher.encrypt(body + b"result=-2;"), wrong_port),
+            (cipher.encrypt(body + b"result=0;"), peer),
+        ]
+        with (
+            patch("okam.session.socket.socket", return_value=sock),
+            patch("okam.session.socket.gethostbyname", return_value=peer[0]) as resolve,
+            OkamSession(Credentials("camera.invalid", "example", "1")) as session,
+        ):
+            self.assertEqual(session.peer, peer)
+            self.assertEqual(session.request("get_status.cgi", []), "result=0;")
+            self.assertEqual(session.peer, peer)
+        resolve.assert_called_once_with("camera.invalid")
+        self.assertEqual({c.args[1] for c in sock.sendto.call_args_list}, {peer, (peer[0], 32108)})
+
+    def test_hlp2p_rejects_wrong_probe_handshake_open_and_control_sources(self):
+        from okam.hlp2p import Hlp2pSession, probe_hlp2p
+        from okam.session import OkamError
+
+        ip = "192.0.2.55"
+        target = (ip, 65530)
+        stray = ("192.0.2.56", 65530)
+        peer = (ip, 40777)
+        sock = MagicMock()
+        sock.__enter__.return_value = sock
+        sock.recvfrom.side_effect = [
+            (_fake_hlp2p_reply("TEST-000001"), stray),
+            (_fake_hlp2p_reply("TEST-000002"), target),
+            (b"\x05" + struct.pack("<H", 40999), stray),
+            (b"\x05" + struct.pack("<H", peer[1]), target),
+            (b"\x12", target), (b"\x12", peer), TimeoutError(),
+            (b"\x0b", target), (b"\x0b", stray), TimeoutError(),
+        ]
+        clock = [0.0]
+        def receive(_size):
+            if not packets:
+                clock[0] += 1
+                raise TimeoutError
+            packet = packets.pop(0)
+            if isinstance(packet, TimeoutError):
+                raise packet
+            return packet
+
+        packets = list(sock.recvfrom.side_effect)
+        sock.recvfrom.side_effect = receive
+        creds = Credentials(ip, "example", "1", transport_uid="TEST-000002")
+        with (
+            patch("okam.hlp2p.socket.socket", return_value=sock),
+            patch("okam.hlp2p.time.monotonic", side_effect=lambda: clock[0]),
+        ):
+            self.assertEqual(probe_hlp2p(ip), "TEST-000002")
+            with Hlp2pSession(creds) as session:
+                self.assertEqual(session.peer, peer)
+                self.assertEqual(sock.recvfrom.call_count, 6)
+                sock.sendto.reset_mock()
+                with self.assertRaises(OkamError):
+                    session.request("set_wifi.cgi", [])
+                # One keepalive + one header/data pair, no response to stray packets.
+                self.assertEqual(sock.sendto.call_count, 3)
+                self.assertEqual({c.args[1] for c in sock.sendto.call_args_list}, {peer})
+
     def test_session_falls_back_to_second_key_within_budget(self) -> None:
         cam_cipher = P2PCipher("veepai2024")
         probe_2019 = P2PCipher("vstarcam2019").encrypt(b"\xf1\x30\x00\x00")

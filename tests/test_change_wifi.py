@@ -536,6 +536,41 @@ class TestChangeWifiOptionsFlow(unittest.IsolatedAsyncioTestCase):
         )
         self.assertNotIn("init_menu", strings["options"]["step"])
 
+    async def test_wake_option_requires_strict_true_flags(self) -> None:
+        cf = _load_config_flow()
+
+        def _advanced_schema(entry):
+            flow = cf.OkamOptionsFlow(entry)
+            flow.hass = self._make_hass(entry)
+            return flow
+
+        # Legacy string "false" must NOT expose the wake option, and a
+        # string wake option must display as unchecked (strict `is True`).
+        for low_power, wake_opt, expect_field, expect_default in (
+            ("false", True, False, None),
+            (True, "false", True, False),
+            (True, True, True, True),
+            (True, 1, True, False),
+        ):
+            entry = self._owner_wifi_entry()
+            entry.data["is_low_power"] = low_power
+            entry.options["wake_enabled"] = wake_opt
+            flow = _advanced_schema(entry)
+            res = await flow.async_step_settings()
+            self.assertEqual(res["type"], "form")
+            self.assertEqual(res["step_id"], "init")
+            markers = {m.schema: m for m in res["data_schema"].schema}
+            # Fake `section()` wraps the schema value: section.schema is the
+            # vol.Schema namespace whose .schema is the fields dict.
+            _adv_marker = markers["advanced"]
+            _section = res["data_schema"].schema[_adv_marker]
+            advanced = _section.schema.schema
+            # Fake markers key the dict by identity, so match on .schema.
+            wake_markers = [k for k in advanced if getattr(k, "schema", k) == "wake_enabled"]
+            self.assertEqual(bool(wake_markers), expect_field, (low_power, wake_opt))
+            if expect_field:
+                self.assertIs(wake_markers[0].default, expect_default)
+
     async def test_scan_pick_confirm_checkbox_and_password_cleared(self) -> None:
         cf = _load_config_flow()
         entry = self._owner_wifi_entry()

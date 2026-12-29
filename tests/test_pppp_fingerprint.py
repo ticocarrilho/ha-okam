@@ -792,6 +792,7 @@ class TestIntegrationPlumbingAndPersistence(unittest.IsolatedAsyncioTestCase):
 
         session = qr_mod.QrPairingSession(
             token="tok",
+            confirmed={"198.51.100.70": ("", FP_SYNTH_A)},
             name_prefix="Cam",
             rtsp_password="rtsp",
             stagger_seconds=0.0,

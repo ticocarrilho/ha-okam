@@ -30,7 +30,7 @@ import subprocess
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Protocol
 from urllib.parse import parse_qs, urlsplit
@@ -71,6 +71,7 @@ HTTP_WRITE_TIMEOUT = 5.0
 STDERR_TAIL_MAX_BYTES = 4096
 BASIC_AUTH_USER = "okam"
 STREAM_PATH = "/stream/live.ts"
+SLEEP_EXIT_REASONS = ("preamble_timeout", "video_inactivity_timeout")
 
 _END = object()
 
@@ -309,6 +310,8 @@ class ClientQueue:
         self._queued_bytes = 0
         self._closed = False
         self._notify_cb: Callable[[], None] | None = None
+        self.end_reason: str | None = None
+        self.end_gen: int = 0
         self.stats = ClientStats(client_id=client_id)
 
     def set_notify_callback(self, callback: Callable[[], None] | None) -> None:
@@ -578,6 +581,11 @@ class LiveViewSessionManager:
     def ffmpeg_available(self) -> bool:
         return bool(self._ffmpeg_path)
 
+    @property
+    def is_full(self) -> bool:
+        with self._lock:
+            return len(self._subscribers) >= self.max_viewers
+
     def _assert_supported(self) -> None:
         if self._transport_uid:
             raise Hlp2pUnsupportedError(
@@ -656,7 +664,7 @@ class LiveViewSessionManager:
             return self._pat_pkt
         return self._first_ts_header
 
-    def _ensure_started_locked(self) -> None:
+    def _ensure_started_locked(self, *, startup_timeout: float | None = None) -> None:
         self._assert_supported()
         self._cancel_idle_timer_locked()
         if self._streaming:
@@ -672,9 +680,14 @@ class LiveViewSessionManager:
         self._streaming = True
         stop_ev = self._stop_event
         gen = self._generation
+        effective_startup = (
+            self.preamble_wait_timeout
+            if startup_timeout is None
+            else max(self.preamble_wait_timeout, float(startup_timeout))
+        )
         self._pump_thread = threading.Thread(
             target=self._pump_loop,
-            args=(gen, stop_ev),
+            args=(gen, stop_ev, effective_startup),
             name=f"okam-liveview-pump-{gen}",
             daemon=True,
         )
@@ -704,10 +717,20 @@ class LiveViewSessionManager:
             self._err_thread.start()
         return proc
 
-    def _pump_loop(self, gen: int, stop_ev: threading.Event) -> None:
+    def _pump_loop(
+        self,
+        gen: int,
+        stop_ev: threading.Event,
+        startup_timeout: float | None = None,
+    ) -> None:
         source: MediaSource | None = None
         muxer: object | None = None
-        startup_deadline = time.monotonic() + self.preamble_wait_timeout
+        effective_startup = (
+            self.preamble_wait_timeout
+            if startup_timeout is None
+            else max(0.0, float(startup_timeout))
+        )
+        startup_deadline = time.monotonic() + effective_startup
         last_video_at: float | None = None
 
         def _check_stop_or_deadline(now: float) -> bool:
@@ -830,12 +853,14 @@ class LiveViewSessionManager:
             # cached Home Assistant stream URLs can reconnect cleanly.
             muxer_to_term: object | None = None
             subs_to_close: list[ClientQueue] = []
+            pump_error: str | None = None
             with self._lock:
                 if self._generation == gen and self._streaming:
                     self._cancel_idle_timer_locked()
                     self._streaming = False
                     muxer_to_term = self._muxer
                     self._muxer = None
+                    pump_error = self._last_error
                     subs_to_close = list(self._subscribers.values())
                     self._subscribers.clear()
                     for cq in subs_to_close:
@@ -845,6 +870,8 @@ class LiveViewSessionManager:
                     self._preamble.reset()
                     self._reset_ts_headers_locked()
             for cq in subs_to_close:
+                cq.end_reason = pump_error
+                cq.end_gen = gen
                 cq.close()
             if muxer_to_term is not None:
                 terminate_muxer(
@@ -913,13 +940,18 @@ class LiveViewSessionManager:
             except OSError:
                 pass
 
-    def acquire_viewer(self, client_id: str | None = None) -> ViewerSubscription:
+    def acquire_viewer(
+        self,
+        client_id: str | None = None,
+        *,
+        startup_timeout: float | None = None,
+    ) -> ViewerSubscription:
         cid = client_id or secrets.token_hex(4)
         with self._lock:
             self._assert_supported()
             if len(self._subscribers) >= self.max_viewers:
                 raise OkamError("live-view viewer limit reached")
-            self._ensure_started_locked()
+            self._ensure_started_locked(startup_timeout=startup_timeout)
             cq = ClientQueue(
                 cid,
                 max_chunks=self.client_max_chunks,
@@ -1134,9 +1166,13 @@ class LoopbackLiveViewServer:
         manager: LiveViewSessionManager,
         *,
         max_connections: int = DEFAULT_MAX_HTTP_CONNECTIONS,
+        before_acquire: Callable[[], Awaitable[float | bool | None]] | None = None,
+        on_sleep_disconnect: Callable[[str, int], Awaitable[None]] | None = None,
     ) -> None:
         self.manager = manager
         self.max_connections = max(1, int(max_connections))
+        self._before_acquire = before_acquire
+        self._on_sleep_disconnect = on_sleep_disconnect
         self._server: asyncio.AbstractServer | None = None
         self._port: int | None = None
         self._start_lock = asyncio.Lock()
@@ -1290,8 +1326,31 @@ class LoopbackLiveViewServer:
                     extra_headers='WWW-Authenticate: Basic realm="okam"\r\n',
                 )
                 return
+            if self.manager.is_full:
+                await _write_http_error(writer, 503, "Service Unavailable")
+                return
+            startup_timeout: float | None = None
+            if self._before_acquire is not None:
+                try:
+                    extra_startup = await self._before_acquire()
+                except (Hlp2pUnsupportedError, FfmpegMissingError, OkamError):
+                    await _write_http_error(writer, 503, "Service Unavailable")
+                    return
+                if extra_startup is False:
+                    await _write_http_error(writer, 503, "Service Unavailable")
+                    return
+                if (
+                    isinstance(extra_startup, (int, float))
+                    and not isinstance(extra_startup, bool)
+                    and extra_startup > 0
+                ):
+                    startup_timeout = (
+                        self.manager.preamble_wait_timeout + float(extra_startup)
+                    )
+            if _client_disconnected(reader, writer):
+                return
             try:
-                sub = self.manager.acquire_viewer()
+                sub = self.manager.acquire_viewer(startup_timeout=startup_timeout)
             except (Hlp2pUnsupportedError, FfmpegMissingError, OkamError):
                 await _write_http_error(writer, 503, "Service Unavailable")
                 return
@@ -1316,17 +1375,20 @@ class LoopbackLiveViewServer:
 
             sub.queue.set_notify_callback(_wake)
             disconnect_task = asyncio.create_task(_wait_for_client_disconnect(reader))
+            end_item_received = False
             while True:
                 if disconnect_task.done() or _client_disconnected(reader, writer):
                     break
                 item = sub.queue.get_nowait()
                 if item is _END:
+                    end_item_received = True
                     break
                 if item is None:
                     wake.clear()
                     # Re-check after clearing to avoid missed wakeup race.
                     item = sub.queue.get_nowait()
                     if item is _END:
+                        end_item_received = True
                         break
                     if item is None:
                         if disconnect_task.done() or _client_disconnected(reader, writer):
@@ -1351,6 +1413,16 @@ class LoopbackLiveViewServer:
                 assert isinstance(item, bytes)
                 writer.write(item)
                 await asyncio.wait_for(writer.drain(), timeout=HTTP_WRITE_TIMEOUT)
+            if (
+                end_item_received
+                and sub.queue.end_reason in SLEEP_EXIT_REASONS
+                and self._on_sleep_disconnect is not None
+                and not disconnect_task.done()
+                and not _client_disconnected(reader, writer)
+            ):
+                await self._on_sleep_disconnect(
+                    sub.queue.end_reason, sub.queue.end_gen
+                )
         except (
             asyncio.IncompleteReadError,
             asyncio.LimitOverrunError,

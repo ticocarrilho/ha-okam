@@ -338,7 +338,7 @@ class TestSessionMediaDemux(unittest.TestCase):
         self.assertEqual(frame.ext_len, 12)
 
     def test_media_peer_update_disabled_capture_and_ooo_overflow_ack_and_wrap(self) -> None:
-        # 1) Peer update uses self.peer (not stray _peer) and ACKs to updated peer
+        # 1) Media from a different port cannot change the authenticated peer.
         session, sock, _peer = _open_fake_session()
         cipher = session.cipher
         new_peer = ("192.0.2.20", 41234)
@@ -348,9 +348,9 @@ class TestSessionMediaDemux(unittest.TestCase):
             new_peer,
             capture=False,
         )
-        self.assertEqual(session.peer, new_peer)
+        self.assertEqual(session.peer, _peer)
         self.assertFalse(hasattr(session, "_peer"))
-        self.assertEqual(sock.tx[-1][1], new_peer)
+        self.assertEqual(sock.tx, [])
         self.assertIsNone(session.pop_media_frame())
         self.assertEqual(session.media_stats["packets_rx"], 0)
 

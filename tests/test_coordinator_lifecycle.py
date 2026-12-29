@@ -124,6 +124,11 @@ def _load_init_module(panel_custom_mod=None):
     ha_core.ServiceCall = object
     ha_exc = types.ModuleType("homeassistant.exceptions")
     ha_exc.HomeAssistantError = Exception
+
+    class _ConfigEntryNotReady(Exception):
+        pass
+
+    ha_exc.ConfigEntryNotReady = _ConfigEntryNotReady
     ha_helpers = types.ModuleType("homeassistant.helpers")
     ha_cv = types.ModuleType("homeassistant.helpers.config_validation")
     ha_cv.make_entity_service_schema = lambda s: s
@@ -843,6 +848,333 @@ def test_onvif_sock_none_and_shared_deadline():
 
 
 class TestSessionDeadline(unittest.IsolatedAsyncioTestCase):
+    async def test_stop_during_onvif_profile_lookup_prevents_continuous_move(self):
+        mod, error, _ = _load_coordinator_module()
+        coord = mod.OkamCoordinator(
+            types.SimpleNamespace(async_add_executor_job=asyncio.to_thread),
+            types.SimpleNamespace(entry_id="profile", data={}, options={}),
+            Credentials("camera.invalid", "pw", ""),
+        )
+        started, release = threading.Event(), threading.Event()
+        posts = []
+
+        def soap(_host, _path, body, *args, **kwargs):
+            posts.append(body)
+            if "GetProfiles" in body:
+                if not started.is_set():
+                    started.set()
+                    self.assertTrue(release.wait(3))
+                return 200, '<Profiles token="example"/>'
+            return 200, ""
+
+        with patch.dict(mod.OnvifPtzClient.move.__globals__, {"_soap_post": soap}):
+            move = asyncio.create_task(coord.async_onvif_move("up"))
+            try:
+                self.assertTrue(await asyncio.to_thread(started.wait, 1))
+                await coord.async_onvif_stop()
+                self.assertTrue(any("<Stop " in body for body in posts))
+            finally:
+                release.set()
+            with self.assertRaisesRegex(error, "cancelled"):
+                await move
+        self.assertFalse(any("ContinuousMove" in body for body in posts))
+
+    async def test_stop_during_onvif_connect_prevents_move_request(self):
+        mod, error, _ = _load_coordinator_module()
+        coord = mod.OkamCoordinator(
+            types.SimpleNamespace(async_add_executor_job=asyncio.to_thread),
+            types.SimpleNamespace(entry_id="connect", data={}, options={}),
+            Credentials("camera.invalid", "pw", ""),
+        )
+        coord._onvif_client()._profile_token = "example"
+        started, release = threading.Event(), threading.Event()
+        requests = []
+
+        def connect():
+            if not started.is_set():
+                started.set()
+                self.assertTrue(release.wait(3))
+
+        def connection(*args, **kwargs):
+            conn = MagicMock()
+            conn.connect.side_effect = connect
+            conn.request.side_effect = lambda *args, body, **kwargs: requests.append(body)
+            response = conn.getresponse.return_value.__enter__.return_value
+            response.status = 200
+            response.read.return_value = b"ok"
+            return conn
+
+        http = mod.OnvifPtzClient.move.__globals__["http"]
+        with patch.object(http.client, "HTTPConnection", side_effect=connection):
+            move = asyncio.create_task(coord.async_ptz_service_move("up", 5, False))
+            try:
+                self.assertTrue(await asyncio.to_thread(started.wait, 1))
+                await coord.async_ptz_service_stop("up")
+                self.assertEqual(len(requests), 1)
+                self.assertIn(b"<Stop ", requests[0])
+            finally:
+                release.set()
+            with self.assertRaisesRegex(error, "cancelled"):
+                await move
+        self.assertEqual(sum(b"ContinuousMove" in body for body in requests), 0)
+
+    async def test_panel_replacement_stops_previous_direction_before_next_move(self):
+        mod, _, _ = _load_coordinator_module()
+        coord = mod.OkamCoordinator(
+            types.SimpleNamespace(async_add_executor_job=asyncio.to_thread),
+            types.SimpleNamespace(entry_id="panel", data={}, options={}),
+            Credentials("camera.invalid", "pw", "1"),
+        )
+        coord.client = MagicMock()
+        mod.async_call_later.side_effect = [MagicMock(), MagicMock()]
+        with patch.object(mod, "OkamSession", return_value=MagicMock()):
+            await coord.async_ptz_service_move("up", 5, False, panel_hold=True)
+            stale_timer = mod.async_call_later.call_args.args[2]
+            await coord.async_ptz_service_move("left", 5, False, panel_hold=True)
+            await stale_timer(None)
+            await mod.async_call_later.call_args.args[2](None)
+            self.assertEqual(
+                [(name, args[1]) for name, args, _ in coord.client.method_calls],
+                [("ptz_move", "up"), ("ptz_stop", "up"),
+                 ("ptz_move", "left"), ("ptz_stop", "left")],
+            )
+            self.assertIsNone(coord._panel_direction)
+            coord.close()
+
+    async def test_replacing_panel_stop_timer_cancels_the_previous_one(self):
+        mod, _, _ = _load_coordinator_module()
+        coord = mod.OkamCoordinator(
+            types.SimpleNamespace(async_add_executor_job=asyncio.to_thread),
+            types.SimpleNamespace(entry_id="panel", data={}, options={}),
+            Credentials("camera.invalid", "pw", "1"),
+        )
+        first_cancel = MagicMock()
+        second_cancel = MagicMock()
+        mod.async_call_later.side_effect = [first_cancel, second_cancel]
+        async def _noop():
+            return None
+
+        coord.schedule_ptz_stop(5.0, _noop)
+        coord.schedule_ptz_stop(5.0, _noop)
+        first_cancel.assert_called_once()
+        second_cancel.assert_not_called()
+        coord.cancel_ptz_timer()
+        second_cancel.assert_called_once()
+        coord.close()
+
+    async def test_panel_hold_stopped_before_unload_or_direct_close_cancels_timer(self):
+        integration, _ = _load_init_module()
+        mod, _, _ = _load_coordinator_module()
+        for unload in (True, False):
+            for user in ("1", ""):
+                hass = types.SimpleNamespace(
+                    async_add_executor_job=asyncio.to_thread,
+                    config_entries=types.SimpleNamespace(async_unload_platforms=AsyncMock(return_value=True)),
+                )
+                entry = types.SimpleNamespace(entry_id="panel", data={}, options={})
+                coord = entry.runtime_data = mod.OkamCoordinator(
+                    hass, entry, Credentials("camera.invalid", "pw", user)
+                )
+                events = []
+                coord.client = MagicMock()
+                coord.client.ptz_stop.side_effect = lambda _, direction: events.append(direction)
+                coord._onvif = MagicMock()
+                coord._onvif.stop.side_effect = lambda timeout: events.append("all") or True
+                mod.async_call_later.return_value = lambda: events.append("cancel")
+                with patch.object(mod, "OkamSession", return_value=MagicMock()):
+                    await coord.async_ptz_service_move("up", 5, False, panel_hold=True)
+                    if unload:
+                        with patch.object(
+                            coord, "async_ptz_service_stop", wraps=coord.async_ptz_service_stop
+                        ) as stop:
+                            self.assertTrue(await integration.async_unload_entry(hass, entry))
+                            stop.assert_awaited_once_with("up")
+                    else:
+                        await asyncio.to_thread(coord.close)
+                self.assertTrue(coord.closed)
+                self.assertEqual(events, ["up" if user else "all", "cancel"])
+                if not user:
+                    coord._onvif.stop.assert_called_once_with(mod.PTZ_STOP_TIMEOUT)
+
+    async def test_rejected_panel_stop_retried_on_close(self):
+        integration, _ = _load_init_module()
+        mod, error, _ = _load_coordinator_module()
+        for accepted in (True, False):
+            with self.subTest(accepted=accepted):
+                hass = types.SimpleNamespace(
+                    async_add_executor_job=asyncio.to_thread,
+                    config_entries=types.SimpleNamespace(async_unload_platforms=AsyncMock(return_value=True)),
+                )
+                entry = types.SimpleNamespace(entry_id="panel", data={}, options={})
+                coord = entry.runtime_data = mod.OkamCoordinator(
+                    hass, entry, Credentials("camera.invalid", "pw", "")
+                )
+                coord._onvif = MagicMock()
+                coord._onvif.stop.side_effect = [False, accepted]
+                cancel = mod.async_call_later.return_value = MagicMock()
+                await coord.async_ptz_service_move("up", 5, False, panel_hold=True)
+                with self.assertLogs(mod._LOGGER, "WARNING") as logs:
+                    result = await integration.async_unload_entry(hass, entry)
+                self.assertEqual(coord._onvif.stop.call_count, 2)
+                self.assertTrue(coord.closed)
+                cancel.assert_called_once()
+                self.assertTrue(any("Stop during unload" in msg for msg in logs.output))
+                self.assertEqual(result, accepted)
+                self.assertEqual(coord.ptz_stuck, not accepted)
+                self.assertEqual(coord._panel_direction, None if accepted else "up")
+                if not accepted:
+                    self.assertTrue(any("Stop during close" in msg for msg in logs.output))
+                    with self.assertRaises(error):
+                        coord.check_motor_start()
+
+    async def test_panel_close_bounds_retry_and_keeps_ownership_until_completion(self):
+        integration, _ = _load_init_module()
+        mod, error, _ = _load_coordinator_module()
+        hass = types.SimpleNamespace(
+            async_add_executor_job=asyncio.to_thread,
+            config_entries=types.SimpleNamespace(async_unload_platforms=AsyncMock(return_value=True)),
+        )
+        entry = types.SimpleNamespace(entry_id="panel", data={}, options={})
+        coord = entry.runtime_data = mod.OkamCoordinator(
+            hass, entry, Credentials("camera.invalid", "pw", "")
+        )
+        coord._onvif = MagicMock()
+        release = asyncio.Event()
+
+        async def stop():
+            if coord._send_onvif_stop.await_count == 1:
+                raise error("rejected")
+            await release.wait()
+
+        coord._send_onvif_stop = AsyncMock(side_effect=stop)
+        await coord.async_ptz_service_move("left", 5, False, panel_hold=True)
+        with patch.object(mod, "PTZ_STOP_TIMEOUT", 0.05), self.assertLogs(mod._LOGGER, "WARNING"):
+            try:
+                self.assertFalse(await asyncio.wait_for(integration.async_unload_entry(hass, entry), 1))
+                self.assertEqual(coord._send_onvif_stop.await_count, 2)
+                coord._onvif.stop.assert_not_called()
+                self.assertTrue(coord.ptz_stuck)
+                self.assertEqual(coord._panel_direction, "left")
+                self.assertEqual(len(coord.ptz_stops), 1)
+                with self.assertRaises(error):
+                    coord.check_motor_start()
+            finally:
+                release.set()
+                await asyncio.gather(*coord.ptz_stops)
+        self.assertFalse(coord.ptz_stuck)
+        self.assertIsNone(coord._panel_direction)
+
+    async def test_nonrepeatable_writes_send_one_control_frame_even_with_reconnect(self):
+        from test_ptz_button import _load_button_module
+
+        mod, error, _ = _load_coordinator_module()
+        buttons = _load_button_module()
+        for action in ("wifi", buttons.OkamReboot, buttons.OkamFactoryReset):
+            coord = mod.OkamCoordinator(
+                types.SimpleNamespace(async_add_executor_job=asyncio.to_thread),
+                types.SimpleNamespace(entry_id="single", data={}, options={}),
+                Credentials("192.0.2.5", "example", "1"),
+            )
+            session = mod.OkamSession(coord.creds, SessionConfig(request_timeout=4, retries=3))
+            session.sock = MagicMock()
+            session.peer = (coord.creds.host, 40999)
+            clock = [0.0]
+
+            def timeout(size):
+                clock[0] += 0.25
+                raise TimeoutError
+
+            session.sock.recvfrom.side_effect = timeout
+            sock = session.sock
+            with (
+                patch.dict(session.request.__globals__, {"time": types.SimpleNamespace(monotonic=lambda: clock[0])}),
+                patch.object(coord, "_ensure_session", return_value=session) as connect,
+                self.assertRaises(error),
+            ):
+                if action == "wifi":
+                    await coord.async_command(
+                        lambda c, s: c.set_wifi(s, "synthetic", "test-only"), replay=False
+                    )
+                else:
+                    await action(coord, "single", "test").async_press()
+            connect.assert_called_once()
+            controls = [session.cipher.decrypt(c.args[0]) for c in sock.sendto.call_args_list]
+            self.assertEqual(sum(b"GET /" in frame for frame in controls), 1)
+            coord.close()
+
+    async def test_stop_invalidates_queued_starts_and_panel_deadline(self):
+        mod, error, _ = _load_coordinator_module()
+        coord = mod.OkamCoordinator(
+            types.SimpleNamespace(async_add_executor_job=asyncio.to_thread),
+            types.SimpleNamespace(entry_id="motor", data={}, options={}),
+            Credentials("camera.invalid", "pw", "1"),
+        )
+        coord.client = MagicMock()
+        with patch.object(mod, "OkamSession", return_value=MagicMock()):
+            for start in (
+                lambda: coord.async_ptz_service_move("up", 5, False),
+                lambda: coord.async_command(lambda c, s: c.preset(s, "goto", 1), motor=True),
+                lambda: coord.async_command(lambda c, s: c.patrol(s, "vertical", True), motor=True),
+            ):
+                async with coord._get_async_gate():
+                    task = asyncio.create_task(start())
+                    await asyncio.sleep(0)
+                    await asyncio.sleep(0)
+                    await coord.async_ptz_service_stop("up")
+                with self.assertRaisesRegex(error, "cancelled"):
+                    await task
+            coord.client.ptz_move.assert_not_called()
+            coord.client.preset.assert_not_called()
+            coord.client.patrol.assert_not_called()
+            self.assertEqual(coord.client.ptz_stop.call_count, 3)
+            await coord.async_ptz_service_move("up", 5, False, panel_hold=True)
+            coord.client.ptz_move.assert_called_once()
+            _, delay, expire = mod.async_call_later.call_args.args
+            self.assertEqual(delay, 5)
+            await expire(None)  # no browser release
+            self.assertEqual(coord.client.ptz_stop.call_count, 4)
+            coord.close()
+
+    async def test_no_login_step_rejected_before_onvif_move(self):
+        mod, error, _ = _load_coordinator_module()
+        coord = mod.OkamCoordinator(
+            types.SimpleNamespace(async_add_executor_job=asyncio.to_thread),
+            types.SimpleNamespace(entry_id="motor", data={}, options={}),
+            Credentials("camera.invalid", "pw", ""),
+        )
+        coord.async_onvif_move = AsyncMock()
+        with self.assertRaisesRegex(error, "Single step"):
+            await coord.async_ptz_service_move("left", 5, True)
+        coord.async_onvif_move.assert_not_awaited()
+
+    async def test_failed_fresh_stop_keeps_motor_block_until_retry(self):
+        mod, error, _ = _load_coordinator_module()
+        coord = mod.OkamCoordinator(
+            types.SimpleNamespace(async_add_executor_job=asyncio.to_thread),
+            types.SimpleNamespace(entry_id="offline", data={}, options={}),
+            Credentials("camera.invalid", "pw", "1"),
+        )
+        stop = MagicMock()
+        with (
+            patch.object(coord, "run", side_effect=mod.OkamError("expired before dispatch")),
+            patch.object(mod, "OkamSession", side_effect=mod.OkamError("offline")) as fresh,
+        ):
+            with self.assertRaises(error):
+                await coord.async_p2p_stop(stop, "left")
+            fresh.assert_called_once()
+        stop.assert_not_called()
+        self.assertTrue(coord.ptz_stuck)
+        self.assertFalse(coord.ptz_stops)
+        with self.assertRaises(error):
+            coord.check_motor_start()
+        with patch.object(mod, "OkamSession", return_value=MagicMock()):
+            await coord.async_p2p_stop(lambda *_: None, "up")
+            self.assertTrue(coord.ptz_stuck)
+            await coord.async_p2p_stop(stop, "left")
+        stop.assert_called_once()
+        self.assertTrue(coord.check_motor_start())
+        coord.close()
+
     async def test_stop_aborts_socket_and_keeps_ownership_until_worker_returns(self):
         mod, error, _ = _load_coordinator_module()
         coord = mod.OkamCoordinator(
@@ -854,26 +1186,44 @@ class TestSessionDeadline(unittest.IsolatedAsyncioTestCase):
         first, next_session = MagicMock(), MagicMock()
         first.abort.side_effect = interrupted.set
 
+        dispatched = threading.Event()
+        timers = []
+
+        def controlled_timer(delay, callback):
+            timers.append(callback)
+            return MagicMock()
+
         def blocked(client, session):
-            release.wait(2)
+            dispatched.set()
+            release.wait(3)
 
         with (
             patch.object(mod, "OkamSession", side_effect=[first, next_session]),
-            patch.object(mod, "PTZ_STOP_TIMEOUT", 0.04),
+            patch.object(mod, "PTZ_STOP_TIMEOUT", 1),
+            patch.object(mod.threading, "Timer", side_effect=controlled_timer),
             self.assertLogs(mod._LOGGER, "WARNING") as logs,
         ):
-            start = time.monotonic()
-            with self.assertRaises(error):
-                await coord.async_p2p_stop(blocked)
-            self.assertTrue(await asyncio.to_thread(interrupted.wait, 0.5))
-            self.assertLess(time.monotonic() - start, 0.6)
+            waiter = asyncio.create_task(coord.async_p2p_stop(blocked))
+            self.assertTrue(await asyncio.to_thread(dispatched.wait, 1))
+            # Fire the worker clock independently of the event loop deadline.
+            timers[0]()
+            self.assertTrue(interrupted.is_set())
             self.assertTrue(coord.session_stuck)
             self.assertTrue(coord._emergency_gate.locked())
             release.set()
-            await asyncio.gather(*coord.ptz_stops, return_exceptions=True)
+            with self.assertRaises(error):
+                await waiter
+            self.assertTrue(coord.ptz_stuck)
+            with self.assertRaises(error):
+                coord.check_motor_start()
             self.assertFalse(coord.session_stuck)
             self.assertFalse(coord._emergency_gate.locked())
             self.assertIsNone(coord._session)
+            sent = []
+            await coord.async_p2p_stop(lambda c, s: sent.append(s))
+            self.assertEqual(sent, [next_session])
+            self.assertFalse(coord.ptz_stuck)
+            self.assertTrue(coord.check_motor_start())
             self.assertIs(await coord.async_call(lambda c, s: s), next_session)
             self.assertTrue(any("session stuck" in msg for msg in logs.output))
             coord.close()
@@ -889,7 +1239,8 @@ class TestSessionDeadline(unittest.IsolatedAsyncioTestCase):
         aborted = threading.Event()
         release_poll = threading.Event()
         poll_calls: list[str] = []
-        poll_session, next_session = MagicMock(), MagicMock()
+        poll_session, recovery, next_session = MagicMock(), MagicMock(), MagicMock()
+        sent = []
         poll_session.abort.side_effect = aborted.set
 
         def _slow_status(_session):
@@ -906,8 +1257,9 @@ class TestSessionDeadline(unittest.IsolatedAsyncioTestCase):
         coord.client.get_camera_params = _should_not_run
 
         with (
-            patch.object(mod, "OkamSession", side_effect=[poll_session, next_session]),
+            patch.object(mod, "OkamSession", side_effect=[poll_session, recovery, next_session]),
             patch.object(mod, "PTZ_STOP_TIMEOUT", 0.05),
+            patch.object(mod.threading, "Timer"),  # event loop deadline only
             self.assertLogs(mod._LOGGER, "WARNING") as logs,
         ):
             poll_task = asyncio.create_task(coord._async_update_data())
@@ -915,7 +1267,7 @@ class TestSessionDeadline(unittest.IsolatedAsyncioTestCase):
 
             start = time.monotonic()
             with self.assertRaises(error):
-                await coord.async_p2p_stop(lambda _c, _s: None)
+                await coord.async_p2p_stop(lambda _c, s: sent.append(s))
             self.assertLess(time.monotonic() - start, 0.5)
             self.assertTrue(await asyncio.to_thread(aborted.wait, 0.5))
             self.assertTrue(coord.session_stuck)
@@ -927,6 +1279,7 @@ class TestSessionDeadline(unittest.IsolatedAsyncioTestCase):
                 await poll_task
             await asyncio.gather(*coord.ptz_stops, return_exceptions=True)
 
+            self.assertEqual(sent, [recovery])
             # Poll must not continue to subsequent CGIs after abort.
             self.assertEqual(poll_calls, ["status"])
             self.assertFalse(coord.session_stuck)

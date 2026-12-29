@@ -9,11 +9,14 @@ race the poll.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import datetime
+import enum
 import hashlib
 import logging
 import threading
 import time
+from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any
@@ -24,17 +27,72 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
-from .const import CONF_RTSP_PASSWORD, DEFAULT_DEVICE_PASSWORD, POLL_INTERVAL_SECONDS
+from .const import (
+    CONF_IS_LOW_POWER,
+    CONF_IS_NO_RTSP,
+    CONF_PPP_FINGERPRINT,
+    CONF_RTSP_PASSWORD,
+    CONF_WAKE_ENABLED,
+    DEFAULT_DEVICE_PASSWORD,
+    DEFAULT_WAKE_ENABLED,
+    POLL_INTERVAL_SECONDS,
+)
 from .okam.commands import OkamClient
 from .okam.nvr import NvrError, OkamNvrClient, OsdConfig
 from .okam.onvif import OnvifPtzClient
-from .okam.session import Credentials, OkamError, OkamSession, SessionConfig
+from .okam.session import (
+    Credentials,
+    OkamError,
+    OkamSession,
+    SessionConfig,
+)
+from .okam.snapshot_cache import UNREACHABLE_STATES, CameraPowerState
 
 _LOGGER = logging.getLogger(__name__)
 _SESSION_IDLE_TTL = 20.0  # camera drops idle P2P sessions well before 30s
 PTZ_STOP_TIMEOUT = 2.0
 _SESSION_OPERATION_TIMEOUT = 25.0
 _POLL_DEPHASE_MAX_SECONDS = min(60.0, POLL_INTERVAL_SECONDS / 4)
+WAKE_TIMEOUT_SECONDS = 20.0
+_WAKE_FAST_PROBE_TIMEOUT = 0.6
+_WAKE_LAN_PROBE_TIMEOUT = 0.5
+_WAKE_LAN_PROBE_INTERVAL = 0.5
+
+
+class WakeStatus(enum.StrEnum):
+    """Outcome categories for the single-flight low-power camera wake orchestrator."""
+
+    ALREADY_AWAKE = "already_awake"
+    WOKEN = "woken"
+    NOT_ENABLED = "not_enabled"
+    REFUSED_STATE = "refused_state"
+    TIMEOUT = "timeout"
+    FAILED = "failed"
+
+
+@dataclass(frozen=True)
+class WakeOutcome:
+    """Sanitized result of a wake check or attempt (never contains DID, IP, or keys)."""
+
+    status: WakeStatus
+    lan_reachable: bool | None = None
+    cloud_state: str | None = None
+    wake_sent: bool = False
+    elapsed_seconds: float = 0.0
+    remaining_seconds: float = 0.0
+    message: str = ""
+
+    @property
+    def is_awake(self) -> bool:
+        return self.status in (WakeStatus.ALREADY_AWAKE, WakeStatus.WOKEN)
+
+
+def _format_timeout_label(timeout: float) -> str:
+    """Format a timeout duration for user-facing messages and logs."""
+    rounded = round(float(timeout))
+    if abs(timeout - rounded) < 0.05 and rounded >= 1:
+        return f"{int(rounded)}"
+    return f"{timeout:.1f}"
 
 
 def _poll_offset_seconds(entry: ConfigEntry | None, creds: Credentials) -> float:
@@ -48,6 +106,16 @@ def _poll_offset_seconds(entry: ConfigEntry | None, creds: Credentials) -> float
     digest = hashlib.sha256(identity.encode("utf-8")).digest()
     bucket = int.from_bytes(digest[:4], "big") % 1000
     return (bucket / 1000.0) * _POLL_DEPHASE_MAX_SECONDS
+
+
+def _status_is_low_power(status: Mapping[str, Any] | None) -> bool:
+    if not isinstance(status, Mapping):
+        return False
+    raw = status.get("support_low_power")
+    if not isinstance(raw, str):
+        return False
+    stripped = raw.strip()
+    return bool(stripped) and stripped != "0"
 
 
 def _parse_guard_preset(raw: str | None) -> str | None:
@@ -117,6 +185,7 @@ class OkamCoordinator(DataUpdateCoordinator[OkamData]):
         self.client = OkamClient(creds)
         self.data = OkamData()
         self._lock = threading.Lock()
+        self._closing = False
         self._closed = False
         self._jobs: set[asyncio.Task] = set()
         self._osd_gate = asyncio.Lock()
@@ -135,13 +204,37 @@ class OkamCoordinator(DataUpdateCoordinator[OkamData]):
         self._last_activity: float = 0.0
         self._poll_count = 0
         self._heavy = False
+        self._last_was_heavy = False
         self._force_heavy = False
+        self._force_light = False
+        self._last_poll_failed = False
+        self._wake_gen = 0
+        self._wake_task: asyncio.Task[WakeOutcome] | None = None
+        self._wake_client: Any = None
+        self._wake_client_creds: Any = None
+        entry_data = entry.data if isinstance(getattr(entry, "data", None), Mapping) else {}
+        self.power_state: CameraPowerState | None = (
+            CameraPowerState.SLEEPING
+            if entry_data.get(CONF_IS_LOW_POWER) is True
+            else None
+        )
+        self.wake_stats: dict[str, Any] = {
+            "attempts": 0,
+            "success": 0,
+            "lan_confirmed": 0,
+            "timeout": 0,
+            "refused": 0,
+            "failures": 0,
+            "last_cloud_state": None,
+        }
         self._onvif: OnvifPtzClient | None = None
         self._ptz_stop_unsub = None
+        self._panel_direction = None
         self._emergency_gate = asyncio.Lock()
         self.ptz_busy = False
         self._timed_out_stops: set[asyncio.Task] = set()
         self._stop_generation = 0
+        self._failed_stops: set[str] = set()
         self.ptz_stops: set[asyncio.Task] = set()
         self._pending_stops: dict[tuple[str, str], asyncio.Task] = {}
         self.ptz_owner: object | None = None
@@ -169,11 +262,18 @@ class OkamCoordinator(DataUpdateCoordinator[OkamData]):
             kwargs["options"] = options
         if not kwargs:
             return
-        self._suppress_reload_count += 1
-        changed = self.hass.config_entries.async_update_entry(
-            self.config_entry, **kwargs
-        )
-        if changed is False:
+        suppress = bool(getattr(self.config_entry, "update_listeners", None))
+        if suppress:
+            self._suppress_reload_count += 1
+        try:
+            changed = self.hass.config_entries.async_update_entry(
+                self.config_entry, **kwargs
+            )
+        except BaseException:
+            if suppress:
+                self._suppress_reload_count = max(0, self._suppress_reload_count - 1)
+            raise
+        if suppress and changed is False:
             self._suppress_reload_count = max(0, self._suppress_reload_count - 1)
 
     async def async_update_options_without_reload(self, updates: dict[str, Any]) -> None:
@@ -193,6 +293,51 @@ class OkamCoordinator(DataUpdateCoordinator[OkamData]):
     def is_coexist(self) -> bool:
         """True when paired alongside the stock O-KAM app (ExUser / plaintext password)."""
         return not bool(self.creds.user_id)
+
+    @property
+    def is_low_power(self) -> bool:
+        """True when status or persisted entry metadata marks a low-power camera."""
+        if _status_is_low_power(getattr(getattr(self, "data", None), "status", None)):
+            return True
+        entry = getattr(self, "config_entry", None)
+        data = getattr(entry, "data", None)
+        return isinstance(data, Mapping) and data.get(CONF_IS_LOW_POWER) is True
+
+    @property
+    def is_no_rtsp(self) -> bool:
+        """True when status or persisted entry metadata marks a no-RTSP camera."""
+        status = getattr(getattr(self, "data", None), "status", None)
+        if isinstance(status, Mapping):
+            raw_pt = status.get("support_Plaintext_Pwd")
+            if isinstance(raw_pt, str) and raw_pt.strip() == "0":
+                return True
+            if _status_is_low_power(status):
+                return True
+        entry = getattr(self, "config_entry", None)
+        data = getattr(entry, "data", None)
+        return isinstance(data, Mapping) and data.get(CONF_IS_NO_RTSP) is True
+
+    def persist_classification(
+        self,
+        *,
+        is_low_power: bool | None = None,
+        is_no_rtsp: bool | None = None,
+    ) -> None:
+        """Persist low-power / no-RTSP classification flags into entry.data."""
+        entry = getattr(self, "config_entry", None)
+        data = getattr(entry, "data", None)
+        if not isinstance(data, Mapping):
+            return
+        updates: dict[str, Any] = {}
+        if is_low_power is not None and (data.get(CONF_IS_LOW_POWER) is True) != is_low_power:
+            updates[CONF_IS_LOW_POWER] = bool(is_low_power)
+        if is_no_rtsp is not None and (data.get(CONF_IS_NO_RTSP) is True) != is_no_rtsp:
+            updates[CONF_IS_NO_RTSP] = bool(is_no_rtsp)
+        if not updates:
+            return
+        merged = dict(data)
+        merged.update(updates)
+        self.update_entry_without_reload(data=merged)
 
     @property
     def closed(self) -> bool:
@@ -246,9 +391,15 @@ class OkamCoordinator(DataUpdateCoordinator[OkamData]):
         ):
             self._drop_session()
         if self._session is None:
-            session = OkamSession(
-                self.creds, SessionConfig(request_timeout=2.5, retries=2)
-            )
+            if self.is_low_power and self._last_poll_failed:
+                # Single short probe while a low-power camera is asleep so we
+                # do not tie up executor threads with 2x5s retries each cycle.
+                session_cfg = SessionConfig(
+                    discovery_timeout=2.0, request_timeout=2.5, retries=1
+                )
+            else:
+                session_cfg = SessionConfig(request_timeout=2.5, retries=2)
+            session = OkamSession(self.creds, session_cfg)
             with self._session_lock:
                 if self._closed or self._is_watch_aborted_locked(watch):
                     raise OkamError(
@@ -335,9 +486,10 @@ class OkamCoordinator(DataUpdateCoordinator[OkamData]):
                 if self._is_watch_aborted(watch):
                     self._drop_session()
 
-    def _call_with_retry(self, fn, watch: _SessionWatch | None = None):
+    def _call_with_retry(self, fn, watch: _SessionWatch | None = None, *, replay=True):
         """Run fn(client, session) on the persistent session, reconnecting once."""
-        for attempt in (1, 2):
+        attempts = (1,) if (self.is_low_power and self._last_poll_failed) else (1, 2)
+        for attempt in attempts:
             if self._closed:
                 raise OkamError("O-KAM coordinator is closed")
             if self._is_watch_aborted(watch):
@@ -351,7 +503,12 @@ class OkamCoordinator(DataUpdateCoordinator[OkamData]):
                 return res
             except OkamError:
                 self._drop_session()
-                if self._closed or self._is_watch_aborted(watch) or attempt == 2:
+                if (
+                    self._closed
+                    or self._is_watch_aborted(watch)
+                    or not replay
+                    or attempt == attempts[-1]
+                ):
                     raise
 
     def _check_poll_not_aborted(self) -> None:
@@ -372,6 +529,10 @@ class OkamCoordinator(DataUpdateCoordinator[OkamData]):
     def _fill_poll(self, data: OkamData) -> None:
         data.status = self._call(lambda client, s: client.get_status(s).raw)
         status_guard = _parse_guard_preset(data.status.get("watch_preset"))
+        raw_pt = data.status.get("support_Plaintext_Pwd")
+        status_no_rtsp = _status_is_low_power(data.status) or (
+            isinstance(raw_pt, str) and raw_pt.strip() == "0"
+        )
         if self.is_coexist or not self._heavy:
             # Coexistence mode (ExUser 254) only permits get_status.cgi; light
             # polls also skip heavy details to keep the 30s cadence fast.
@@ -394,7 +555,13 @@ class OkamCoordinator(DataUpdateCoordinator[OkamData]):
             data.wifi_rssi = self.data.wifi_rssi
             data.wifi_ssid = self.data.wifi_ssid
             data.osd = self.data.osd
-            if self.is_coexist and self._heavy:
+            if (
+                self.is_coexist
+                and self._heavy
+                and not self.is_no_rtsp
+                and not self.is_low_power
+                and not status_no_rtsp
+            ):
                 try:
                     data.osd = OkamNvrClient(
                         self.creds.host, timeout=self._poll_nvr_timeout()
@@ -509,25 +676,56 @@ class OkamCoordinator(DataUpdateCoordinator[OkamData]):
             except OkamError:
                 self._check_poll_not_aborted()
                 data.wifi_rssi = self.data.wifi_rssi
-        try:
-            data.osd = OkamNvrClient(
-                self.creds.host, timeout=self._poll_nvr_timeout()
-            ).get_osd()
-        except NvrError:
-            data.osd = self.data.osd
+        if not self.is_no_rtsp and not self.is_low_power and not status_no_rtsp:
+            try:
+                data.osd = OkamNvrClient(
+                    self.creds.host, timeout=self._poll_nvr_timeout()
+                ).get_osd()
+            except NvrError:
+                data.osd = self.data.osd
+
+    def _is_liveview_streaming_defer(self) -> bool:
+        """True when a low-power/no-RTSP camera has an active P2P live-view stream."""
+        proxy = self.liveview_proxy
+        return bool(
+            (self.is_low_power or self.is_no_rtsp)
+            and proxy is not None
+            and getattr(proxy, "is_streaming", False)
+        )
 
     def _poll(self) -> OkamData:
+        if self._closed:
+            raise OkamError("O-KAM coordinator is closed")
+        if self._is_liveview_streaming_defer():
+            # Avoid opening parallel P2P sessions that contend for the camera's
+            # limited session slots while live view owns its media session.
+            # Request a heavy poll once streaming stops so full state recovers.
+            _LOGGER.debug(
+                "deferring poll for %s while P2P live view is active",
+                self.creds.host,
+            )
+            if not self._force_light:
+                self._force_heavy = True
+            return self.data
         _LOGGER.debug("polling %s", self.creds.host)
         self._poll_count += 1
         # Heavy poll on first cycle, every 4th cycle, when explicitly requested
         # (e.g. after Night Mode change), or while the siren is sounding so we
-        # detect the camera's ~10s auto-stop promptly.
-        self._heavy = (
-            self._force_heavy
-            or (self._poll_count % 4 == 1)
-            or (self.data.siren_status == "1")
-        )
-        self._force_heavy = False
+        # detect the camera's ~10s auto-stop promptly. After a wake recovery,
+        # run a single light poll (get_status only) first so entities flip
+        # available quickly, then fetch heavy details on the next cycle.
+        if self._force_light:
+            self._force_light = False
+            self._heavy = False
+            self._force_heavy = True
+        else:
+            self._heavy = (
+                self._force_heavy
+                or (self._poll_count % 4 == 1 and not self._last_was_heavy)
+                or (self.data.siren_status == "1")
+            )
+            self._force_heavy = False
+        self._last_was_heavy = self._heavy
         data = OkamData()
         with self._watch_session(_SESSION_OPERATION_TIMEOUT) as watch:
             with self._lock:
@@ -591,11 +789,16 @@ class OkamCoordinator(DataUpdateCoordinator[OkamData]):
         return await asyncio.shield(task)
 
     async def _async_update_data(self) -> OkamData:
+        wake_gen = self._wake_gen
         try:
             version = self._osd_version
             data = await self._admit(
                 self._get_async_gate(), lambda: self.hass.async_add_executor_job(self._poll)
             )
+            self._last_poll_failed = False
+            self.power_state = CameraPowerState.AWAKE
+            if _status_is_low_power(data.status):
+                self.persist_classification(is_low_power=True)
             self._apply_update_interval(data)
             # HA adopts the returned snapshot synchronously on this event loop.
             if version != self._osd_version:
@@ -604,11 +807,18 @@ class OkamCoordinator(DataUpdateCoordinator[OkamData]):
                     data.camera_params["OSDEnable"] = self.data.camera_params["OSDEnable"]
             return data
         except OkamError as err:
+            if wake_gen == self._wake_gen:
+                self._last_poll_failed = True
+                if self.is_low_power:
+                    if self.power_state not in UNREACHABLE_STATES:
+                        self.power_state = CameraPowerState.SLEEPING
+                else:
+                    self.power_state = CameraPowerState.OFFLINE
             raise UpdateFailed(f"O-KAM camera unreachable: {err}") from err
 
     # -- command helpers for entities (run in executor) -----------------------
 
-    def run(self, fn, timeout=None) -> None:
+    def run(self, fn, timeout=None, replay=True) -> None:
         """Run a client command on the persistent session (executor context)."""
         with self._watch_session(
             timeout if timeout is not None else _SESSION_OPERATION_TIMEOUT
@@ -618,7 +828,7 @@ class OkamCoordinator(DataUpdateCoordinator[OkamData]):
                     self._drop_session()
                     raise OkamError("Camera session operation timed out")
                 try:
-                    self._call_with_retry(fn, watch)
+                    self._call_with_retry(fn, watch, replay=replay)
                 finally:
                     if self._is_watch_aborted(watch):
                         self._drop_session()
@@ -646,8 +856,37 @@ class OkamCoordinator(DataUpdateCoordinator[OkamData]):
         )
 
     def close(self) -> None:
-        self._closed = True
+        self._closing = True
+        self._stop_generation += 1
+        # A wake in flight during unload must not outlive the coordinator
+        # and fire refreshes/listener updates after close.
+        wake_task = self._wake_task
+        if wake_task is not None and not wake_task.done():
+            wake_task.cancel()
+        direction = self._panel_direction
+        if direction is not None:
+            # Direct executor cleanup can bypass the normal async unload path.
+            try:
+                if self.is_coexist:
+                    if not self._onvif_client().stop(PTZ_STOP_TIMEOUT):
+                        raise OkamError("Stop rejected")
+                else:
+                    if self._lock.locked():
+                        self._abort_active_session()
+                    self.run(
+                        lambda client, session: client.ptz_stop(session, direction),
+                        PTZ_STOP_TIMEOUT, replay=False,
+                    )
+            except (OSError, RuntimeError):
+                self._failed_stops.add("all" if self.is_coexist else direction)
+                _LOGGER.warning("Could not confirm panel Stop during close")
+            else:
+                self._confirm_stop("all" if self.is_coexist else direction)
         self.cancel_ptz_timer()
+        self._close_resources()
+
+    def _close_resources(self) -> None:
+        self._closed = True
         proxy = self.liveview_proxy
         self.liveview_proxy = None
         if proxy is not None:
@@ -663,6 +902,9 @@ class OkamCoordinator(DataUpdateCoordinator[OkamData]):
                 self._lock.release()
         else:
             self._abort_active_session()
+            if self._panel_direction is not None:
+                # A timed-out worker drops the aborted session as it unwinds.
+                return
             with self._lock:
                 self._drop_session()
 
@@ -671,21 +913,488 @@ class OkamCoordinator(DataUpdateCoordinator[OkamData]):
             self._ptz_stop_unsub()
             self._ptz_stop_unsub = None
 
+    async def async_stop_panel_on_unload(self) -> bool:
+        """Drain a hold through the bounded emergency lane before closing."""
+        self._closing = True
+        if self._panel_direction is not None:
+            try:
+                await self.async_ptz_service_stop(self._panel_direction)
+            except HomeAssistantError:
+                _LOGGER.warning("Could not confirm panel Stop during unload")
+                self.cancel_ptz_timer()
+                return False
+        return True
+
+    async def async_close_with_pending_stop(self) -> bool:
+        """Allow one more bounded Stop wait, joining any still-running attempt."""
+        if self._panel_direction is not None:
+            try:
+                await self.async_ptz_service_stop(self._panel_direction)
+            except HomeAssistantError:
+                _LOGGER.warning("Could not confirm panel Stop during close")
+        # Skip the synchronous fallback after the emergency lane's final attempt.
+        await self.hass.async_add_executor_job(self._close_resources)
+        return self._panel_direction is None
+
     def schedule_ptz_stop(self, delay: float, callback) -> None:
+        # Replacing a pending panel-hold stop must cancel the old HA timer,
+        # not just drop its unsubscribe handle.
         self.cancel_ptz_timer()
 
         async def _run(_now) -> None:
+            if self._ptz_stop_unsub is not unsubscribe:
+                return
             self._ptz_stop_unsub = None
             await callback()
 
-        self._ptz_stop_unsub = async_call_later(self.hass, delay, _run)
+        unsubscribe = async_call_later(self.hass, delay, _run)
+        self._ptz_stop_unsub = unsubscribe
 
     async def async_request_heavy_refresh(self) -> None:
         """Force the next refresh to run a heavy poll (params + light/siren)."""
         self._force_heavy = True
         await self.async_request_refresh()
 
+    async def async_request_wake_refresh(self) -> None:
+        """Drop any dead session and run a light-first refresh after wake."""
+        if self._closed:
+            return
+        self._wake_gen += 1
+        if self._lock.acquire(blocking=False):
+            try:
+                self._drop_session()
+            finally:
+                self._lock.release()
+        else:
+            self._abort_active_session()
+        self._last_poll_failed = False
+        self._force_light = True
+        self._force_heavy = False
+        self._initial_interval = self._base_update_interval
+        self.update_interval = self._base_update_interval
+        await self.async_request_refresh()
+
+    def _inc_wake_stat(self, key: str) -> None:
+        stats = getattr(self, "wake_stats", None)
+        if isinstance(stats, dict):
+            stats[key] = int(stats.get(key, 0)) + 1
+
+    def _set_wake_cloud_state(self, state_value: str) -> None:
+        stats = getattr(self, "wake_stats", None)
+        if isinstance(stats, dict):
+            stats["last_cloud_state"] = state_value
+
+    def _persisted_is_low_power(self) -> bool:
+        entry = getattr(self, "config_entry", None)
+        data = getattr(entry, "data", None)
+        return isinstance(data, Mapping) and data.get(CONF_IS_LOW_POWER) is True
+
+    def _is_wake_enabled(self) -> bool:
+        entry = getattr(self, "config_entry", None)
+        options = getattr(entry, "options", None)
+        return (
+            isinstance(options, Mapping)
+            and options.get(CONF_WAKE_ENABLED, DEFAULT_WAKE_ENABLED) is True
+        )
+
+    async def _async_probe_lan(self, timeout: float = _WAKE_LAN_PROBE_TIMEOUT) -> bool:
+        """Run a bounded encrypted PPPP UDP/32108 probe off the event loop."""
+        if self.creds.transport_uid:
+            return False
+        from .okam.session import probe_pppp_reachable
+
+        expected_fp = ""
+        entry = getattr(self, "config_entry", None)
+        data = getattr(entry, "data", None)
+        if isinstance(data, Mapping):
+            raw_fp = data.get(CONF_PPP_FINGERPRINT)
+            if isinstance(raw_fp, str):
+                expected_fp = raw_fp.strip().lower()
+                if expected_fp.startswith("ppp:"):
+                    expected_fp = expected_fp[4:]
+        return bool(
+            await self.hass.async_add_executor_job(
+                probe_pppp_reachable,
+                self.creds,
+                timeout,
+                expected_fp,
+            )
+        )
+
+    async def _probe_lan_until_awake(self, deadline: float) -> bool:
+        """Poll the camera on UDP/32108 until it answers or deadline expires."""
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            probe_timeout = min(_WAKE_LAN_PROBE_TIMEOUT, remaining)
+            if await self._async_probe_lan(timeout=probe_timeout):
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            await asyncio.sleep(min(_WAKE_LAN_PROBE_INTERVAL, remaining))
+
+    async def async_ensure_awake(
+        self, timeout: float = WAKE_TIMEOUT_SECONDS
+    ) -> WakeOutcome:
+        """Ensure a low-power PPPP camera is reachable on the LAN (single-flight).
+
+        Concurrent callers for the same config entry coalesce onto one in-flight
+        task so simultaneous live-view taps or button presses never double-wake.
+        Passive image/still paths must never call this method.
+        """
+        effective_timeout = max(0.05, float(timeout))
+        if self.creds.transport_uid:
+            return WakeOutcome(
+                status=WakeStatus.REFUSED_STATE,
+                lan_reachable=False,
+                message="Cloud wake is not supported for HLP2P cameras.",
+            )
+        if not self._persisted_is_low_power():
+            return WakeOutcome(
+                status=WakeStatus.ALREADY_AWAKE,
+                lan_reachable=None,
+                remaining_seconds=effective_timeout,
+            )
+        if not self._is_wake_enabled():
+            return WakeOutcome(
+                status=WakeStatus.NOT_ENABLED,
+                lan_reachable=None,
+                message=(
+                    "Cloud wake is disabled. Enable Allow cloud wake in this camera's "
+                    "Configure -> Camera settings -> Advanced options (or "
+                    "Configure -> Advanced if no menu is shown)."
+                ),
+            )
+
+        existing = self._wake_task
+        if existing is not None and not existing.done():
+            return await asyncio.shield(existing)
+
+        async def _runner() -> WakeOutcome:
+            try:
+                return await self._execute_ensure_awake(
+                    effective_timeout, enabled=True
+                )
+            finally:
+                current = asyncio.current_task()
+                if self._wake_task is current:
+                    self._wake_task = None
+
+        def _on_wake_done(done_task: asyncio.Task[WakeOutcome]) -> None:
+            if self._wake_task is done_task:
+                self._wake_task = None
+            if done_task.cancelled():
+                return
+            exc = done_task.exception()
+            if exc is not None:
+                _LOGGER.warning(
+                    "Unexpected error in wake task: %s",
+                    type(exc).__name__,
+                )
+
+        task = asyncio.create_task(_runner())
+        self._wake_task = task
+        task.add_done_callback(_on_wake_done)
+        return await asyncio.shield(task)
+
+    async def _execute_ensure_awake(
+        self, timeout: float, *, enabled: bool
+    ) -> WakeOutcome:
+        started = time.monotonic()
+        deadline = started + timeout
+        timeout_label = _format_timeout_label(timeout)
+
+        def _elapsed() -> float:
+            return max(0.0, time.monotonic() - started)
+
+        def _remaining() -> float:
+            return max(0.0, deadline - time.monotonic())
+
+        # Fast path: if the camera already answers on the LAN, skip cloud traffic.
+        fast_timeout = min(_WAKE_FAST_PROBE_TIMEOUT, max(0.05, _remaining()))
+        if await self._async_probe_lan(timeout=fast_timeout):
+            # A camera previously reported powered off / low battery / offline
+            # keeps every entity unavailable until a refresh runs. Answering
+            # on the LAN (e.g. after the user recharged it) must clear that
+            # state now instead of waiting for the next scheduled poll.
+            if self.power_state in UNREACHABLE_STATES or not self.last_update_success:
+                self.power_state = CameraPowerState.WAKING
+                await self.async_request_wake_refresh()
+            return WakeOutcome(
+                status=WakeStatus.ALREADY_AWAKE,
+                lan_reachable=True,
+                elapsed_seconds=_elapsed(),
+                remaining_seconds=_remaining(),
+                message="Camera is already reachable on the local network.",
+            )
+
+        did = (self.creds.vuid or "").strip()
+        if not did:
+            return WakeOutcome(
+                status=WakeStatus.FAILED,
+                lan_reachable=False,
+                elapsed_seconds=_elapsed(),
+                remaining_seconds=_remaining(),
+                message="Cannot wake camera: no stored device ID (VUID) is available.",
+            )
+
+        from .okam.wake import (
+            LiteOsWakeClient,
+            WakeError,
+            WakeNotRegisteredError,
+            WakeState,
+            WakeUnreachableError,
+        )
+        from .wake_store import async_get_wake_credentials
+
+        try:
+            did = LiteOsWakeClient._validate_did(did)
+        except ValueError:
+            return WakeOutcome(
+                status=WakeStatus.FAILED,
+                lan_reachable=False,
+                elapsed_seconds=_elapsed(),
+                remaining_seconds=_remaining(),
+                message="Cannot wake camera: stored device ID (VUID) is invalid.",
+            )
+
+        non_wakeable = {
+            WakeState.POWERED_OFF: (
+                CameraPowerState.POWERED_OFF,
+                "Camera reports powered off in the cloud; wake skipped.",
+            ),
+            WakeState.LOW_BATTERY_OFF: (
+                CameraPowerState.LOW_BATTERY_OFF,
+                "Camera reports low-battery shutdown in the cloud; recharge before waking.",
+            ),
+            WakeState.OFFLINE: (
+                CameraPowerState.OFFLINE,
+                "Camera reports offline in the cloud; wake skipped.",
+            ),
+        }
+
+        self._inc_wake_stat("attempts")
+        last_cloud_state: str | None = None
+        wake_sent = False
+        lan_reachable = False
+        lan_task: asyncio.Task[bool] | None = None
+        wake_task: asyncio.Task[Any] | None = None
+
+        try:
+            # Fetch wake credentials BEFORE the wake deadline starts. The
+            # first fetch downloads a ~42 MB SDK archive (its own 120 s
+            # budget in wake_store); running it inside the 20 s wake timeout
+            # would cancel slow downloads mid-stream, discard the partial
+            # file, and make every later wake retry from byte zero. Shield
+            # the fetch so a caller going away (e.g. a closed live-view tab)
+            # cannot abort a nearly finished download either.
+            try:
+                wake_creds = await asyncio.shield(
+                    async_get_wake_credentials(self.hass, enabled=enabled)
+                )
+            except TimeoutError:
+                self._inc_wake_stat("timeout")
+                return WakeOutcome(
+                    status=WakeStatus.TIMEOUT,
+                    lan_reachable=False,
+                    elapsed_seconds=_elapsed(),
+                    remaining_seconds=0.0,
+                    message="Timed out fetching cloud wake credentials.",
+                )
+            except WakeError:
+                self._inc_wake_stat("failures")
+                return WakeOutcome(
+                    status=WakeStatus.FAILED,
+                    lan_reachable=False,
+                    elapsed_seconds=_elapsed(),
+                    remaining_seconds=_remaining(),
+                    message="Could not load cloud wake credentials.",
+                )
+
+            if wake_creds is None:
+                self._inc_wake_stat("failures")
+                return WakeOutcome(
+                    status=WakeStatus.FAILED,
+                    lan_reachable=False,
+                    elapsed_seconds=_elapsed(),
+                    remaining_seconds=_remaining(),
+                    message=(
+                        "Cloud wake credentials are unavailable. Enable Allow cloud "
+                        "wake in Configure -> Camera settings -> Advanced options "
+                        "(or Configure -> Advanced if no menu is shown)."
+                    ),
+                )
+
+            # Start the wake deadline only now. Keep one client per
+            # credential set so its regional-host and wake-node caches
+            # survive between wakes (30 min node TTL).
+            started = time.monotonic()
+            deadline = started + timeout
+            if self._wake_client is None or self._wake_client_creds != wake_creds:
+                self._wake_client = LiteOsWakeClient(wake_creds)
+                self._wake_client_creds = wake_creds
+            client = self._wake_client
+
+            outer_budget = max(0.05, _remaining())
+            async with asyncio.timeout(outer_budget):
+                status_timeout = min(8.0, max(0.05, _remaining()))
+                status = await client.get_status(did, timeout=status_timeout)
+                last_cloud_state = status.state.value
+                self._set_wake_cloud_state(last_cloud_state)
+                if status.state in non_wakeable:
+                    power_state, msg = non_wakeable[status.state]
+                    self.power_state = power_state
+                    self._inc_wake_stat("refused")
+                    self.async_update_listeners()
+                    return WakeOutcome(
+                        status=WakeStatus.REFUSED_STATE,
+                        lan_reachable=False,
+                        cloud_state=last_cloud_state,
+                        wake_sent=False,
+                        elapsed_seconds=_elapsed(),
+                        remaining_seconds=_remaining(),
+                        message=msg,
+                    )
+
+                if _remaining() <= 0:
+                    raise TimeoutError
+
+                lan_task = asyncio.create_task(self._probe_lan_until_awake(deadline))
+                pending: set[asyncio.Task[Any]] = {lan_task}
+                # The fast LAN probe already failed above, so a cloud status
+                # of AWAKE here is stale (missed sleep transition on the wake
+                # node). Always send the wake push after a failed probe;
+                # genuinely refused states were handled just above.
+                wake_sent = True
+                wake_task = asyncio.create_task(
+                    client.wake(
+                        did,
+                        timeout=max(0.05, _remaining()),
+                        wait_for_awake=True,
+                    )
+                )
+                pending.add(wake_task)
+
+                try:
+                    while pending:
+                        done, pending = await asyncio.wait(
+                            pending, return_when=asyncio.FIRST_COMPLETED
+                        )
+                        if lan_task in done:
+                            lan_reachable = bool(lan_task.result())
+                            break
+                        if wake_task is not None and wake_task in done:
+                            result = wake_task.result()
+                            last_cloud_state = result.final_state.value
+                            self._set_wake_cloud_state(last_cloud_state)
+                            if (
+                                result.final_state in non_wakeable
+                                and not result.cloud_awake
+                            ):
+                                power_state, msg = non_wakeable[result.final_state]
+                                self.power_state = power_state
+                                self._inc_wake_stat("refused")
+                                self.async_update_listeners()
+                                return WakeOutcome(
+                                    status=WakeStatus.REFUSED_STATE,
+                                    lan_reachable=False,
+                                    cloud_state=last_cloud_state,
+                                    wake_sent=True,
+                                    elapsed_seconds=_elapsed(),
+                                    remaining_seconds=_remaining(),
+                                    message=msg,
+                                )
+                            # Cloud push alone is never authoritative; keep waiting
+                            # for the LAN discovery reply until the deadline expires.
+                finally:
+                    for task in (lan_task, wake_task):
+                        if task is not None and not task.done():
+                            task.cancel()
+                            with contextlib.suppress(asyncio.CancelledError, Exception):
+                                await task
+        except TimeoutError:
+            self._inc_wake_stat("timeout")
+            msg = f"Camera did not wake within {timeout_label}s."
+            _LOGGER.warning(
+                "%s (cloud_state=%s)", msg, last_cloud_state or "unknown"
+            )
+            return WakeOutcome(
+                status=WakeStatus.TIMEOUT,
+                lan_reachable=False,
+                cloud_state=last_cloud_state,
+                wake_sent=wake_sent,
+                elapsed_seconds=_elapsed(),
+                remaining_seconds=0.0,
+                message=msg,
+            )
+        except WakeNotRegisteredError:
+            self._inc_wake_stat("failures")
+            return WakeOutcome(
+                status=WakeStatus.FAILED,
+                lan_reachable=False,
+                cloud_state=last_cloud_state,
+                wake_sent=wake_sent,
+                elapsed_seconds=_elapsed(),
+                remaining_seconds=_remaining(),
+                message="This camera is not registered with the cloud wake service.",
+            )
+        except WakeUnreachableError:
+            self._inc_wake_stat("timeout")
+            return WakeOutcome(
+                status=WakeStatus.TIMEOUT,
+                lan_reachable=False,
+                cloud_state=last_cloud_state,
+                wake_sent=wake_sent,
+                elapsed_seconds=_elapsed(),
+                remaining_seconds=_remaining(),
+                message="Could not reach the cloud wake service.",
+            )
+        except WakeError:
+            self._inc_wake_stat("failures")
+            return WakeOutcome(
+                status=WakeStatus.FAILED,
+                lan_reachable=False,
+                cloud_state=last_cloud_state,
+                wake_sent=wake_sent,
+                elapsed_seconds=_elapsed(),
+                remaining_seconds=_remaining(),
+                message="Cloud wake request failed.",
+            )
+
+        if lan_reachable:
+            self._inc_wake_stat("success")
+            self._inc_wake_stat("lan_confirmed")
+            if not self._closed:
+                self.power_state = CameraPowerState.WAKING
+                await self.async_request_wake_refresh()
+            return WakeOutcome(
+                status=WakeStatus.WOKEN,
+                lan_reachable=True,
+                cloud_state=last_cloud_state,
+                wake_sent=wake_sent,
+                elapsed_seconds=_elapsed(),
+                remaining_seconds=_remaining(),
+                message="Camera woke and answered on the local network.",
+            )
+
+        self._inc_wake_stat("timeout")
+        msg = f"Camera did not wake within {timeout_label}s."
+        _LOGGER.warning("%s (cloud_state=%s)", msg, last_cloud_state or "unknown")
+        return WakeOutcome(
+            status=WakeStatus.TIMEOUT,
+            lan_reachable=False,
+            cloud_state=last_cloud_state,
+            wake_sent=wake_sent,
+            elapsed_seconds=_elapsed(),
+            remaining_seconds=0.0,
+            message=msg,
+        )
+
     def check_motor_start(self, *, nudge=False, owned=False):
+        if self._closing:
+            raise HomeAssistantError("O-KAM coordinator is closed")
         if self.ptz_stuck:
             raise HomeAssistantError("PTZ stop still pending. Retry Stop and wait for completion.")
         if self.ptz_stops or (self.ptz_busy and not owned):
@@ -694,12 +1403,29 @@ class OkamCoordinator(DataUpdateCoordinator[OkamData]):
             raise HomeAssistantError("PTZ busy. Wait for stop completion and retry.")
         return True
 
-    async def async_command(self, fn, *, motor=False, owned=False) -> None:
+    async def async_command(self, fn, *, motor=False, owned=False, replay=True) -> None:
         """Run a camera command from async context, with HA-friendly errors."""
+        generation = self._stop_generation
+
+        def check_generation():
+            if generation != self._stop_generation:
+                raise HomeAssistantError("Movement cancelled by Stop.")
+
+        def guarded(client, session):
+            # The executor may queue behind another worker or reconnect.
+            check_generation()
+            return fn(client, session)
+
         def dispatch():
             if motor:
+                check_generation()
                 self.check_motor_start(owned=owned)
-            return self.hass.async_add_executor_job(self.run, fn)
+            # Motor commands always run the generation guard, even when the
+            # caller also asks for single-send (replay=False).
+            target = guarded if motor else fn
+            if not replay:
+                return self.hass.async_add_executor_job(self.run, target, None, False)
+            return self.hass.async_add_executor_job(self.run, target)
 
         if motor:
             self.check_motor_start(owned=owned)
@@ -725,32 +1451,63 @@ class OkamCoordinator(DataUpdateCoordinator[OkamData]):
         if self._closed:
             raise HomeAssistantError("O-KAM coordinator is closed")
         self.check_motor_start(owned=True)
+        generation = self._stop_generation
+        client = self._onvif_client()
+
+        def check_cancelled():
+            if self._closing or generation != self._stop_generation:
+                raise HomeAssistantError("Movement cancelled by Stop.")
+
+        def dispatch():
+            check_cancelled()
+            return client.move(direction, speed, check_cancelled=check_cancelled)
+
         try:
-            ok = await self.hass.async_add_executor_job(
-                self._onvif_client().move, direction, speed
-            )
+            ok = await self.hass.async_add_executor_job(dispatch)
         except (OSError, RuntimeError) as err:
             raise HomeAssistantError(f"ONVIF PTZ move failed: {err}") from err
         if not ok:
             raise HomeAssistantError("ONVIF PTZ move rejected by camera")
 
-    async def async_ptz_service_move(self, direction, speed, onestep):
+    async def async_ptz_service_move(self, direction, speed, onestep, *, panel_hold=False):
         """Keep admission until the actual move and any racing stop settle."""
+        if onestep and self.is_coexist:
+            raise HomeAssistantError("Single step requires owner controls. Use a nudge button.")
         self.check_motor_start()
         self.ptz_busy = True
         self.ptz_owner = object()
         generation = self._stop_generation
 
+        dispatched = False
+
+        def p2p_move(client, session):
+            nonlocal dispatched
+            dispatched = True
+            client.ptz_move(session, direction, speed, onestep=onestep)
+
         async def move():
+            nonlocal dispatched, generation
             try:
+                if self._closing or generation != self._stop_generation:
+                    raise HomeAssistantError("Movement cancelled by Stop.")
+                if panel_hold:
+                    if self._panel_direction is not None:
+                        await self.async_ptz_service_stop(self._panel_direction)
+                        # Only our own Stop may precede the replacement hold.
+                        generation += 1
+                        if self._closing or generation != self._stop_generation:
+                            raise HomeAssistantError("Movement cancelled by Stop.")
+                    # The browser may disappear without ever sending pointerup.
+                    self.schedule_ptz_stop(5.0, lambda: self.async_ptz_service_stop(direction))
+                    self._panel_direction = direction
                 if self.is_coexist:
+                    dispatched = True
                     await self.async_onvif_move(direction, speed=max(0.1, speed / 10.0))
                 else:
-                    await self.async_command(lambda client, session: client.ptz_move(
-                        session, direction, speed, onestep=onestep), motor=True, owned=True)
+                    await self.async_command(p2p_move, motor=True, owned=True)
             finally:
                 try:
-                    if self._stop_generation != generation or self.ptz_stop_needed:
+                    if dispatched and (self._stop_generation != generation or self.ptz_stop_needed):
                         self.ptz_stop_needed = False
                         await self.async_ptz_service_stop(direction)
                 finally:
@@ -772,7 +1529,16 @@ class OkamCoordinator(DataUpdateCoordinator[OkamData]):
 
     @property
     def ptz_stuck(self) -> bool:
-        return bool(self._timed_out_stops)
+        return bool(self._timed_out_stops or self._failed_stops)
+
+    def _confirm_stop(self, direction):
+        if direction == "all":
+            self._failed_stops.clear()
+        else:
+            self._failed_stops.discard(direction)
+        if direction in ("all", self._panel_direction):
+            self._panel_direction = None
+            self.cancel_ptz_timer()
 
     async def _owned_stop(self, transport, operation, direction="all"):
         """A timed-out waiter never releases a dispatched stop's ownership."""
@@ -789,7 +1555,13 @@ class OkamCoordinator(DataUpdateCoordinator[OkamData]):
         async def _run_stop():
             nonlocal marked_stuck
             try:
-                return await operation()
+                result = await operation()
+            except BaseException:
+                self._failed_stops.add(direction)
+                raise
+            else:
+                self._confirm_stop(direction)
+                return result
             finally:
                 if timer is not None:
                     timer.cancel()
@@ -832,15 +1604,43 @@ class OkamCoordinator(DataUpdateCoordinator[OkamData]):
         return task.result()
 
     async def async_p2p_stop(self, fn, direction="all"):
+        def send():
+            dispatched = False
+
+            def stop(client, session):
+                nonlocal dispatched
+                dispatched = True
+                return fn(client, session)
+
+            # Preempt a poll or command before starting our own watchdog.
+            if self._lock.locked():
+                self._abort_active_session()
+            try:
+                self.run(stop, PTZ_STOP_TIMEOUT)
+            except OkamError:
+                if dispatched or self._closed:
+                    raise
+                # A timeout while queued invalidated the first watch. Keep
+                # ownership and give a fresh session one bounded attempt.
+                with self._watch_session(PTZ_STOP_TIMEOUT) as watch:
+                    if not self._lock.acquire(timeout=PTZ_STOP_TIMEOUT):
+                        raise OkamError("Stop lock timeout") from None
+                    try:
+                        self._drop_session()
+                        self._call_with_retry(stop, watch, replay=False)
+                    finally:
+                        try:
+                            self._drop_session()
+                        finally:
+                            self._lock.release()
+
         async def emergency():
             try:
                 await self._admit(
-                    self._emergency_gate, lambda: self.hass.async_add_executor_job(
-                        self.run, fn, PTZ_STOP_TIMEOUT
-                    )
+                    self._emergency_gate, lambda: self.hass.async_add_executor_job(send)
                 )
-            except OkamError as err:
-                raise HomeAssistantError("P2P stop failed") from err
+            except (OkamError, OSError) as err:
+                raise HomeAssistantError("P2P stop failed. Retry Stop.") from err
 
         await self._owned_stop("P2P", emergency, direction)
 
