@@ -362,7 +362,26 @@ class TestIntegrationPlumbingAndPersistence(unittest.IsolatedAsyncioTestCase):
         c_unhealthy.last_update_success = False
         e_unhealthy.runtime_data = c_unhealthy
         e_unloaded = _FakeEntry("e6", {"host": "198.51.100.15", "vuid": "V-6"})
-        entries = [e_pppp, e_hlp2p, e_ignored, e_disabled, e_unhealthy, e_unloaded]
+        e_sleeping = _FakeEntry("e7", {"host": "198.51.100.16", "vuid": "V-7"})
+        c_sleeping = _FakeCoordinator(e_sleeping)
+        c_sleeping.last_update_success = True
+        c_sleeping.power_state = "sleeping"
+        e_sleeping.runtime_data = c_sleeping
+        e_failed_poll = _FakeEntry("e8", {"host": "198.51.100.17", "vuid": "V-8"})
+        c_failed_poll = _FakeCoordinator(e_failed_poll)
+        c_failed_poll.last_update_success = True
+        c_failed_poll._last_poll_failed = True
+        e_failed_poll.runtime_data = c_failed_poll
+        entries = [
+            e_pppp,
+            e_hlp2p,
+            e_ignored,
+            e_disabled,
+            e_unhealthy,
+            e_unloaded,
+            e_sleeping,
+            e_failed_poll,
+        ]
         hass = MagicMock()
         hass.config_entries.async_entries.return_value = entries
         hass.config_entries.async_update_entry = MagicMock()
@@ -385,6 +404,8 @@ class TestIntegrationPlumbingAndPersistence(unittest.IsolatedAsyncioTestCase):
                         "198.51.100.13",
                         "198.51.100.14",
                         "198.51.100.15",
+                        "198.51.100.16",
+                        "198.51.100.17",
                     ],
                     {
                         "198.51.100.10": FP_SYNTH_A,
@@ -393,6 +414,8 @@ class TestIntegrationPlumbingAndPersistence(unittest.IsolatedAsyncioTestCase):
                         "198.51.100.13": FP_SYNTH_B,
                         "198.51.100.14": FP_SYNTH_B,
                         "198.51.100.15": FP_SYNTH_B,
+                        "198.51.100.16": FP_SYNTH_B,
+                        "198.51.100.17": FP_SYNTH_B,
                     },
                     {},
                 ),
@@ -410,6 +433,8 @@ class TestIntegrationPlumbingAndPersistence(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("ppp_fingerprint", e_disabled.data)
         self.assertNotIn("ppp_fingerprint", e_unhealthy.data)
         self.assertNotIn("ppp_fingerprint", e_unloaded.data)
+        self.assertNotIn("ppp_fingerprint", e_sleeping.data)
+        self.assertNotIn("ppp_fingerprint", e_failed_poll.data)
         hass.config_entries.async_update_entry.assert_not_called()
 
         # Different FP at same IP logs warning WITHOUT fingerprint value and KEEPS stored FP
@@ -829,10 +854,24 @@ class TestIntegrationPlumbingAndPersistence(unittest.IsolatedAsyncioTestCase):
     async def test_wizard_bulk_and_cloud_payload_paths_persist_fingerprint(self) -> None:
         _init_mod, _df_mod, cf_mod, _bulk_mod, _qr_mod = _load_init_and_cf()
 
-        # 1) Wizard user step backfills pre-filter entry at matching IP
+        # 1) Wizard user step backfills pre-filter entry at matching IP only when awake
         e_old = _FakeEntry("e1", {"host": "198.51.100.10", "vuid": "V-1"})
         c_old = _FakeCoordinator(e_old)
+        c_old.last_update_success = True
+        c_old._last_poll_failed = False
+        c_old.power_state = "awake"
         e_old.runtime_data = c_old
+        e_sleep = _FakeEntry("e1s", {"host": "198.51.100.11", "vuid": "V-1S"})
+        c_sleep = _FakeCoordinator(e_sleep)
+        c_sleep.last_update_success = True
+        c_sleep._last_poll_failed = False
+        c_sleep.power_state = "sleeping"
+        e_sleep.runtime_data = c_sleep
+        e_fail = _FakeEntry("e1f", {"host": "198.51.100.12", "vuid": "V-1F"})
+        c_fail = _FakeCoordinator(e_fail)
+        c_fail.last_update_success = True
+        c_fail._last_poll_failed = True
+        e_fail.runtime_data = c_fail
         flow = cf_mod.OkamConfigFlow()
         flow.context = {}
         flow.hass = MagicMock()
@@ -841,18 +880,30 @@ class TestIntegrationPlumbingAndPersistence(unittest.IsolatedAsyncioTestCase):
             return fn(*args)
 
         flow.hass.async_add_executor_job = _exec
-        flow._async_current_entries = lambda: [e_old]
+        flow._async_current_entries = lambda: [e_old, e_sleep, e_fail]
         with (
             patch.object(
                 cf_mod,
                 "_safe_discover_pppp_with_details",
-                return_value=(["198.51.100.10"], {"198.51.100.10": FP_SYNTH_A}, {}),
+                return_value=(
+                    ["198.51.100.10", "198.51.100.11", "198.51.100.12"],
+                    {
+                        "198.51.100.10": FP_SYNTH_A,
+                        "198.51.100.11": FP_SYNTH_B,
+                        "198.51.100.12": FP_SYNTH_B,
+                    },
+                    {},
+                ),
             ),
             patch.object(cf_mod, "_safe_discover_hlp2p", return_value={}),
         ):
             await flow.async_step_user()
         self.assertEqual(len(c_old.updates), 1)
         self.assertEqual(e_old.data["ppp_fingerprint"], FP_SYNTH_A)
+        self.assertEqual(len(c_sleep.updates), 0)
+        self.assertNotIn("ppp_fingerprint", e_sleep.data)
+        self.assertEqual(len(c_fail.updates), 0)
+        self.assertNotIn("ppp_fingerprint", e_fail.data)
 
         # 2) Bulk local adopt propagates ppp_fingerprint into BulkCameraPayload
         bflow = cf_mod.OkamConfigFlow()

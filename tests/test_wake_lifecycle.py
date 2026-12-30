@@ -996,10 +996,21 @@ class TestBatteryPollingAndWakeRefresh(unittest.IsolatedAsyncioTestCase):
             await coord.async_request_wake_refresh()
             # Release the aborted scheduled poll AFTER wake refresh set its flags.
             release_poll.set()
-            with self.assertRaises(_FakeUpdateFailed):
-                await stale_task
+            with self.assertLogs(coord_mod._LOGGER, level="DEBUG") as logs:
+                stale_result = await stale_task
+            self.assertIs(stale_result, coord.data)
             self.assertFalse(coord._last_poll_failed)
             self.assertEqual(coord.power_state, CameraPowerState.WAKING)
+            self.assertTrue(
+                any("DEBUG:" in line and "Ignoring aborted poll" in line for line in logs.output)
+            )
+            self.assertFalse(
+                any(
+                    level in line
+                    for line in logs.output
+                    for level in ("INFO:", "WARNING:", "ERROR:")
+                )
+            )
             # Now run the wake refresh poll.
             await coord._async_update_data()
 
@@ -1008,6 +1019,142 @@ class TestBatteryPollingAndWakeRefresh(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(seen_cfgs[0].discovery_timeout, 5.0)
         self.assertFalse(coord._last_poll_failed)
         self.assertEqual(coord.power_state, CameraPowerState.AWAKE)
+
+    async def test_sleeping_low_power_poll_returns_data_quietly_and_resets_interval(
+        self,
+    ) -> None:
+        const_mod, coord_mod, _entity_mod, _cred_mod = _load_coordinator_and_entity()
+        hass = _FakeHass()
+
+        async def _real_exec(target, *args):
+            return await asyncio.to_thread(target, *args)
+
+        hass.async_add_executor_job = _real_exec
+        entry = _make_entry(
+            data={
+                const_mod.CONF_HOST: "192.0.2.10",
+                const_mod.CONF_VUID: "BW4VUID01",
+                const_mod.CONF_IS_LOW_POWER: True,
+            }
+        )
+        creds = Credentials(
+            host="192.0.2.10", owner_password="pw", user_id="1", vuid="BW4VUID01"
+        )
+        coord = coord_mod.OkamCoordinator(hass, entry, creds)
+        snapshot = coord_mod.OkamData(status={"support_low_power": "8"})
+        coord.data = snapshot
+        coord.power_state = CameraPowerState.AWAKE
+        # Simulate siren 3s fast-poll interval before going to sleep.
+        coord.update_interval = datetime.timedelta(seconds=3)
+
+        with patch.object(
+            coord, "_poll", side_effect=coord_mod.OkamError("no discovery response")
+        ):
+            with self.assertLogs(coord_mod._LOGGER, level="DEBUG") as first_logs:
+                result1 = await coord._async_update_data()
+            self.assertIs(result1, snapshot)
+            self.assertTrue(coord._last_poll_failed)
+            self.assertEqual(coord.power_state, CameraPowerState.SLEEPING)
+            self.assertEqual(coord.update_interval, coord._base_update_interval)
+            self.assertTrue(
+                any("INFO:" in line and "sleeping" in line.lower() for line in first_logs.output)
+            )
+            self.assertFalse(
+                any("ERROR:" in line or "WARNING:" in line for line in first_logs.output)
+            )
+
+            # Subsequent sleeping polls stay quiet at DEBUG and reset sticky _initial_interval.
+            coord._initial_interval = coord._base_update_interval + datetime.timedelta(
+                seconds=7
+            )
+            coord.update_interval = coord._initial_interval
+            with self.assertLogs(coord_mod._LOGGER, level="DEBUG") as second_logs:
+                result2 = await coord._async_update_data()
+            self.assertIs(result2, snapshot)
+            self.assertTrue(coord._last_poll_failed)
+            self.assertEqual(coord.power_state, CameraPowerState.SLEEPING)
+            self.assertEqual(coord.update_interval, coord._base_update_interval)
+            self.assertTrue(
+                any("DEBUG:" in line and "still sleeping" in line.lower() for line in second_logs.output)
+            )
+            self.assertFalse(
+                any(
+                    level in line
+                    for line in second_logs.output
+                    for level in ("INFO:", "WARNING:", "ERROR:")
+                )
+            )
+
+    async def test_unreachable_mains_and_closed_polls_still_raise_update_failed(
+        self,
+    ) -> None:
+        const_mod, coord_mod, _entity_mod, _cred_mod = _load_coordinator_and_entity()
+        hass = _FakeHass()
+
+        async def _real_exec(target, *args):
+            return await asyncio.to_thread(target, *args)
+
+        hass.async_add_executor_job = _real_exec
+        creds = Credentials(
+            host="192.0.2.10", owner_password="pw", user_id="1", vuid="BW4VUID01"
+        )
+
+        # Low-power camera in UNREACHABLE_STATES still raises UpdateFailed.
+        for bad_state in (
+            CameraPowerState.OFFLINE,
+            CameraPowerState.POWERED_OFF,
+            CameraPowerState.LOW_BATTERY_OFF,
+        ):
+            entry_lp = _make_entry(
+                data={
+                    const_mod.CONF_HOST: "192.0.2.10",
+                    const_mod.CONF_VUID: "BW4VUID01",
+                    const_mod.CONF_IS_LOW_POWER: True,
+                }
+            )
+            coord_lp = coord_mod.OkamCoordinator(hass, entry_lp, creds)
+            coord_lp.power_state = bad_state
+            with patch.object(
+                coord_lp, "_poll", side_effect=coord_mod.OkamError("no discovery response")
+            ):
+                with self.assertRaises(_FakeUpdateFailed):
+                    await coord_lp._async_update_data()
+            self.assertTrue(coord_lp._last_poll_failed)
+            self.assertEqual(coord_lp.power_state, bad_state)
+
+        # Closed low-power coordinator still raises UpdateFailed.
+        entry_closed = _make_entry(
+            data={
+                const_mod.CONF_HOST: "192.0.2.10",
+                const_mod.CONF_VUID: "BW4VUID01",
+                const_mod.CONF_IS_LOW_POWER: True,
+            }
+        )
+        coord_closed = coord_mod.OkamCoordinator(hass, entry_closed, creds)
+        coord_closed._closed = True
+        with patch.object(
+            coord_closed, "_poll", side_effect=coord_mod.OkamError("coordinator closed")
+        ):
+            with self.assertRaises(_FakeUpdateFailed):
+                await coord_closed._async_update_data()
+
+        # Mains camera still raises UpdateFailed and marks OFFLINE.
+        entry_m = _make_entry(
+            entry_id="mains-1",
+            data={const_mod.CONF_HOST: "192.0.2.11", const_mod.CONF_VUID: "MAINS01"},
+        )
+        coord_m = coord_mod.OkamCoordinator(
+            hass,
+            entry_m,
+            Credentials(host="192.0.2.11", owner_password="pw", user_id="1", vuid="MAINS01"),
+        )
+        with patch.object(
+            coord_m, "_poll", side_effect=coord_mod.OkamError("no discovery response")
+        ):
+            with self.assertRaises(_FakeUpdateFailed):
+                await coord_m._async_update_data()
+        self.assertTrue(coord_m._last_poll_failed)
+        self.assertEqual(coord_m.power_state, CameraPowerState.OFFLINE)
 
 
 class TestWakeButtonAndOptionsAndDiagnostics(unittest.IsolatedAsyncioTestCase):

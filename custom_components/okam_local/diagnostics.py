@@ -143,6 +143,16 @@ async def async_get_config_entry_diagnostics(
     coordinator: OkamCoordinator = entry.runtime_data
     data = coordinator.data
     interval = coordinator.update_interval
+    raw_power_state = getattr(coordinator, "power_state", None)
+    power_state = (
+        (
+            str(raw_power_state.value)
+            if hasattr(raw_power_state, "value")
+            else str(raw_power_state)
+        )
+        if raw_power_state is not None
+        else None
+    )
     return {
         "entry": {
             "data": _redact_mapping(dict(entry.data)),
@@ -150,6 +160,7 @@ async def async_get_config_entry_diagnostics(
         },
         "coordinator": {
             "last_update_success": coordinator.last_update_success,
+            "power_state": power_state,
             "base_interval_seconds": (
                 coordinator._base_update_interval.total_seconds()
                 if hasattr(coordinator, "_base_update_interval") else None

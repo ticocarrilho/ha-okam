@@ -427,39 +427,42 @@ class OkamSession:
         if self.sock is None:
             raise OkamError("use session as a context manager")
         deadline = time.monotonic() + max(0.0, timeout)
-        while time.monotonic() < deadline:
-            remaining = max(0.01, min(0.25, deadline - time.monotonic()))
-            self.sock.settimeout(remaining)
-            try:
-                packet, address = self.sock.recvfrom(65535)
-            except TimeoutError:
-                continue
-            if address != self.peer:
-                continue
-            plain = self.cipher.decrypt(packet)
-            ptype = plain[:2]
-            if ptype == b"\xf1\x41":
-                self.sock.sendto(packet, address)
-                continue
-            if ptype == b"\xf1\x42":
-                self._send_p2p_rdy_ack(address)
-                continue
-            if ptype == b"\xf1\x43":
-                continue
-            if ptype == b"\xf1\xe0":
-                self.sock.sendto(self.cipher.encrypt(b"\xf1\xe1\x00\x00"), address)
-                continue
-            if ptype == b"\xf1\xf0":
-                raise OkamError("camera closed P2P session")
-            if ptype == b"\xf1\xd0" and plain[4:6] == b"\xd1\x00":
-                if len(plain) >= 8:
-                    self._ack(plain[6:8], channel=0)
-                continue
-            if ptype == b"\xf1\xd0" and plain[4:6] == b"\xd1\x01":
-                self._handle_media_drw(plain, address, capture=True)
-                queued = self.pop_media_frame()
-                if queued is not None:
-                    return queued
+        try:
+            while time.monotonic() < deadline:
+                remaining = max(0.01, min(0.25, deadline - time.monotonic()))
+                self.sock.settimeout(remaining)
+                try:
+                    packet, address = self.sock.recvfrom(65535)
+                except TimeoutError:
+                    continue
+                if address != self.peer:
+                    continue
+                plain = self.cipher.decrypt(packet)
+                ptype = plain[:2]
+                if ptype == b"\xf1\x41":
+                    self.sock.sendto(packet, address)
+                    continue
+                if ptype == b"\xf1\x42":
+                    self._send_p2p_rdy_ack(address)
+                    continue
+                if ptype == b"\xf1\x43":
+                    continue
+                if ptype == b"\xf1\xe0":
+                    self.sock.sendto(self.cipher.encrypt(b"\xf1\xe1\x00\x00"), address)
+                    continue
+                if ptype == b"\xf1\xf0":
+                    raise OkamError("camera closed P2P session")
+                if ptype == b"\xf1\xd0" and plain[4:6] == b"\xd1\x00":
+                    if len(plain) >= 8:
+                        self._ack(plain[6:8], channel=0)
+                    continue
+                if ptype == b"\xf1\xd0" and plain[4:6] == b"\xd1\x01":
+                    self._handle_media_drw(plain, address, capture=True)
+                    queued = self.pop_media_frame()
+                    if queued is not None:
+                        return queued
+        except OSError as err:
+            raise OkamError(f"P2P media socket error: {err}") from err
         return self.pop_media_frame()
 
     # -- low level -----------------------------------------------------------
@@ -670,11 +673,14 @@ class OkamSession:
         errors: list[str] = []
         replay = path.lstrip("/").partition("?")[0] not in SINGLE_SEND
         attempts = self.config.retries if replay else 1
-        for attempt in range(attempts):
-            try:
-                return self._request_once(request, expect, grace=grace, replay=replay)
-            except OkamError as err:
-                errors.append(str(err))
+        try:
+            for attempt in range(attempts):
+                try:
+                    return self._request_once(request, expect, grace=grace, replay=replay)
+                except OkamError as err:
+                    errors.append(str(err))
+        except OSError as err:
+            raise OkamError(f"P2P session socket error: {err}") from err
         raise OkamError(f"request failed after {attempts} attempts: {errors[-1]}")
 
     def _request_once(

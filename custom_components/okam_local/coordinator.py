@@ -807,6 +807,34 @@ class OkamCoordinator(DataUpdateCoordinator[OkamData]):
                     data.camera_params["OSDEnable"] = self.data.camera_params["OSDEnable"]
             return data
         except OkamError as err:
+            if self.is_low_power and not self._closed:
+                if wake_gen != self._wake_gen:
+                    _LOGGER.debug(
+                        "Ignoring aborted poll for %s during wake refresh: %s",
+                        self.creds.host,
+                        err,
+                    )
+                    return self.data
+                self._last_poll_failed = True
+                if self.power_state in UNREACHABLE_STATES:
+                    raise UpdateFailed(f"O-KAM camera unreachable: {err}") from err
+                prev_state = self.power_state
+                self.power_state = CameraPowerState.SLEEPING
+                if self.update_interval != self._base_update_interval:
+                    self.update_interval = self._base_update_interval
+                if prev_state != CameraPowerState.SLEEPING:
+                    _LOGGER.info(
+                        "Low-power camera %s did not respond; assuming sleeping (%s)",
+                        self.creds.host,
+                        err,
+                    )
+                else:
+                    _LOGGER.debug(
+                        "Low-power camera %s still sleeping: %s",
+                        self.creds.host,
+                        err,
+                    )
+                return self.data
             if wake_gen == self._wake_gen:
                 self._last_poll_failed = True
                 if self.is_low_power:
@@ -1115,11 +1143,12 @@ class OkamCoordinator(DataUpdateCoordinator[OkamData]):
         # Fast path: if the camera already answers on the LAN, skip cloud traffic.
         fast_timeout = min(_WAKE_FAST_PROBE_TIMEOUT, max(0.05, _remaining()))
         if await self._async_probe_lan(timeout=fast_timeout):
-            # A camera previously reported powered off / low battery / offline
-            # keeps every entity unavailable until a refresh runs. Answering
-            # on the LAN (e.g. after the user recharged it) must clear that
-            # state now instead of waiting for the next scheduled poll.
-            if self.power_state in UNREACHABLE_STATES or not self.last_update_success:
+            # A camera previously sleeping, waking, or reported unreachable
+            # (powered off / low battery / offline) may have last_update_success
+            # still True while sleeping. Answering on the LAN (e.g. after PIR
+            # wake or recharge) must refresh its state now instead of waiting
+            # for the next scheduled poll.
+            if self.power_state != CameraPowerState.AWAKE or not self.last_update_success:
                 self.power_state = CameraPowerState.WAKING
                 await self.async_request_wake_refresh()
             return WakeOutcome(

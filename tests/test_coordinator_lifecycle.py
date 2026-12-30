@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import socket
 import sys
 import threading
 import time
@@ -19,7 +20,8 @@ if str(COMPONENT_DIR) not in sys.path:
     sys.path.insert(0, str(COMPONENT_DIR))
 
 from okam.cipher import P2PCipher  # noqa: E402
-from okam.session import Credentials, OkamSession, SessionConfig  # noqa: E402
+from okam.hlp2p import Hlp2pSession  # noqa: E402
+from okam.session import Credentials, OkamError, OkamSession, SessionConfig  # noqa: E402
 
 
 def _load_coordinator_module():
@@ -1389,3 +1391,140 @@ class TestSessionDeadline(unittest.IsolatedAsyncioTestCase):
         session._hlp2p = MagicMock()
         session.abort()
         session._hlp2p.sock.close.assert_called_once()
+
+    def test_okam_session_request_abort_real_socket_raises_okam_error_promptly(self):
+        peer_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        cli_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            peer_sock.bind(("127.0.0.1", 0))
+            peer_sock.settimeout(1.5)
+            cli_sock.bind(("127.0.0.1", 0))
+            session = OkamSession(
+                Credentials(host="127.0.0.1", owner_password="pw", user_id="1"),
+                SessionConfig(request_timeout=5.0, retries=3, grace_window=0.1),
+            )
+            session.sock = cli_sock
+            session.peer = peer_sock.getsockname()
+
+            attempts = 0
+            orig_once = session._request_once
+
+            def _counting_once(*args, **kwargs):
+                nonlocal attempts
+                attempts += 1
+                return orig_once(*args, **kwargs)
+
+            session._request_once = _counting_once  # type: ignore[method-assign]
+            outcome: dict[str, BaseException] = {}
+
+            def _worker():
+                try:
+                    session.request("get_status.cgi", [("a", "1")])
+                except BaseException as exc:  # noqa: BLE001
+                    outcome["exc"] = exc
+
+            started = time.monotonic()
+            t = threading.Thread(target=_worker, daemon=True)
+            t.start()
+            # Wait until the real request packet arrives so worker is past drain and in recvfrom.
+            peer_sock.recvfrom(65535)
+            time.sleep(0.02)
+            session.abort()
+            t.join(timeout=1.5)
+            elapsed = time.monotonic() - started
+
+            self.assertFalse(t.is_alive(), "request() hung after abort()")
+            self.assertLess(elapsed, 1.0)
+            self.assertEqual(attempts, 1, "request() must not retry on dead socket")
+            exc = outcome.get("exc")
+            self.assertIsInstance(exc, OkamError)
+            self.assertIn("P2P session socket error", str(exc))
+        finally:
+            peer_sock.close()
+            cli_sock.close()
+
+    def test_okam_session_read_media_frame_abort_real_socket_raises_okam_error_promptly(self):
+        peer_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        cli_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            peer_sock.bind(("127.0.0.1", 0))
+            cli_sock.bind(("127.0.0.1", 0))
+            session = OkamSession(
+                Credentials(host="127.0.0.1", owner_password="pw", user_id="1"),
+                SessionConfig(request_timeout=5.0, retries=3, grace_window=0.1),
+            )
+            session.sock = cli_sock
+            session.peer = peer_sock.getsockname()
+            outcome: dict[str, BaseException] = {}
+
+            def _worker():
+                try:
+                    session.read_media_frame(timeout=5.0)
+                except BaseException as exc:  # noqa: BLE001
+                    outcome["exc"] = exc
+
+            started = time.monotonic()
+            t = threading.Thread(target=_worker, daemon=True)
+            t.start()
+            time.sleep(0.05)
+            session.abort()
+            t.join(timeout=1.5)
+            elapsed = time.monotonic() - started
+
+            self.assertFalse(t.is_alive(), "read_media_frame() hung after abort()")
+            self.assertLess(elapsed, 1.0)
+            exc = outcome.get("exc")
+            self.assertIsInstance(exc, OkamError)
+            self.assertIn("P2P media socket error", str(exc))
+        finally:
+            peer_sock.close()
+            cli_sock.close()
+
+    def test_hlp2p_session_request_abort_real_socket_raises_okam_error_promptly(self):
+        peer_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        cli_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            peer_sock.bind(("127.0.0.1", 0))
+            peer_sock.settimeout(1.5)
+            cli_sock.bind(("127.0.0.1", 0))
+            creds = Credentials(
+                host="127.0.0.1",
+                owner_password="pw",
+                user_id="1",
+                transport_uid="VPTN-123456-ABCDE",
+            )
+            hlp = Hlp2pSession(
+                creds,
+                SessionConfig(request_timeout=5.0, retries=3, grace_window=0.1),
+            )
+            hlp._sess_key = hlp._session_key(1)
+            hlp.sock = cli_sock
+            hlp.peer = peer_sock.getsockname()
+            wrapper = OkamSession(creds, hlp.config)
+            wrapper._hlp2p = hlp
+            outcome: dict[str, BaseException] = {}
+
+            def _worker():
+                try:
+                    hlp.request("get_status.cgi", [("a", "1")])
+                except BaseException as exc:  # noqa: BLE001
+                    outcome["exc"] = exc
+
+            started = time.monotonic()
+            t = threading.Thread(target=_worker, daemon=True)
+            t.start()
+            # Wait until real HLP2P packet arrives so worker is past drain and in recvfrom.
+            peer_sock.recvfrom(65535)
+            time.sleep(0.02)
+            wrapper.abort()
+            t.join(timeout=1.5)
+            elapsed = time.monotonic() - started
+
+            self.assertFalse(t.is_alive(), "Hlp2pSession.request() hung after abort()")
+            self.assertLess(elapsed, 1.0)
+            exc = outcome.get("exc")
+            self.assertIsInstance(exc, OkamError)
+            self.assertIn("HLP2P session socket error", str(exc))
+        finally:
+            peer_sock.close()
+            cli_sock.close()

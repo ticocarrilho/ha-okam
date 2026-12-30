@@ -145,6 +145,7 @@ class TestDiagnosticsRedaction(unittest.IsolatedAsyncioTestCase):
         coord = types.SimpleNamespace(
             data=data,
             last_update_success=True,
+            power_state=types.SimpleNamespace(value="sleeping"),
             update_interval=None,
             _base_update_interval=types.SimpleNamespace(total_seconds=lambda: 30),
             go2rtc_enabled=True,
@@ -175,6 +176,10 @@ class TestDiagnosticsRedaction(unittest.IsolatedAsyncioTestCase):
 
         payload = await self.diag_mod.async_get_config_entry_diagnostics(None, entry)
         self.assertEqual(payload["coordinator"]["base_interval_seconds"], 30)
+        self.assertEqual(payload["coordinator"]["power_state"], "sleeping")
+        coord.power_state = None
+        payload_none = await self.diag_mod.async_get_config_entry_diagnostics(None, entry)
+        self.assertIsNone(payload_none["coordinator"]["power_state"])
         serialized = json.dumps(payload, sort_keys=True)
 
         self.assertIn(self.const_mod.CONF_GO2RTC_URL, self.diag_mod.TO_REDACT)

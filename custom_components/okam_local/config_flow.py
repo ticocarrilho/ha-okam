@@ -152,6 +152,7 @@ from .okam.session import (
     is_ok_result,
     parse_vars,
 )
+from .okam.snapshot_cache import CameraPowerState
 from .qr_session import (
     DEFAULT_QR_ADOPT_STAGGER_SECONDS,
     QR_SESSION_TTL_SECONDS,
@@ -387,6 +388,11 @@ def _backfill_ppp_fingerprints(
         ):
             continue
         if getattr(coordinator, "last_update_success", True) is False:
+            continue
+        if getattr(coordinator, "_last_poll_failed", False) is True:
+            continue
+        power_state = getattr(coordinator, "power_state", None)
+        if power_state is not None and power_state != CameraPowerState.AWAKE:
             continue
         _LOGGER.debug(
             "Backfilling PPPP discovery fingerprint for configured camera at %s",

@@ -312,72 +312,79 @@ class Hlp2pSession:
         hdr_8 = b"\x01\x0a\x00\x00" + struct.pack("<I", len(req_bytes))
 
         # Drain any stale frames before issuing the new request
-        self.sock.settimeout(0.01)
-        drain_deadline = time.monotonic() + 0.1
-        while time.monotonic() < drain_deadline:
-            try:
-                self.sock.recvfrom(65535)
-            except TimeoutError:
-                break
-
-        self.sock.settimeout(0.25)
-        attempts = 1 if path.lstrip("/").partition("?")[0] in SINGLE_SEND else self.config.retries
-        for attempt in range(attempts):
-            f_hdr = self._wrap_0d(hdr_8)
-            f_req = self._wrap_0d(req_bytes)
-            self.sock.sendto(b"\x0b\x00\x00", self.peer)
-            self.sock.sendto(f_hdr, self.peer)
-            self.sock.sendto(f_req, self.peer)
-
-            deadline = time.monotonic() + self.config.request_timeout
-            grace_until: float | None = None
-            frags: dict[int, tuple[int, dict[int, bytes]]] = {}
-            decoded_chunks: list[str] = []
-            seen_fseq: set[int] = set()
-
-            while time.monotonic() < deadline:
-                if grace_until is not None and time.monotonic() >= grace_until:
-                    break
-                if grace_until is not None and grace_window < 0.25:
-                    self.sock.settimeout(max(0.02, grace_window))
+        try:
+            self.sock.settimeout(0.01)
+            drain_deadline = time.monotonic() + 0.1
+            while time.monotonic() < drain_deadline:
                 try:
-                    pkt, _addr = self.sock.recvfrom(65535)
+                    self.sock.recvfrom(65535)
                 except TimeoutError:
+                    break
+
+            self.sock.settimeout(0.25)
+            attempts = (
+                1
+                if path.lstrip("/").partition("?")[0] in SINGLE_SEND
+                else self.config.retries
+            )
+            for attempt in range(attempts):
+                f_hdr = self._wrap_0d(hdr_8)
+                f_req = self._wrap_0d(req_bytes)
+                self.sock.sendto(b"\x0b\x00\x00", self.peer)
+                self.sock.sendto(f_hdr, self.peer)
+                self.sock.sendto(f_req, self.peer)
+
+                deadline = time.monotonic() + self.config.request_timeout
+                grace_until: float | None = None
+                frags: dict[int, tuple[int, dict[int, bytes]]] = {}
+                decoded_chunks: list[str] = []
+                seen_fseq: set[int] = set()
+
+                while time.monotonic() < deadline:
+                    if grace_until is not None and time.monotonic() >= grace_until:
+                        break
+                    if grace_until is not None and grace_window < 0.25:
+                        self.sock.settimeout(max(0.02, grace_window))
+                    try:
+                        pkt, _addr = self.sock.recvfrom(65535)
+                    except TimeoutError:
+                        continue
+                    if _addr != self.peer or not pkt:
+                        continue
+                    if pkt[0] == 0x0B:
+                        self.sock.sendto(b"\x0c", self.peer)
+                        continue
+                    if pkt[0] != 0x0D or len(pkt) < 14:
+                        continue
+                    # Control channel only (pkt[3] == 0)
+                    if pkt[3] != 0:
+                        continue
+                    pkt_seq = struct.unpack("!H", pkt[1:3])[0]
+                    self._send_ack(pkt_seq)
+                    fseq = struct.unpack("!H", pkt[5:7])[0]
+                    frag_idx = struct.unpack("!H", pkt[9:11])[0]
+                    frag_cnt = struct.unpack("!H", pkt[11:13])[0]
+                    if frag_cnt == 0 or frag_idx >= frag_cnt or fseq in seen_fseq:
+                        continue
+                    entry = frags.setdefault(fseq, (frag_cnt, {}))
+                    entry[1][frag_idx] = pkt[13:]
+                    if len(entry[1]) == frag_cnt:
+                        seen_fseq.add(fseq)
+                        blob = b"".join(entry[1][i] for i in range(frag_cnt))
+                        text = self._decrypt_reassembled(blob)
+                        if text and text not in decoded_chunks:
+                            decoded_chunks.append(text)
+                            combined = "\n".join(decoded_chunks)
+                            if re.search(r"result=\s*-\d+", combined):
+                                raise OkamError(f"{path} failed: {combined.strip()[:120]}")
+                            if expect in combined:
+                                grace_until = time.monotonic() + grace_window
+                if decoded_chunks:
+                    combined = "\n".join(decoded_chunks)
+                    if expect in combined or "result=" in combined:
+                        return combined
+                if attempt + 1 < attempts:
                     continue
-                if _addr != self.peer or not pkt:
-                    continue
-                if pkt[0] == 0x0B:
-                    self.sock.sendto(b"\x0c", self.peer)
-                    continue
-                if pkt[0] != 0x0D or len(pkt) < 14:
-                    continue
-                # Control channel only (pkt[3] == 0)
-                if pkt[3] != 0:
-                    continue
-                pkt_seq = struct.unpack("!H", pkt[1:3])[0]
-                self._send_ack(pkt_seq)
-                fseq = struct.unpack("!H", pkt[5:7])[0]
-                frag_idx = struct.unpack("!H", pkt[9:11])[0]
-                frag_cnt = struct.unpack("!H", pkt[11:13])[0]
-                if frag_cnt == 0 or frag_idx >= frag_cnt or fseq in seen_fseq:
-                    continue
-                entry = frags.setdefault(fseq, (frag_cnt, {}))
-                entry[1][frag_idx] = pkt[13:]
-                if len(entry[1]) == frag_cnt:
-                    seen_fseq.add(fseq)
-                    blob = b"".join(entry[1][i] for i in range(frag_cnt))
-                    text = self._decrypt_reassembled(blob)
-                    if text and text not in decoded_chunks:
-                        decoded_chunks.append(text)
-                        combined = "\n".join(decoded_chunks)
-                        if re.search(r"result=\s*-\d+", combined):
-                            raise OkamError(f"{path} failed: {combined.strip()[:120]}")
-                        if expect in combined:
-                            grace_until = time.monotonic() + grace_window
-            if decoded_chunks:
-                combined = "\n".join(decoded_chunks)
-                if expect in combined or "result=" in combined:
-                    return combined
-            if attempt + 1 < attempts:
-                continue
+        except OSError as err:
+            raise OkamError(f"HLP2P session socket error: {err}") from err
         raise OkamError(f"no HLP2P response for {path}")

@@ -565,6 +565,49 @@ class TestWakeOrchestrator(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(coord.power_state, CameraPowerState.WAKING)
         fake_store.async_get_wake_credentials.assert_not_awaited()
 
+    async def test_already_awake_fast_path_refreshes_from_sleeping_and_waking(self) -> None:
+        fake_store = types.ModuleType("custom_components.okam_local.wake_store")
+        fake_store.async_get_wake_credentials = AsyncMock()
+        const_mod, coord_mod, _btn, _cam, stubs = _load_stack(
+            fake_store=fake_store,
+            fake_session_probe=lambda *_a, **_kw: True,
+        )
+        hass = _FakeHass()
+        entry = _make_entry(
+            data={
+                const_mod.CONF_HOST: "192.0.2.10",
+                const_mod.CONF_VUID: "BW4TESTVUID",
+                const_mod.CONF_IS_LOW_POWER: True,
+            },
+            options={const_mod.CONF_WAKE_ENABLED: True},
+        )
+        creds = Credentials(
+            host="192.0.2.10", owner_password="pw", user_id="1", vuid="BW4TESTVUID"
+        )
+        for state in (CameraPowerState.SLEEPING, CameraPowerState.WAKING):
+            coord = coord_mod.OkamCoordinator(hass, entry, creds)
+            coord.power_state = state
+            coord.last_update_success = True
+            coord.async_request_wake_refresh = AsyncMock()
+            with patch.dict(sys.modules, stubs):
+                outcome = await coord.async_ensure_awake(timeout=2.0)
+            self.assertEqual(outcome.status, coord_mod.WakeStatus.ALREADY_AWAKE)
+            self.assertTrue(outcome.lan_reachable)
+            coord.async_request_wake_refresh.assert_awaited_once()
+            self.assertEqual(coord.power_state, CameraPowerState.WAKING)
+
+        # Already AWAKE with last_update_success=True skips redundant refresh.
+        coord_awake = coord_mod.OkamCoordinator(hass, entry, creds)
+        coord_awake.power_state = CameraPowerState.AWAKE
+        coord_awake.last_update_success = True
+        coord_awake.async_request_wake_refresh = AsyncMock()
+        with patch.dict(sys.modules, stubs):
+            outcome = await coord_awake.async_ensure_awake(timeout=2.0)
+        self.assertEqual(outcome.status, coord_mod.WakeStatus.ALREADY_AWAKE)
+        coord_awake.async_request_wake_refresh.assert_not_awaited()
+        self.assertEqual(coord_awake.power_state, CameraPowerState.AWAKE)
+        fake_store.async_get_wake_credentials.assert_not_awaited()
+
     async def test_slow_credential_fetch_succeeds_outside_wake_budget(self) -> None:
         # The first credential fetch downloads a ~42 MB SDK archive with its
         # own 120 s budget. A fetch slower than the 20 s wake timeout must
