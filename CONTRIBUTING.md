@@ -38,6 +38,17 @@ AI-assisted PRs are welcome as long as you personally reviewed every line of the
 
    Both checks must pass. You can also run targeted checks while iterating, for example `pytest tests/test_manifest_and_translations.py`.
    If you use `pre-commit`, install the repo's local hooks with `pre-commit install` (configured in `.pre-commit-config.yaml`).
+
+   For the optional offline Home Assistant Core smoke test (`tests/core_smoke.py`), use a separate
+   Python environment compatible with Home Assistant Core (Python 3.13) with
+   `pytest-homeassistant-custom-component` installed (which provides `homeassistant`,
+   `pytest-asyncio`, and `pytest`; tested with `homeassistant` 2026.2.3,
+   `pytest-homeassistant-custom-component` 0.13.316, `pytest-asyncio` 1.3.0, and `pytest` 9.0.0;
+   `PyTurboJPEG` is optional for the smoke test):
+
+   ```bash
+   python -m pytest -o asyncio_mode=auto tests/core_smoke.py
+   ```
 4. Keep PRs focused on one change at a time, and fill out the PR checklist when opening a pull request.
 
 ## Cutting a release

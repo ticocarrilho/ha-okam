@@ -8,6 +8,8 @@ Auth is the camera web password (rtsp_password in the config entry).
 from __future__ import annotations
 
 import asyncio
+import copy
+import dataclasses
 import inspect
 import logging
 import shutil
@@ -245,19 +247,20 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
             name = f"okam_{vuid}_{suffix}"
             src = f"rtsp://admin:{encoded_pwd}@{host}:{port}/tcp/{path}"
             try:
-                async with session.put(
-                    f"{go2rtc_url}/api/streams",
-                    params={"name": name, "src": src},
-                    timeout=5,
-                ) as resp:
-                    if resp.status not in (200, 201, 204):
-                        _LOGGER.warning(
-                            "go2rtc registration failed for %s: HTTP %s",
-                            name,
-                            resp.status,
-                        )
-                        g2_enabled = False
-                        continue
+                async with asyncio.timeout(5):
+                    async with session.put(
+                        f"{go2rtc_url}/api/streams",
+                        params={"name": name, "src": src},
+                        timeout=5,
+                    ) as resp:
+                        if resp.status not in (200, 201, 204):
+                            _LOGGER.warning(
+                                "go2rtc registration failed for %s: HTTP %s",
+                                name,
+                                resp.status,
+                            )
+                            g2_enabled = False
+                            break
             except (ClientError, TimeoutError) as err:
                 _LOGGER.warning(
                     "go2rtc registration error for %s: %s",
@@ -301,6 +304,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
     )
 
 
+_GO2RTC_SNAPSHOT_TOTAL_TIMEOUT_SECONDS = 8.5
+_GO2RTC_FRAME_TIMEOUT_SECONDS = 3.0
+_GO2RTC_REREGISTER_TIMEOUT_SECONDS = 2.0
+_GO2RTC_REREGISTER_COOLDOWN_SECONDS = 30.0
+
+
 class OkamCamera(OkamEntity, Camera):
     _attr_icon = "mdi:video"
     _attr_supported_features = CameraEntityFeature.STREAM
@@ -315,8 +324,18 @@ class OkamCamera(OkamEntity, Camera):
         self._go2rtc_url = go2rtc_url
         self._go2rtc_name = go2rtc_name
         self._stream_url = self._direct_url
+        self._reregister_task: asyncio.Task[object] | None = None
+        self._last_reregister_attempt: float | None = None
+        self._removed = False
+        self._snapshot_tasks: set[asyncio.Task[object]] = set()
+        self._removal_cancelled_tasks: set[asyncio.Task[object]] = set()
+        self._fresh_keyframe_stream: object | None = None
+        self._needs_fresh_keyframe = False
+        self._fresh_keyframe_gen = 0
 
     async def stream_source(self) -> str | None:
+        if self._removed:
+            return None
         return self._stream_url
 
     @property
@@ -324,36 +343,380 @@ class OkamCamera(OkamEntity, Camera):
         """Use go2rtc's frame API when available; otherwise fall back to HA's stream engine."""
         return not bool(self._go2rtc_url)
 
-    async def async_camera_image(self, width: int | None = None,
-                                 height: int | None = None) -> bytes | None:
-        """Grab a JPEG through go2rtc's frame API (go2rtc pulls the RTSP)."""
-        if not self._go2rtc_url:
+    async def _async_stop_stream(self, stream: object) -> None:
+        """Stop only this entity's stream and clean providers without mutating shared prefs."""
+        label = self._go2rtc_name or self.entity_id or self._attr_name
+        # HA 2026.2.3 Stream.stop() skips stopping the worker when
+        # dynamic_stream_settings.preload_stream is True, and CameraPreferences
+        # shares that dataclass instance across reloads. Detach a copy before
+        # disabling preload so shared preferences remain intact.
+        dynamic_settings = getattr(stream, "dynamic_stream_settings", None)
+        if getattr(dynamic_settings, "preload_stream", False) is True:
+            if dataclasses.is_dataclass(dynamic_settings) and not isinstance(
+                dynamic_settings, type
+            ):
+                detached = dataclasses.replace(dynamic_settings, preload_stream=False)
+            else:
+                detached = copy.copy(dynamic_settings)
+                if detached is not dynamic_settings:
+                    detached.preload_stream = False
+            if detached is not dynamic_settings:
+                stream.dynamic_stream_settings = detached
+
+        remove_provider = getattr(stream, "remove_provider", None)
+        outputs_fn = getattr(stream, "outputs", None)
+        providers: list[object] = []
+        if callable(outputs_fn):
+            try:
+                outputs = outputs_fn()
+                if isinstance(outputs, Mapping):
+                    providers = list(outputs.values())
+            except Exception as err:  # noqa: BLE001 - best-effort cleanup
+                _LOGGER.debug(
+                    "stream outputs lookup during removal failed for %s: %s",
+                    label,
+                    type(err).__name__,
+                )
+
+        removed_any = False
+        remove_failed = False
+        if callable(remove_provider) and providers:
+            for provider in providers:
+                try:
+                    res = remove_provider(provider)
+                    if inspect.isawaitable(res):
+                        await res
+                    removed_any = True
+                except Exception as err:  # noqa: BLE001 - best-effort cleanup
+                    remove_failed = True
+                    _LOGGER.debug(
+                        "stream provider removal failed for %s: %s",
+                        label,
+                        type(err).__name__,
+                    )
+
+        # Stream.remove_provider() calls stop() when the last provider is removed.
+        # Call stop() directly when there were no providers, provider cleanup failed,
+        # or outputs remain attached.
+        has_remaining_outputs = False
+        if callable(outputs_fn):
+            try:
+                has_remaining_outputs = bool(outputs_fn())
+            except Exception:  # noqa: BLE001 - best-effort cleanup
+                has_remaining_outputs = True
+        stop = getattr(stream, "stop", None)
+        if callable(stop) and (
+            not removed_any or remove_failed or has_remaining_outputs
+        ):
+            try:
+                res = stop()
+                if inspect.isawaitable(res):
+                    await res
+            except Exception as err:  # noqa: BLE001 - best-effort cleanup
+                _LOGGER.debug(
+                    "stream stop during removal failed for %s: %s",
+                    label,
+                    type(err).__name__,
+                )
+
+    async def _async_fallback_stream_image(
+        self,
+        width: int | None,
+        height: int | None,
+        label: str,
+        deadline: float,
+    ) -> bytes | None:
+        """Grab a still through HA's stream engine (direct RTSP decode).
+
+        Used when the go2rtc frame API fails: HA's camera stills dispatch
+        never retries the other path, so returning None there is a hard
+        500. Decoding the direct RTSP URL via the entity's own stream
+        degrades gracefully instead. Never raises non-cancellation errors.
+        """
+        if self._removed:
             return None
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            _LOGGER.warning(
+                "stream still fallback skipped for %s: no snapshot budget left",
+                label,
+            )
+            return None
+        late_stream_to_stop: object | None = None
+        tried_create = False
+        try:
+            async with asyncio.timeout(remaining):
+                stream = getattr(self, "stream", None)
+                created = False
+                if not stream:
+                    # Camera.async_create_stream() already serializes creation
+                    # with self._create_stream_lock in Home Assistant Core.
+                    create = getattr(self, "async_create_stream", None)
+                    if create is None:
+                        return None
+                    tried_create = True
+                    stream = await create()
+                    created = stream is not None
+                    if self._removed:
+                        if stream is not None and getattr(self, "stream", None) is stream:
+                            self.stream = None
+                            late_stream_to_stop = stream
+                        return None
+                if not stream or self._removed:
+                    return None
+                get_image = getattr(stream, "async_get_image", None)
+                if get_image is None:
+                    return None
+                # Stream.async_get_image() adds the HLS output before the first
+                # keyframe arrives, and KeyFrameConverter keeps its previous JPEG.
+                # Persist the fresh-keyframe requirement on the entity across
+                # concurrent calls and timeouts until a wait returns a valid JPEG.
+                if stream is not self._fresh_keyframe_stream:
+                    self._fresh_keyframe_stream = stream
+                    self._needs_fresh_keyframe = False
+                outputs_fn = getattr(stream, "outputs", None)
+                has_active_output = bool(outputs_fn()) if callable(outputs_fn) else True
+                is_available = getattr(stream, "available", True) is not False
+                must_wait = created or not has_active_output or not is_available
+                if must_wait:
+                    self._needs_fresh_keyframe = True
+                    self._fresh_keyframe_gen += 1
+                wait_for_keyframe = self._needs_fresh_keyframe
+                wait_gen = self._fresh_keyframe_gen
+                data = await get_image(
+                    width=width,
+                    height=height,
+                    wait_for_next_keyframe=wait_for_keyframe,
+                )
+                if self._removed:
+                    return None
+                if data is None and not wait_for_keyframe:
+                    # Active output exists but no frame has been decoded yet;
+                    # wait for the next keyframe within the remaining deadline.
+                    self._needs_fresh_keyframe = True
+                    self._fresh_keyframe_gen += 1
+                    wait_for_keyframe = True
+                    wait_gen = self._fresh_keyframe_gen
+                    data = await get_image(
+                        width=width,
+                        height=height,
+                        wait_for_next_keyframe=True,
+                    )
+                    if self._removed:
+                        return None
+                if isinstance(data, bytearray):
+                    data = bytes(data)
+                valid = isinstance(data, bytes) and data[:2] == b"\xff\xd8"
+                if (
+                    valid
+                    and wait_for_keyframe
+                    and self._fresh_keyframe_stream is stream
+                    and self._fresh_keyframe_gen == wait_gen
+                ):
+                    self._needs_fresh_keyframe = False
+                return data if valid else None
+        except Exception as err:  # noqa: BLE001 - fallback must never raise
+            _LOGGER.warning(
+                "stream still fallback failed for %s: %s", label, type(err).__name__
+            )
+            return None
+        finally:
+            if late_stream_to_stop is None and self._removed and tried_create:
+                current_stream = getattr(self, "stream", None)
+                if current_stream is not None:
+                    self.stream = None
+                    late_stream_to_stop = current_stream
+            if late_stream_to_stop is not None:
+                await self._async_stop_stream(late_stream_to_stop)
+
+    async def _async_reregister_go2rtc(self, label: str, session=None) -> None:
+        """Best-effort go2rtc re-registration after a failed frame grab.
+
+        A go2rtc restart drops registered streams (frame grab -> 404);
+        re-registering lets later stills succeed without an entry reload.
+        Never raises non-cancellation errors, never logs credential material.
+        """
+        if self._removed or not self._go2rtc_url or not self._go2rtc_name:
+            return
+        try:
+            if session is None:
+                session = async_get_clientsession(self.hass)
+            async with asyncio.timeout(_GO2RTC_REREGISTER_TIMEOUT_SECONDS):
+                async with session.put(
+                    f"{self._go2rtc_url}/api/streams",
+                    params={"name": self._go2rtc_name, "src": self._direct_url},
+                    timeout=_GO2RTC_REREGISTER_TIMEOUT_SECONDS,
+                ) as resp:
+                    if resp.status not in (200, 201, 204):
+                        _LOGGER.debug(
+                            "go2rtc re-registration for %s returned HTTP %s",
+                            label,
+                            resp.status,
+                        )
+        except asyncio.CancelledError:
+            raise
+        except Exception as err:  # noqa: BLE001 - best-effort only
+            _LOGGER.debug(
+                "go2rtc re-registration for %s failed: %s", label, type(err).__name__
+            )
+
+    def _schedule_reregister_go2rtc(self, label: str, session=None) -> None:
+        """Schedule a throttled, single-flight background go2rtc re-registration."""
+        if self._removed or not self._go2rtc_url or not self._go2rtc_name:
+            return
+        existing = self._reregister_task
+        if existing is not None and not existing.done():
+            return
+        now = time.monotonic()
+        if (
+            self._last_reregister_attempt is not None
+            and (now - self._last_reregister_attempt)
+            < _GO2RTC_REREGISTER_COOLDOWN_SECONDS
+        ):
+            return
+        self._last_reregister_attempt = now
+
+        def _on_done(done_task: asyncio.Task[object]) -> None:
+            if self._reregister_task is done_task:
+                self._reregister_task = None
+            if not done_task.cancelled():
+                done_task.exception()
+
+        task = asyncio.create_task(
+            self._async_reregister_go2rtc(label, session=session)
+        )
+        self._reregister_task = task
+        task.add_done_callback(_on_done)
+
+    def _on_snapshot_task_done(self, done_task: asyncio.Task[object]) -> None:
+        self._snapshot_tasks.discard(done_task)
+        if not done_task.cancelled():
+            done_task.exception()
+
+    async def _async_camera_image_impl(
+        self,
+        width: int | None = None,
+        height: int | None = None,
+    ) -> bytes | None:
+        if self._removed or not self._go2rtc_url:
+            return None
+        deadline = time.monotonic() + _GO2RTC_SNAPSHOT_TOTAL_TIMEOUT_SECONDS
         session = async_get_clientsession(self.hass)
         frame_src = self._go2rtc_name or self._direct_url
         label = self._go2rtc_name or self.entity_id or self._attr_name
+        go2rtc_answered = False
+        go2rtc_status: int | None = None
+        frame_timeout = min(
+            _GO2RTC_FRAME_TIMEOUT_SECONDS, max(0.0, deadline - time.monotonic())
+        )
         try:
-            async with session.get(
-                f"{self._go2rtc_url}/api/frame.jpeg",
-                params={"src": frame_src},
-                timeout=12,
-            ) as resp:
-                if resp.status != 200:
-                    _LOGGER.warning(
-                        "go2rtc frame grab failed for %s: HTTP %s",
-                        label,
-                        resp.status,
-                    )
-                    return None
-                data = await resp.read()
+            async with asyncio.timeout(frame_timeout):
+                async with session.get(
+                    f"{self._go2rtc_url}/api/frame.jpeg",
+                    params={"src": frame_src},
+                    timeout=frame_timeout,
+                ) as resp:
+                    go2rtc_answered = True
+                    go2rtc_status = resp.status
+                    if resp.status != 200:
+                        _LOGGER.warning(
+                            "go2rtc frame grab failed for %s: HTTP %s",
+                            label,
+                            resp.status,
+                        )
+                    else:
+                        raw = await resp.read()
+                        if self._removed:
+                            return None
+                        if isinstance(raw, bytearray):
+                            raw = bytes(raw)
+                        if isinstance(raw, bytes) and raw[:2] == b"\xff\xd8":
+                            self._last_reregister_attempt = None
+                            return raw
+                        _LOGGER.warning(
+                            "go2rtc frame grab returned non-JPEG for %s (%d bytes)",
+                            label,
+                            len(raw) if isinstance(raw, (bytes, bytearray)) else 0,
+                        )
         except Exception as err:  # noqa: BLE001 - report and degrade
             _LOGGER.warning(
                 "go2rtc frame grab error for %s: %s",
                 label,
                 type(err).__name__,
             )
+        if self._removed:
             return None
-        return data if data[:2] == b"\xff\xd8" else None
+        # go2rtc path failed. If go2rtc answered over HTTP (and not an auth
+        # error), heal its stream registration in the background without
+        # burning the snapshot deadline.
+        if go2rtc_answered and go2rtc_status not in (401, 403):
+            self._schedule_reregister_go2rtc(label, session=session)
+        return await self._async_fallback_stream_image(
+            width, height, label, deadline=deadline
+        )
+
+    async def async_camera_image(self, width: int | None = None,
+                                 height: int | None = None) -> bytes | None:
+        """Grab a JPEG through go2rtc's frame API (go2rtc pulls the RTSP).
+
+        On any go2rtc failure, fall back immediately to HA's stream engine
+        within a shared deadline shorter than HA's 10s snapshot timeout. When
+        go2rtc answered over HTTP (excluding auth failures 401/403), schedule
+        a throttled background re-registration so later stills can recover.
+        """
+        if self._removed or not self._go2rtc_url:
+            return None
+        caller_task = asyncio.current_task()
+        initial_cancelling = (
+            caller_task.cancelling() if caller_task is not None else 0
+        )
+        task = asyncio.create_task(self._async_camera_image_impl(width, height))
+        self._snapshot_tasks.add(task)
+        task.add_done_callback(self._on_snapshot_task_done)
+        try:
+            return await task
+        except asyncio.CancelledError:
+            external_cancel = (
+                caller_task is not None
+                and caller_task.cancelling() > initial_cancelling
+            )
+            if not external_cancel and task in self._removal_cancelled_tasks:
+                return None
+            if not task.done():
+                task.cancel()
+            raise
+        finally:
+            self._removal_cancelled_tasks.discard(task)
+
+    async def async_will_remove_from_hass(self) -> None:
+        """Cancel in-flight go2rtc work and preserve base HA teardown."""
+        self._removed = True
+        self._fresh_keyframe_stream = None
+        self._needs_fresh_keyframe = False
+        current = asyncio.current_task()
+        tasks: list[asyncio.Task[object]] = []
+        task = self._reregister_task
+        self._reregister_task = None
+        if task is not None and task is not current and not task.done():
+            task.cancel()
+            tasks.append(task)
+        for snap_task in list(self._snapshot_tasks):
+            if snap_task is not current and not snap_task.done():
+                self._removal_cancelled_tasks.add(snap_task)
+                snap_task.cancel()
+                tasks.append(snap_task)
+        self._snapshot_tasks.clear()
+        try:
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+        finally:
+            try:
+                stream = getattr(self, "stream", None)
+                if stream is not None:
+                    self.stream = None
+                    await self._async_stop_stream(stream)
+            finally:
+                await super().async_will_remove_from_hass()
 
 
 class OkamP2PSnapshotCamera(OkamEntity, Camera):

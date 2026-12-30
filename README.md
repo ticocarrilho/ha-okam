@@ -115,6 +115,11 @@ limitations, see [Features and roadmap](docs/features-and-roadmap.md).
   **Configure -> Camera settings -> Advanced**, or **Configure -> Advanced** when no menu is shown), wake the camera manually, or check
   [Debug logging](docs/debug-logging.md). For cameras with RTSP disabled, try the diagnostic
   **Enable RTSP / ONVIF** button.
+- **Snapshots or thumbnails failing (while controls work):** built-in stream snapshots depend on
+  Home Assistant's stream engine. If RTSP snapshots fail, configure an external `go2rtc` instance
+  under **Configure -> Camera settings -> Advanced** (or **Configure -> Advanced** when no menu is
+  shown) to serve snapshots via go2rtc (Home Assistant live view continues to use the camera's
+  direct RTSP stream). See the [go2rtc guide](docs/go2rtc.md).
 - **Reporting a bug:** use **Download diagnostics** on the device page and review the file
   for private information before attaching it to your issue. See [Debug logging](docs/debug-logging.md).
 
@@ -127,7 +132,7 @@ limitations, see [Features and roadmap](docs/features-and-roadmap.md).
 - [WAN blocking guide](docs/wan-blocking.md) - keep cameras offline at your router
 - [RTSP & Frigate guide](docs/rtsp-frigate.md) - RTSP streams, ONVIF, and network video recorder
   (NVR) config
-- [go2rtc guide](docs/go2rtc.md) - low-latency WebRTC and snapshots
+- [go2rtc guide](docs/go2rtc.md) - external snapshots and optional WebRTC
 - [Debug logging](docs/debug-logging.md) - diagnostics and logs
 - [Firmware dump guide](docs/firmware-dump.md) - back up your own camera firmware
 - [Protocol reference](docs/protocol/cgi-reference.md),

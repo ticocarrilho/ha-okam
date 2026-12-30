@@ -290,7 +290,7 @@
               "wake_enabled": "Allow cloud wake (battery cameras)"
             },
             "data_description": {
-              "go2rtc_url": "Optional (for example http://go2rtc:1984). Leave blank to use Home Assistant's built-in stream.",
+              "go2rtc_url": "Optional. Enter a go2rtc URL for snapshots, such as http://go2rtc:1984. Leave blank for built-in snapshots. Live view uses the camera stream.",
               "login_token": "Filled automatically during setup. Leave unchanged unless restoring.",
               "event_port": "Used only when Home Assistant runs HTTPS (default 3002; camera cannot use TLS).",
               "event_strict_peer": "Optional hardening. Leave off if Docker NAT rewrites the camera source IP.",
@@ -468,8 +468,8 @@
   },
   "issues": {
     "go2rtc_recommended": {
-      "title": "O-KAM camera: could not reach configured go2rtc URL",
-      "description": "Home Assistant could not connect to the External go2rtc URL you set in Configure, so it fell back to the built-in stream. Check your go2rtc URL in Configure, or clear it to use the built-in stream."
+      "title": "O-KAM camera: could not register streams with configured go2rtc URL",
+      "description": "Home Assistant is using built-in snapshots because go2rtc setup failed. Check the External go2rtc URL in Configure, including any sign-in details in the URL. Reload the camera entry to retry, or clear the URL to keep using built-in snapshots."
     },
     "telnet_closure": {
       "title": "Check maintenance access on {camera}",

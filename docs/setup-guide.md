@@ -331,5 +331,5 @@ In **Full Local** mode, the camera does not need internet access, though its fir
 ## Next steps
 
 - **Frigate / NVR**: see the [RTSP & Frigate guide](rtsp-frigate.md).
-- **Sub-second WebRTC live view**: see the [go2rtc guide](go2rtc.md) (built-in HA stream works out of the box; external `go2rtc` is opt-in under **Configure -> Camera settings -> Advanced** (or **Configure -> Advanced** when no menu is shown)).
+- **External snapshots and optional WebRTC setup:** Set **External go2rtc URL** under **Configure -> Camera settings -> Advanced** (or **Configure -> Advanced** when no menu is shown). Home Assistant uses its built-in stream when a go2rtc snapshot fails. Live view still uses the camera's direct RTSP source. See the [go2rtc guide](go2rtc.md) for separate WebRTC setup.
 - **Troubleshooting & bug reports**: see the [Debug logging guide](debug-logging.md). If streams do not load on an older setup, enable and press **Enable RTSP / ONVIF** in the device's **Diagnostic** card (disabled by default).
