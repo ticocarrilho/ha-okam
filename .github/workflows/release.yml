@@ -158,35 +158,60 @@ jobs:
           releases_file="${RUNNER_TEMP}/releases-after-create.json"
           release_json="${RUNNER_TEMP}/release.json"
           body_file="${RUNNER_TEMP}/release-body.md"
+          readback_err_file="${RUNNER_TEMP}/readback-gh-err.txt"
+          fetch_err_file="${RUNNER_TEMP}/readback-fetch-err.txt"
 
           # releases/tags/{tag} returns 404 for drafts, so resolve the draft ID from the list API.
-          gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" > "$releases_file"
-          release_id="$(RELEASES_FILE="$releases_file" python3 - <<'PY'
+          # A newly created draft can take a few seconds to appear in list responses,
+          # so retry the read-only lookup. The resolver exits 2 when the draft is not
+          # visible yet (retryable) and 1 for every other failure (fatal).
+          max_attempts=12
+          release_id=""
+          for attempt in $(seq 1 "$max_attempts"); do
+            release_id=""
+            rc=0
+            if gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" > "$releases_file" 2> "$readback_err_file"; then
+              release_id="$(RELEASES_FILE="$releases_file" ATTEMPT="$attempt" MAX_ATTEMPTS="$max_attempts" python3 - <<'PY'
           import json
           import os
           import pathlib
           import sys
 
           tag = os.environ["TAG"]
+          attempt = os.environ.get("ATTEMPT", "?")
+          max_attempts = os.environ.get("MAX_ATTEMPTS", "12")
           raw = pathlib.Path(os.environ["RELEASES_FILE"]).read_text(encoding="utf-8")
           decoder = json.JSONDecoder()
           pos = 0
           matches = []
-          while pos < len(raw):
-              while pos < len(raw) and raw[pos].isspace():
-                  pos += 1
-              if pos >= len(raw):
-                  break
-              page, pos = decoder.raw_decode(raw, pos)
-              if not isinstance(page, list):
-                  print(
-                      f"::error::Unexpected releases API payload type: {type(page).__name__}",
-                      file=sys.stderr,
-                  )
-                  sys.exit(1)
-              for release in page:
-                  if release.get("tag_name") == tag and release.get("draft") is True:
-                      matches.append(release)
+          try:
+              while pos < len(raw):
+                  while pos < len(raw) and raw[pos].isspace():
+                      pos += 1
+                  if pos >= len(raw):
+                      break
+                  page, pos = decoder.raw_decode(raw, pos)
+                  if not isinstance(page, list):
+                      print(
+                          f"::error::Unexpected releases API payload type: {type(page).__name__}",
+                          file=sys.stderr,
+                      )
+                      sys.exit(1)
+                  for release in page:
+                      if release.get("tag_name") == tag and release.get("draft") is True:
+                          matches.append(release)
+          except json.JSONDecodeError as err:
+              print(
+                  f"::error::Could not parse releases list response for {tag}: {err}",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          if len(matches) == 0:
+              print(
+                  f"Draft release for {tag} not visible yet (attempt {attempt}/{max_attempts}).",
+                  file=sys.stderr,
+              )
+              sys.exit(2)
           if len(matches) != 1:
               print(
                   f"::error::Expected exactly 1 draft release for tag {tag}, found {len(matches)}. "
@@ -194,13 +219,59 @@ jobs:
                   file=sys.stderr,
               )
               sys.exit(1)
-          print(matches[0]["id"])
+          rid = matches[0].get("id")
+          if isinstance(rid, bool) or not isinstance(rid, int) or rid <= 0:
+              print(
+                  f"::error::Draft release for {tag} has invalid id {rid!r}.",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          print(rid)
           PY
-          )"
-          echo "release_id=${release_id}" >> "$GITHUB_OUTPUT"
+          )" || rc=$?
+            else
+              rc=2
+              echo "Release list request failed (attempt ${attempt}/${max_attempts}): $(cat "$readback_err_file")"
+            fi
+            if [ "$rc" -eq 0 ]; then
+              break
+            fi
+            if [ "$rc" -ne 2 ]; then
+              exit 1
+            fi
+            if [ "$attempt" -lt "$max_attempts" ]; then
+              echo "Draft release not visible yet, retrying lookup in 5 seconds..."
+              sleep 5
+            fi
+          done
+          if ! [[ "$release_id" =~ ^[0-9]+$ ]]; then
+            echo "::error::Draft release for ${TAG} still not visible after ${max_attempts} attempts. Refusing to publish."
+            if [ -s "$readback_err_file" ]; then
+              cat "$readback_err_file"
+            fi
+            exit 1
+          fi
 
-          # Read back the draft release by ID via the REST API.
-          gh api "repos/${GITHUB_REPOSITORY}/releases/${release_id}" > "$release_json"
+          # Read back the draft release by ID via the REST API. Retry briefly because
+          # the fetch can lag the list response that just resolved the ID.
+          fetch_ok=0
+          for attempt in $(seq 1 5); do
+            if gh api "repos/${GITHUB_REPOSITORY}/releases/${release_id}" > "$release_json" 2> "$fetch_err_file"; then
+              fetch_ok=1
+              break
+            fi
+            if [ "$attempt" -lt 5 ]; then
+              echo "Draft fetch by ID failed (attempt ${attempt}/5), retrying in 3 seconds..."
+              sleep 3
+            fi
+          done
+          if [ "$fetch_ok" -ne 1 ]; then
+            echo "::error::Failed to fetch draft release ${release_id} for ${TAG} after 5 attempts. Refusing to publish."
+            if [ -s "$fetch_err_file" ]; then
+              cat "$fetch_err_file"
+            fi
+            exit 1
+          fi
           RELEASE_JSON="$release_json" BODY_FILE="$body_file" python3 - <<'PY'
           import json
           import os
@@ -251,6 +322,7 @@ jobs:
               sys.exit(1)
           print("Read-back release body matches the reviewed notes file.")
           PY
+          echo "release_id=${release_id}" >> "$GITHUB_OUTPUT"
       # No assets are built today. If assets are added later, upload them to
       # the draft release (steps.readback.outputs.release_id) before publishing:
       # immutable releases cannot take assets after publication.
