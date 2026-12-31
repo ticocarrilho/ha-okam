@@ -3,6 +3,22 @@
 This project controls real cameras over a custom protocol. The rules below exist because
 several of them were learned the hard way (a batched probe once factory-reset a camera).
 
+## Orientation
+
+Local-first Home Assistant integration for O-KAM / VStarCam cameras in `custom_components/okam_local/` (domain `okam_local`, entry point `__init__.py`).
+
+- `coordinator.py`: polling, power state, and wake orchestration.
+- `camera.py`: camera entities, streams, and stills.
+- `config_flow.py`, `flow_validation.py`, `cloud_matching.py`, `qr_session.py`: setup, cloud-matching, and QR adoption flows.
+- `credential_store.py`, `wake_store.py`, `okam/recovery.py`: credential persistence, wake key storage, and crash-safe ownership recovery records.
+- Platforms (`entity.py`, `const.py`): `binary_sensor.py`, `sensor.py`, `light.py`, `switch.py`, `select.py`, `number.py`, `button.py`, `text.py`, `image.py`.
+- `okam/`: pure-Python protocol package (`session.py`, `hlp2p.py`, `cipher.py`, `commands.py`, `discovery.py`, `onvif.py`, `nvr.py`, `wake.py`, `adopt.py`, `cloud_import.py`, `livestream.py`, `liveview_proxy.py`, `push_ini.py`, `qr.py`, `event_parser.py`, `snapshot_cache.py`, `placeholders.py`).
+- Helpers: `local_detection.py` and `event_receiver.py` (local push motion), `diagnostics.py` (redacted diagnostics), `wifi_migration.py` (Wi-Fi migration/rediscovery), and `bulk_setup.py` (multi-entry setup).
+- Tests: `tests/` (`pytest` suite) plus `tests/core_smoke.py` (offline Home Assistant Core smoke checks).
+- Docs: user guides in `docs/*.md` (`docs/setup-guide.md` is the main user guide); canonical protocol facts in `docs/protocol/` (`docs/protocol/cgi-reference.md` for live-verified behavior, `docs/protocol/research.md` index for research).
+
+Start by reading this file, then the `docs/protocol/` section relevant to your task, before touching protocol code.
+
 ## Commands
 - Tests: `pytest`
 - Lint: `ruff check`
@@ -20,6 +36,17 @@ Both must be green before finishing any task.
    (on cameras not designated for it), `set_users.cgi` (on cameras not designated for it),
    `set_wifi.cgi`, `set_network.cgi`, `set_mqtt_iot_cfg.cgi`, and `trans_cmd_string.cgi?cmd=4117`
    (deletes `/system/param/vuid*` and `factory.ini`).
+   - **Designated camera:** a camera is designated for a destructive or credential-changing command
+     only when the maintainer has explicitly named that specific device for that action in the
+     current task conversation, or it is listed in a user-managed local file outside the repo that
+     the maintainer points to. Never infer designation from discovery results, display name, IP, or
+     a previous task. If designation is unclear, treat the camera as NOT designated and the command
+     as forbidden without explicit human approval for that specific call.
+   - **Preflight checklist:** before any destructive or credential-changing command, confirm target
+     identity against maintainer-provided entry data, confirm approval covers this exact command and
+     camera, confirm backup state per rule 3, and stop and ask if any item is unclear.
+   - **Enforcement status:** these `AGENTS.md` rules are guidance only; a runtime or tooling guard
+     that blocks forbidden commands is future hardening work, not present today.
 3. **Never test against a camera you do not own or lack explicit permission to control.**
    Protocol experiments can alter device state; assume every camera is someone's production
    device. Keep a full flash backup before risky experiments on any camera.
@@ -31,39 +58,36 @@ Both must be green before finishing any task.
 
 ## Protocol rules (learned, encoded here so agents don't re-learn)
 
-5. **CGI auth shape & trailing `&`:** `loginuse=admin&loginpas=<owner_password>&user=admin&pwd=888888&userId=<uid>&`.
-   The `pwd` field must be the device P2P password (`888888` factory default), NOT the owner
-   password - motor CGIs silently no-op otherwise while returning generic `ok`. Every CGI query
-   string MUST end with a trailing `&` (firmware `0x432fcc` fails with `"not find &"` otherwise).
-   Also in `decoder_control.cgi`, `onestep` is strictly required (`0x4157f8` silently skips
-   `SendMotoCmd` without it) and `motor_speed` is ignored.
-   In `set_ipc_binding_info.cgi`, `"security"` MUST be present (hardcoded `"0"*32` is fine;
-   omitting it fails `0x43dce4`).
-6. **Responses fragment and duplicate.** CGI responses arrive across multiple UDP frames and are
-   duplicated 2-7x, out of order. Parse by content, never by order. Match request-to-response by
-   sequence number only when the frame layout has been confirmed for that endpoint.
-7. **Telnet streams stall around 4 MB per write.** Transfers from the camera over telnet must be
-   chunked (512 KB or less per `dd | base64`).
-8. **The stock app stomps camera-side alarm config on every connect** (`set_alarm` with its own
-   saved values). Anything the integration asserts may be overwritten by an app session.
-9. **Two different factory resets:** P2P software `restore_factory.cgi` (`0x43b624`) keeps WiFi;
-   hardware button reset (and the separate HTTP `cgicontrol.c` handler `0x4159d0`) wipes WiFi too.
-   Never assume which one a user did.
-10. **RTSP/ONVIF unlock & `DualAuthentication=2`:** after factory reset, `system.ini` offsets
-    `0xf8e`/`0xf8f` are `0`. Unlocking RTSP (`10554`/`10555`) + ONVIF (`10080`) without reboot
-    requires 3 `set_users.cgi` calls (`OwnerUser`/`OwnerPwd`, then `ExUser`/`ExPwd`/`ExUserSwitch=1`
-    twice). Once `DualAuthentication=2` is active, every session MUST call `eye4_authentication.cgi`
-    (`login_token`) or privileged CGIs return `result=-2`.
-11. **Cloud-free QR WiFi provisioning:** use the `"RS"` ("Old App") JSON shape
-    `{"BS":"","RS":"<SSID>","P":"<PWD>","U":"<uid>"}` with NO `"A"` key. Including `"A"` sets
-    `area != 0`, which triggers a vendor cloud bind report and a 120s `BindTimeoutCheckPth` timer
-    that wipes WiFi & password if the cloud does not finish binding.
-12. **Stock-app coexistence (`ExUser` code `254`):** with the O-KAM app's *Plaintext password*
-    enabled, sending `loginpas=<ExPwd>` with omitted/empty `userId` authenticates as `ExUser`
-    (`254`), unlocking `get_status.cgi`, RTSP, and local ONVIF `10080` PTZ (`ContinuousMove`/`Stop`)
-    without killing the stock app.
+5. **CGI auth, trailing `&`, PTZ, and binding:** wrong `pwd` (must be device P2P password,
+   default `888888`, not owner password) makes motor CGIs silently no-op with generic `ok`;
+   trailing `&` is required or firmware fails; `decoder_control.cgi` strictly requires `onestep`
+   (otherwise `SendMotoCmd` is silently skipped) and ignores `motor_speed`;
+   `set_ipc_binding_info.cgi` requires the `security` field
+   ([Transport](docs/protocol/cgi-reference.md#transport),
+   [Credentials lifecycle](docs/protocol/cgi-reference.md#credentials-lifecycle),
+   [decoder_control.cgi](docs/protocol/cgi-reference.md#decoder_controlcgi-ptz---commandnonestep01)).
+6. **Responses fragment and duplicate:** parse by content, never by order; sequence-match only when
+   frame layout is confirmed for that endpoint
+   ([Transport](docs/protocol/cgi-reference.md#transport)).
+7. **Telnet stalls around 4 MB per write:** chunk camera transfers to 512 KB or less
+   ([Device internals](docs/protocol/cgi-reference.md#device-internals-via-telnet-root)).
+8. **Stock app stomps alarm config on connect:** app sessions overwrite camera-side `set_alarm`
+   settings ([set_alarm.cgi](docs/protocol/cgi-reference.md#set_alarmcgi-motion-arming),
+   [alarms-and-recording.md](docs/protocol/research/alarms-and-recording.md#exuser-254-stock-app-latch-and-command11-readback)).
+9. **Two different factory resets:** P2P `restore_factory.cgi` keeps WiFi while hardware reset and
+   HTTP `cgicontrol.c` wipe WiFi; never assume which one a user did
+   ([Credentials lifecycle](docs/protocol/cgi-reference.md#credentials-lifecycle); erratum in
+   [firmware-and-hardware.md](docs/protocol/research/firmware-and-hardware.md#open-question)).
+10. **RTSP/ONVIF unlock & `DualAuthentication=2`:** live unlock takes 3 `set_users.cgi` calls
+    (`OwnerUser`/`OwnerPwd`, then `ExUser`/`ExPwd`/`ExUserSwitch=1` twice; designated cameras only
+    per rule 2); under `DualAuthentication=2`, sessions must call `eye4_authentication.cgi` or
+    privileged CGIs return `result=-2` ([Transport](docs/protocol/cgi-reference.md#transport)).
+11. **Cloud-free QR provisioning:** use the `"RS"` JSON shape with no `"A"` key, or cloud bind
+    wipes WiFi and password ([Transport](docs/protocol/cgi-reference.md#transport)).
+12. **Stock-app coexistence (`ExUser` code `254`):** with O-KAM *Plaintext password* enabled,
+    `loginpas=<ExPwd>` and empty/omitted `userId` unlocks `get_status.cgi`, RTSP, and ONVIF PTZ
+    without killing the stock app ([Transport](docs/protocol/cgi-reference.md#transport)).
 13. **Testing etiquette:** never test with Siren unprompted; use Spotlight or PTZ for live tests.
-    The integration domain is `okam_local` (`custom_components/okam_local/`).
 
 ## Workflow
 
@@ -85,7 +109,10 @@ Both must be green before finishing any task.
     (c) update the canonical doc in the same change. For structural renames or deletions (domains,
     file paths, removed config keys), add a regression check to
     `tests/test_manifest_and_translations.py` (see `test_no_local_references` for the tracked-file scanning pattern) so the old
-    identifier cannot silently return; skip adding tests for routine UI copy edits.
+    identifier cannot silently return; skip adding tests for routine UI copy edits. Prefer the
+    automated tracked-file checks in `tests/test_manifest_and_translations.py` where they exist;
+    manual grep is the fallback, and report candidates rather than silently editing on a blind grep
+    hit.
 
 ## Public-doc hygiene (remote-visible files)
 
@@ -103,7 +130,8 @@ Both must be green before finishing any task.
     have no conversation context; describe the thing itself (feature behavior, firmware,
     date, limit), never the session that produced it. Before finishing, grep tracked files
     for session jargon (`Plan v`, `v1`, `v2`, model nicknames, `FINDINGS`, `HANDOFF`) and
-    remove anything a fresh reader cannot decode without our chats.
+    remove anything a fresh reader cannot decode without our chats. Generic version string hits are
+    candidates for human judgment, not automatic violations.
 20. **README and release notes describe user-facing behavior only.** No firmware strings,
     test dates, probe/action codes, port checks, hex offsets, or "verified on / pending"
     status - except the Tested hardware section in README, which lists the hardware and
