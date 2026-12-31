@@ -33,15 +33,14 @@ Requires Home Assistant Core **2026.2.3** or later. Upgrade Core before installi
 
 Prefer to install without HACS? See [Manual install](docs/setup-guide.md#manual-install) in the [Setup guide](docs/setup-guide.md).
 
-## Keep the app or go fully local?
+## Keep the O-KAM app or go fully local?
 
-Choose one of three ways to connect your camera:
+Choose whether to keep using the O-KAM app on your phone alongside Home Assistant or use Home Assistant alone:
 
 - **[Keep app + all controls (1-time login)](docs/setup-guide.md#option-c1-keep-app--all-controls-1-time-login-recommended):** keep the O-KAM app and unlock all Home Assistant controls. Sign in once (your password is never saved). Phone push alerts keep working unless you switch motion alerts to Home Assistant.
 - **[Keep app + video & PTZ (no login)](docs/setup-guide.md#option-c2-keep-app--video--ptz-no-login):** keep the O-KAM app with no O-KAM login. Gives live video and pan-tilt-zoom using a local password set in the app, without spotlight, siren, night settings, presets, tracking, or local motion.
 - **[Fully local (removes app)](docs/setup-guide.md#path-d-already-in-the-o-kam-app---go-fully-local):** remove the O-KAM app and run 100% locally with all controls and no vendor account.
-
-> **Warning:** In **Fully local (removes app)** mode, tapping **Delete Device** in the O-KAM app hands control to Home Assistant and stops O-KAM app access, remote cloud viewing, and vendor phone alerts. Do **not** hold the physical reset button unless you want to erase WiFi settings.
+  - **Warning:** Tapping **Delete Device** ends O-KAM app access, cloud viewing, and O-KAM phone alerts. Do **not** hold the camera reset button unless you want to erase its WiFi settings.
 
 Setting up a fresh camera (QR code WiFi or Ethernet) or many cameras at once? Start with [Which path is mine?](docs/setup-guide.md#which-path-is-mine) in the Setup guide.
 
@@ -84,7 +83,7 @@ Community-reported hardware:
 
 Hardware reports, translations, protocol research, and pull requests are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
-This project is actively maintained with minimal dependencies monitored for security updates. It was developed with AI assistance and reviewed, tested, and maintained by the author. It is not affiliated with, endorsed by, or connected to Ok Smart, VeePai, VStarCam, or EVERSECU.
+The author is a professional software engineer who actively maintains this integration, with minimal dependencies monitored for security updates. AI tools assist with development, and the author reviews and tests the code. It is not affiliated with, endorsed by, or connected to Ok Smart, VeePai, VStarCam, or EVERSECU.
 
 ## Credits and license
 
