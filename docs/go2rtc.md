@@ -23,43 +23,47 @@ and want faster `/api/frame.jpeg` thumbnails or WebRTC restreaming, you can opt 
 3. Leave the field **blank** to use Home Assistant's built-in snapshots.
 
 When enabled, the integration registers the detected main and sub streams in go2rtc during
-setup and uses go2rtc to fetch snapshots. The stream names are visible in the go2rtc web UI and
-look like `okam_<camera_id>_ptz_main`. A go2rtc restart clears these registrations, which the
-integration can restore after a failed snapshot.
+setup (accepting HTTP `200`, `201`, or `204`) and uses go2rtc's `/api/frame.jpeg` endpoint for
+snapshots (no manual `go2rtc.yaml` edit required). The stream names appear in the go2rtc web UI
+as `okam_<camera_id>_ptz_main` and similar per-lens names. A go2rtc restart clears these
+registrations, which the integration can restore after a failed snapshot.
 
 Home Assistant live view still uses the camera's direct RTSP source. To use external go2rtc
 streams with a WebRTC card or Frigate, define persistent streams separately as shown below.
 
-If initial registration fails for any lens stream, go2rtc snapshots are disabled for the whole
+If initial registration fails for any lens stream, go2rtc snapshots stay disabled for the whole
 camera entry. Home Assistant creates a Repairs warning and uses built-in snapshots. Reload the
 camera entry after go2rtc is reachable, or change and save the URL to retry registration.
 
 When go2rtc is enabled and a later `/api/frame.jpeg` request fails:
 
-- **HTTP failure (non-200 status, non-JPEG 200 body, or body read error/timeout after HTTP headers
-  were received):** the integration immediately falls back to Home Assistant's built-in stream
-  engine for that snapshot without waiting for re-registration. For statuses other than `401` or
-  `403`, it also schedules a throttled, single-flight background re-registration (30-second
-  cooldown; only HTTP `200`, `201`, or `204` are treated as success) so later snapshots can
+- **go2rtc answers with an error** (non-200 status, non-JPEG 200 body, or body read error/timeout
+  after HTTP headers arrive): the integration immediately falls back to Home Assistant's built-in
+  stream engine for that snapshot without waiting for re-registration. For statuses other than
+  `401` or `403`, it also schedules a throttled, single-flight background re-registration
+  (30-second cooldown; only HTTP `200`, `201`, or `204` count as success) so later snapshots can
   recover after a go2rtc restart.
-- **Unreachable before headers (connection error or timeout before HTTP headers arrive):** the
-  integration skips re-registration and falls back directly to Home Assistant's built-in stream
-  engine.
+- **go2rtc is unreachable before headers arrive** (connection error or timeout before headers):
+  the integration skips re-registration and falls back directly to Home Assistant's built-in
+  stream engine.
 
-The frame grab and fallback share a total deadline (8.5 seconds; up to 3.0 seconds for go2rtc) so
+The frame grab and fallback share an 8.5-second total budget (up to 3.0 seconds for go2rtc) so
 snapshot requests finish inside Home Assistant's 10-second snapshot timeout. On entity removal,
 in-flight snapshot and re-registration work is cancelled and drained so late responses do not
 re-register streams or start new RTSP streams.
 
 ### Manual `go2rtc.yaml` example (optional, for WebRTC cards or Frigate)
 
-1. Add your camera's lens stream(s) to `go2rtc.yaml` (single-lens cameras only need port `10554`; multi-lens models add `10555`, `10556`, etc.):
+1. Add your camera's lens stream(s) to `go2rtc.yaml`:
 
 ```yaml
 streams:
   okam_lens1: rtsp://admin:RTSP_PASSWORD@CAMERA_IP:10554/tcp/av0_1   # main / PTZ lens, sub stream
   okam_lens2: rtsp://admin:RTSP_PASSWORD@CAMERA_IP:10555/tcp/av0_1   # optional: 2nd lens (multi-lens models)
 ```
+
+For lens port numbers, RTSP credentials, and choosing between main (`av0_0`) and sub (`av0_1`)
+streams, see [The streams](rtsp-frigate.md#the-streams) in the RTSP & Frigate guide.
 
 2. Point Home Assistant at that go2rtc:
 
@@ -72,49 +76,50 @@ go2rtc:
 3. Reference the streams (WebRTC card, Frigate, dashboards) by name:
    `okam_lens1` / `okam_lens2`.
 
-- `admin` plus the camera web/RTSP password (the same `rtsp_password` the integration
-  asks for; factory default `888888`).
-- Sub streams (`av0_1`, ~384 kbps) are right for live view; main streams (`av0_0`)
-  for recording.
-
 ## Snapshots
 
-For RTSP cameras, snapshots and thumbnails depend on which path is active:
+For RTSP cameras, start with what you see:
 
-- **External go2rtc (recommended if built-in snapshots fail):** setting **External go2rtc URL** in
-  Configure registers each lens stream during setup (accepting HTTP `200`, `201`, or `204`) and
-  fetches snapshots from go2rtc's `/api/frame.jpeg` endpoint (no manual `go2rtc.yaml` edit required;
-  Home Assistant live view still uses the camera's direct RTSP stream). If initial registration
-  fails, go2rtc snapshots stay disabled for that entry until reload. Later go2rtc failures
-  fall back to Home Assistant's built-in stream for that request. If go2rtc answers, the integration
-  can also retry registration in the background. It skips that retry on HTTP `401` or `403`, or
-  when go2rtc fails before sending HTTP headers.
-- **Fallback readiness and stale frames:** when falling back to a cold, stopped/inactive, or
-  unavailable built-in stream (no active outputs or unavailable), the integration waits for the
-  next keyframe within the remaining snapshot budget rather than returning immediately with no
-  image or a stopped session's old frame. That fresh-keyframe requirement persists on the entity
-  across concurrent fallback requests and timeouts until a keyframe wait returns a valid JPEG
-  (for the same stream instance and wait generation), because Home Assistant adds the HLS output
-  before the first keyframe arrives. Once a wait returns a valid JPEG, later calls on an active
-  stream ask for the latest frame first and retry once for the next keyframe if none is decoded
-  yet (setting the requirement again). Because Home Assistant's stream / `KeyFrameConverter` API
-  does not expose frame timestamps, does not clear its previous decoded image, and returns that
-  previous image when decoding a keyframe fails, a decode failure during a keyframe wait (or an
-  active stream that stops producing fresh frames) can still return the previous cached JPEG. A
-  successful go2rtc grab does not clear a pending fallback fresh-keyframe requirement.
-- **Built-in Home Assistant stream (default):** snapshots are decoded from RTSP by Home Assistant's
-  stream engine and depend on your Home Assistant host (`ffmpeg` / stream decode behavior). Some
-  setups can still see snapshot errors through the built-in stream even when camera controls and
-  RTSP work; opting into **External go2rtc URL** is the recommended workaround.
+- **Built-in snapshots fail while controls and live view work:** Home Assistant's default stream
+  engine decodes snapshots using `ffmpeg` on your host. Opting into **External go2rtc URL** under
+  **Configure -> Camera settings -> Advanced** (or **Configure -> Advanced**) is the recommended
+  workaround.
+- **External go2rtc snapshots fail or a Repairs warning appears:**
+  - Check that go2rtc is running and reachable from Home Assistant, and verify any username or
+    password in **External go2rtc URL** (HTTP `401` and `403` errors do not auto-retry).
+  - After fixing go2rtc, reload the camera entry, or change and save **External go2rtc URL** to
+    retry stream registration.
+  - To return to built-in snapshots, clear **External go2rtc URL** and save.
+  - Remove any username or password from your go2rtc URL before sharing logs or opening an issue
+    (see the [Debug logging guide](debug-logging.md)).
+  - For full stream registration, auto-recovery, and timeout behavior, see
+    [External go2rtc (optional opt-in)](#external-go2rtc-optional-opt-in).
+- **Fallback snapshot is slow or shows an older frame:** when falling back to an idle built-in
+  stream, Home Assistant waits briefly for a fresh video keyframe. If a snapshot is blank or
+  stale, wait a few seconds and retry, or reload the camera entry.
 
-Cameras without a local RTSP server skip `go2rtc`. On classic-transport models, they instead use
-cached on-demand dashboard stills (10-second fresh cache with stale fallback up to 5 minutes on
-grab failure) and experimental on-demand live view via a local loopback stream on the Home
-Assistant host. Both live view and JPEG snapshot conversion require `ffmpeg` on the Home
-Assistant host and degrade cleanly (disabling live view and returning no image) if `ffmpeg` is
-absent. Home Assistant's stream worker can keep the stream connection open for roughly 5 minutes
-after you close live view, so the camera stays awake for a few minutes after stopping playback.
-Sleeping battery cameras stay visible (showing the last cached still or a sleeping placeholder)
-and never wake from passive dashboard refreshes or stills; optional cloud wake can wake them when
-you tap live view or press **Wake camera**. Newer `HLP2P` no-RTSP cameras remain unavailable with
-no stream (see the [Setup guide](setup-guide.md#cameras-without-local-rtsp-experimental)).
+<details>
+<summary>Technical detail: fallback keyframe handling</summary>
+
+When falling back to a cold, stopped/inactive, or unavailable built-in stream (no active outputs
+or unavailable), the integration waits for the next keyframe within the remaining snapshot budget
+rather than returning immediately with no image or a stopped session's old frame. That
+fresh-keyframe requirement persists on the entity across concurrent fallback requests and
+timeouts until a keyframe wait returns a valid JPEG (for the same stream instance and wait
+generation), because Home Assistant adds the HLS output before the first keyframe arrives. Once a
+wait returns a valid JPEG, later calls on an active stream ask for the latest frame first and
+retry once for the next keyframe if none is decoded yet (setting the requirement again). Because
+Home Assistant's stream / `KeyFrameConverter` API does not expose frame timestamps, does not
+clear its previous decoded image, and returns that previous image when decoding a keyframe fails,
+a decode failure during a keyframe wait (or an active stream that stops producing fresh frames)
+can still return the previous cached JPEG. A successful go2rtc grab does not clear a pending
+fallback fresh-keyframe requirement.
+
+</details>
+
+Cameras without a local RTSP server skip `go2rtc`. Classic-transport models instead use cached
+on-demand stills (10-second fresh cache with up to 5-minute stale fallback, requiring `ffmpeg` on
+the Home Assistant host) and never wake sleeping battery cameras for dashboard stills; newer
+`HLP2P` models without RTSP stay unavailable with no stream. For full live view, battery
+sleep/wake, and `ffmpeg` behavior, see
+[Cameras without local RTSP (experimental)](setup-guide.md#cameras-without-local-rtsp-experimental).

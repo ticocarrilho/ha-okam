@@ -1,5 +1,7 @@
 # Dump your camera firmware (backup for your own camera)
 
+**Developer guide:** You do not need this to set up or use your camera in Home Assistant. Use these tools only if you want a personal firmware backup for research.
+
 > **Personal backup and interoperability only:** Dumps contain proprietary vendor firmware
 > (copyrighted, do not redistribute) and local secrets (WiFi credentials and tokens in
 > `/system/param/`). This repository does not distribute or accept firmware dumps.

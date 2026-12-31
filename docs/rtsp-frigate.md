@@ -1,5 +1,7 @@
 # Adding your camera to Frigate / a DVR (RTSP guide)
 
+> **Advanced guide:** Read this only if you use Frigate, go2rtc, or another video recorder. Normal Home Assistant live view works without these steps.
+
 These cameras expose **one RTSP server per lens**, starting on port `10554` (`10554` for a
 single-lens camera; `10554`, `10555`, `10556`... on multi-lens models). O-KAM Local auto-detects
 how many lenses your camera has. This works with the stock app too, and everything below is fully
@@ -7,19 +9,45 @@ local and pairs with this integration.
 
 ## The streams
 
-| Lens | Port | Main stream (record) | Sub stream (detect) |
-|---|---|---|---|
-| Lens 1 (main / PTZ lens) | `10554` | `rtsp://<user>:<pass>@<ip>:10554/tcp/av0_0` | `rtsp://<user>:<pass>@<ip>:10554/tcp/av0_1` |
-| Lens 2 (multi-lens models, e.g. fixed lens) | `10555` | `rtsp://<user>:<pass>@<ip>:10555/tcp/av0_0` | `rtsp://<user>:<pass>@<ip>:10555/tcp/av0_1` |
-| Lens 3+ (3+ lens models) | `10556+` | `rtsp://<user>:<pass>@<ip>:10556/tcp/av0_0` | `rtsp://<user>:<pass>@<ip>:10556/tcp/av0_1` |
+**Lens 1 (main / PTZ lens) - port `10554`**
+
+- Main stream (record):
+  ```text
+  rtsp://<user>:<pass>@<ip>:10554/tcp/av0_0
+  ```
+- Sub stream (live view / detect):
+  ```text
+  rtsp://<user>:<pass>@<ip>:10554/tcp/av0_1
+  ```
+
+**Lens 2 (multi-lens models, e.g. fixed lens) - port `10555`**
+
+- Main stream (record):
+  ```text
+  rtsp://<user>:<pass>@<ip>:10555/tcp/av0_0
+  ```
+- Sub stream (live view / detect):
+  ```text
+  rtsp://<user>:<pass>@<ip>:10555/tcp/av0_1
+  ```
+
+**Lens 3+ (3+ lens models) - port `10556+`**
+
+- Main stream (record):
+  ```text
+  rtsp://<user>:<pass>@<ip>:10556/tcp/av0_0
+  ```
+- Sub stream (live view / detect):
+  ```text
+  rtsp://<user>:<pass>@<ip>:10556/tcp/av0_1
+  ```
+
+Credentials and stream choice:
 
 - **User:** `admin`
-- **Password:** the camera's web password. Factory default is `888888` (vendor default).
-  If the camera was set up with the app and the password was changed, use the custom
-  password you set in the O-KAM app (Plaintext password) or in Configure.
-- **Main stream:** high resolution (H.264, ~1024 kbps) - use for recording.
-- **Sub stream:** low resolution (~384 kbps) - use for motion detection; cheaper to decode,
-  better latency.
+- **Password:** the camera's web/RTSP password (the same RTSP password the integration asks for; factory default is `888888`). If the camera was set up with the app and the password was changed, use the custom password you set in the O-KAM app (Plaintext password) or in **Configure**.
+- **Main stream (`av0_0`):** high resolution (H.264, ~1024 kbps). Use for recording.
+- **Sub stream (`av0_1`):** low resolution (~384 kbps). Use for live view and motion detection; cheaper to decode with lower latency.
 
 ## Quick sanity check (no DVR needed)
 

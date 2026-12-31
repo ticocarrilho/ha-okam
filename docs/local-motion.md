@@ -13,21 +13,26 @@ On an owner-mode camera device page you get:
 
 ## Enable it
 
+> **Warning:** Your phone will stop getting O-KAM push alerts while **Motion alerts** is set to **Home Assistant**.
+
 Default routing depends on how you add the camera (all owner-mode setups can switch **Motion alerts** anytime under **Configuration** on the camera's device page without reloading):
+
+- **Fully local setups:** default **Motion alerts** to **Home Assistant**.
+- **Keep app + all controls setups:** default **Motion alerts** to **O-KAM app** so phone push alerts keep working.
+
+Exact defaults by setup path:
 
 | Setup path | Asked during setup? | Default destination | Session memory |
 |---|---|---|---|
-| **Full Local** — single 1-click adoption (Ethernet or after app *Delete Device*) | No (applied immediately after credential rotation) | **Home Assistant** | Not used |
-| **Full Local** — QR pairing session | No (applied to all cameras paired in the session) | **Home Assistant** | Not used |
-| **Full Local** — Bulk local adoption | Yes (**Motion alerts in Home Assistant** checkbox) | **Home Assistant** (checked) | Not used |
-| **Keep app + all controls** — single 1-time login | Yes (**Where should motion alerts go?** step) | **O-KAM app** | Always defaults to **O-KAM app** (ignores and never overwrites session memory) |
-| **Keep app + all controls** — Import cameras from O-KAM account | Yes (**Motion alerts** selector on checklist) | **O-KAM app** | Always defaults to **O-KAM app** |
+| **Full Local** - single 1-click adoption (Ethernet or after app *Delete Device*) | No (applied immediately after credential rotation) | **Home Assistant** | Not used |
+| **Full Local** - QR pairing session | No (applied to all cameras paired in the session) | **Home Assistant** | Not used |
+| **Full Local** - Bulk local adoption | Yes (**Motion alerts in Home Assistant** checkbox) | **Home Assistant** (checked) | Not used |
+| **Keep app + all controls** - single 1-time login | Yes (**Where should motion alerts go?** step) | **O-KAM app** | Always defaults to **O-KAM app** (ignores and never overwrites session memory) |
+| **Keep app + all controls** - Import cameras from O-KAM account | Yes (**Motion alerts** selector on checklist) | **O-KAM app** | Always defaults to **O-KAM app** |
 | **Manual credentials (advanced)** (owner mode) | Yes (**Where should motion alerts go?** step) | **Home Assistant** | Remembers your last manual-setup choice during the current HA session |
-| **Keep app + video & PTZ (no login)** | Not available (owner mode only) | — | — |
+| **Keep app + video & PTZ (no login)** | Not available (owner mode only) | - | - |
 
 For setup walkthroughs, see the [Setup guide](setup-guide.md).
-
-Your phone will stop getting O-KAM push alerts while **Motion alerts** is set to **Home Assistant**.
 
 Requirements and defaults:
 

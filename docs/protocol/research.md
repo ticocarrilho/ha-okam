@@ -1,5 +1,7 @@
 # Open protocol research (index)
 
+**Developer documentation.** For camera setup, see the [Setup guide](../setup-guide.md).
+
 Unverified protocol notes, firmware-analysis leads, and open questions live in topic files under
 [`research/`](research/). Observations are documented through firmware analysis and behavioral testing
 for interoperability; no proprietary firmware binaries or copyrighted source code are distributed.
@@ -10,7 +12,7 @@ for interoperability; no proprietary firmware binaries or copyrighted source cod
   Topic files hold only open questions, what was tried, next live tests, and links to verified docs.
 - **Contributing / agents:** update the matching topic file under `research/` (no new sections in
   this index; no numeric section IDs). Update the status table below in the same change.
-- **User-facing roadmap:** planned HA features belong in [`README.md`](../../README.md), not here.
+- **User-facing roadmap:** planned HA features belong in [`features-and-roadmap.md`](../features-and-roadmap.md), not here.
 
 ## Topics
 

@@ -63,10 +63,12 @@ See [Features and roadmap](docs/features-and-roadmap.md) for the full feature li
 
 ## More guides
 
-- **Setup and recovery:** [Setup guide](docs/setup-guide.md), [Local motion detection](docs/local-motion.md), [Debug logging](docs/debug-logging.md), [Features and roadmap](docs/features-and-roadmap.md)
+- **Setup and recovery:** [Setup guide](docs/setup-guide.md), [Local motion detection](docs/local-motion.md), [Debug logging](docs/debug-logging.md)
 - **Battery cameras:** [Cameras without local RTSP](docs/setup-guide.md#cameras-without-local-rtsp-experimental), [Optional cloud wake](docs/setup-guide.md#optional-cloud-wake-for-battery-cameras-experimental)
-- **Video and go2rtc:** [go2rtc snapshots & WebRTC](docs/go2rtc.md), [RTSP & Frigate guide](docs/rtsp-frigate.md)
-- **Advanced and developer:** [Block cameras from the internet](docs/wan-blocking.md), [Firmware backup](docs/firmware-dump.md), [Protocol reference](docs/protocol/cgi-reference.md), [Cloud import notes](docs/protocol/cloud-import.md), [Open research](docs/protocol/research.md)
+- **Optional video and recording:** [go2rtc snapshots & WebRTC](docs/go2rtc.md), [RTSP & Frigate guide](docs/rtsp-frigate.md)
+- **Reference:** [Features and roadmap](docs/features-and-roadmap.md)
+- **Advanced:** [Block cameras from the internet](docs/wan-blocking.md)
+- **Developers only:** [Firmware backup](docs/firmware-dump.md), [Protocol reference](docs/protocol/cgi-reference.md), [Cloud import notes](docs/protocol/cloud-import.md), [Open research](docs/protocol/research.md)
 
 ## Tested hardware
 

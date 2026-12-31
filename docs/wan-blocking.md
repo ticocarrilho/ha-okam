@@ -1,10 +1,10 @@
 # Making your camera fully local (WAN blocking guide)
 
-This integration already frees the camera from the vendor cloud - but the camera itself will
-still *attempt* to reach O-KAM/VStarCam cloud servers (it does not need them; they just answer
-nothing useful). Blocking WAN access also closes the camera's cloud MQTT downlink (which can
-dispatch arbitrary CGIs remotely if connected to a vendor broker). If you want the camera to be
-fully offline, block it at your router.
+> **Advanced optional step:** Read this only if you use **Fully local (removes app)** mode and want to cut the camera off from the internet at your router. Normal local control works without blocking.
+
+Blocking internet access stops the camera from reaching vendor cloud servers, while everything local (Home Assistant, RTSP video, and ONVIF) keeps working. The trade-off is that viewing from outside your home in the O-KAM app and vendor phone push alerts stop working.
+
+Even after local setup, the camera still tries to contact vendor cloud servers on its own. While connected, the vendor cloud can send commands to the camera; blocking internet access removes that path.
 
 ## What blocking breaks vs. keeps
 
