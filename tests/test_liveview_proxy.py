@@ -673,6 +673,122 @@ class TestLoopbackLiveViewProxy(unittest.IsolatedAsyncioTestCase):
             closed_ok = True
         self.assertTrue(closed_ok)
 
+    async def test_is_acquiring_tracks_concurrent_and_failed_or_cancelled_clients(self) -> None:
+        bus = _FakeMediaBus()
+        mgr = LiveViewSessionManager(
+            bus.make_source,
+            ffmpeg_path="/fake/ffmpeg",
+            popen_factory=_FakeFfmpegProcess,
+            clock=_FakeClock(),
+            max_viewers=4,
+        )
+        entered = [asyncio.Event(), asyncio.Event()]
+        release = [asyncio.Event(), asyncio.Event()]
+        results: list[float | bool | None | Exception] = [OkamError("wake failed"), None]
+        call_idx = 0
+
+        async def _before_acquire() -> float | bool | None:
+            nonlocal call_idx
+            idx = call_idx
+            call_idx += 1
+            if idx < len(entered):
+                entered[idx].set()
+                await release[idx].wait()
+                outcome = results[idx]
+                if isinstance(outcome, Exception):
+                    raise outcome
+                return outcome
+            return None
+
+        server = LoopbackLiveViewServer(mgr, before_acquire=_before_acquire)
+        port = await server.start()
+        try:
+            parsed = urlsplit(server.stream_source())
+            assert parsed.password is not None
+            auth = (BASIC_AUTH_USER, parsed.password)
+            self.assertFalse(server.is_acquiring)
+            self.assertEqual(server._acquiring, 0)
+
+            # Two simultaneous clients increment the counter to 2.
+            req1 = asyncio.create_task(_async_http_get(port, parsed.path, basic_auth=auth))
+            await asyncio.wait_for(entered[0].wait(), timeout=2.0)
+            req2 = asyncio.create_task(
+                _async_http_get(port, parsed.path, basic_auth=auth, read_bytes=TS_PACKET_SIZE)
+            )
+            await asyncio.wait_for(entered[1].wait(), timeout=2.0)
+            self.assertTrue(server.is_acquiring)
+            self.assertEqual(server._acquiring, 2)
+
+            # Failing client 1 decrements to 1 while client 2 is still acquiring.
+            release[0].set()
+            s1, _, _ = await asyncio.wait_for(req1, timeout=2.0)
+            self.assertEqual(s1, 503)
+            self.assertTrue(server.is_acquiring)
+            self.assertEqual(server._acquiring, 1)
+
+            # Succeeding client 2 decrements back to 0 and starts streaming.
+            release[1].set()
+            await asyncio.sleep(0.05)
+            bus.push(_make_h264_idr(1, filler=64))
+            s2, _, body2 = await asyncio.wait_for(req2, timeout=2.0)
+            self.assertEqual(s2, 200)
+            self.assertEqual(body2[0], TS_SYNC_BYTE)
+            self.assertFalse(server.is_acquiring)
+            self.assertEqual(server._acquiring, 0)
+
+            # Failing acquire_viewer (missing ffmpeg) resets counter to 0.
+            mgr.teardown_now()
+            mgr._ffmpeg_path = None
+            s3, _, _ = await asyncio.wait_for(
+                _async_http_get(port, parsed.path, basic_auth=auth), timeout=2.0
+            )
+            self.assertEqual(s3, 503)
+            self.assertFalse(server.is_acquiring)
+            self.assertEqual(server._acquiring, 0)
+        finally:
+            mgr.teardown_now()
+            await server.close()
+
+        # Cancellation while blocked inside _before_acquire resets counter to 0.
+        cancel_entered = asyncio.Event()
+        cancel_block = asyncio.Event()
+
+        async def _blocking_before_acquire() -> None:
+            cancel_entered.set()
+            await cancel_block.wait()
+
+        bus_c = _FakeMediaBus()
+        mgr_c = LiveViewSessionManager(
+            bus_c.make_source,
+            ffmpeg_path="/fake/ffmpeg",
+            popen_factory=_FakeFfmpegProcess,
+            clock=_FakeClock(),
+        )
+        srv_c = LoopbackLiveViewServer(mgr_c, before_acquire=_blocking_before_acquire)
+        port_c = await srv_c.start()
+        try:
+            parsed_c = urlsplit(srv_c.stream_source())
+            assert parsed_c.password is not None
+            req_c = asyncio.create_task(
+                _async_http_get(
+                    port_c, parsed_c.path, basic_auth=(BASIC_AUTH_USER, parsed_c.password)
+                )
+            )
+            await asyncio.wait_for(cancel_entered.wait(), timeout=2.0)
+            self.assertTrue(srv_c.is_acquiring)
+            self.assertEqual(srv_c._acquiring, 1)
+            await asyncio.wait_for(srv_c.close(), timeout=2.0)
+            self.assertFalse(srv_c.is_acquiring)
+            self.assertEqual(srv_c._acquiring, 0)
+            req_c.cancel()
+            try:
+                await req_c
+            except (asyncio.CancelledError, asyncio.IncompleteReadError, OSError):
+                pass
+        finally:
+            mgr_c.teardown_now()
+            await srv_c.close()
+
     async def test_preamble_gating_no_ffmpeg_bytes_before_sps_pps_idr(self) -> None:
         bus = _FakeMediaBus()
         spawned: list[_FakeFfmpegProcess] = []

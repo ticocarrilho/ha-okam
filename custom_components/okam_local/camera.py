@@ -1006,6 +1006,10 @@ class OkamP2PSnapshotCamera(OkamEntity, Camera):
                     return None
                 # Stream stopped between check and grab; fall back to short-lived grab.
                 pass
+        server = self._liveview_server
+        if server is not None and server.is_acquiring:
+            # Avoid competing short-lived discovery while live view wakes and acquires.
+            return None
         return await self.hass.async_add_executor_job(
             lambda: grab_p2p_snapshot_jpeg(
                 self.coordinator.creds,
@@ -1039,11 +1043,24 @@ class OkamP2PSnapshotCamera(OkamEntity, Camera):
                 try:
                     return await self._grab_jpeg_unlocked()
                 except (OkamError, OSError, TimeoutError) as err:
-                    _LOGGER.warning(
-                        "P2P snapshot failed for %s: %s",
-                        self.entity_id or self._attr_name,
-                        err,
-                    )
+                    if (
+                        isinstance(err, OkamError)
+                        and self._is_low_power()
+                        and "no discovery response" in str(err)
+                    ):
+                        # Expected on low-power cameras during a stale AWAKE poll or
+                        # wake/acquire race; keep at debug level.
+                        _LOGGER.debug(
+                            "P2P snapshot failed for %s: %s",
+                            self.entity_id or self._attr_name,
+                            err,
+                        )
+                    else:
+                        _LOGGER.warning(
+                            "P2P snapshot failed for %s: %s",
+                            self.entity_id or self._attr_name,
+                            err,
+                        )
                     return None
 
         result = await self._snapshot_cache.resolve_for_state(

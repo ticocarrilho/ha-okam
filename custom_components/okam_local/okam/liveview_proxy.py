@@ -1177,6 +1177,7 @@ class LoopbackLiveViewServer:
         self._port: int | None = None
         self._start_lock = asyncio.Lock()
         self._active_connections = 0
+        self._acquiring = 0
         self._client_tasks: set[asyncio.Task[None]] = set()
 
     @property
@@ -1188,6 +1189,10 @@ class LoopbackLiveViewServer:
     @property
     def is_running(self) -> bool:
         return self._server is not None
+
+    @property
+    def is_acquiring(self) -> bool:
+        return self._acquiring > 0
 
     async def start(self) -> int:
         """Bind to `127.0.0.1:0` and mint the server-lifetime token without opening P2P."""
@@ -1330,30 +1335,36 @@ class LoopbackLiveViewServer:
                 await _write_http_error(writer, 503, "Service Unavailable")
                 return
             startup_timeout: float | None = None
-            if self._before_acquire is not None:
+            # Event-loop counter stays positive across _before_acquire and
+            # acquire_viewer so snapshot grabs can skip competing discovery.
+            self._acquiring += 1
+            try:
+                if self._before_acquire is not None:
+                    try:
+                        extra_startup = await self._before_acquire()
+                    except (Hlp2pUnsupportedError, FfmpegMissingError, OkamError):
+                        await _write_http_error(writer, 503, "Service Unavailable")
+                        return
+                    if extra_startup is False:
+                        await _write_http_error(writer, 503, "Service Unavailable")
+                        return
+                    if (
+                        isinstance(extra_startup, (int, float))
+                        and not isinstance(extra_startup, bool)
+                        and extra_startup > 0
+                    ):
+                        startup_timeout = (
+                            self.manager.preamble_wait_timeout + float(extra_startup)
+                        )
+                if _client_disconnected(reader, writer):
+                    return
                 try:
-                    extra_startup = await self._before_acquire()
+                    sub = self.manager.acquire_viewer(startup_timeout=startup_timeout)
                 except (Hlp2pUnsupportedError, FfmpegMissingError, OkamError):
                     await _write_http_error(writer, 503, "Service Unavailable")
                     return
-                if extra_startup is False:
-                    await _write_http_error(writer, 503, "Service Unavailable")
-                    return
-                if (
-                    isinstance(extra_startup, (int, float))
-                    and not isinstance(extra_startup, bool)
-                    and extra_startup > 0
-                ):
-                    startup_timeout = (
-                        self.manager.preamble_wait_timeout + float(extra_startup)
-                    )
-            if _client_disconnected(reader, writer):
-                return
-            try:
-                sub = self.manager.acquire_viewer(startup_timeout=startup_timeout)
-            except (Hlp2pUnsupportedError, FfmpegMissingError, OkamError):
-                await _write_http_error(writer, 503, "Service Unavailable")
-                return
+            finally:
+                self._acquiring = max(0, self._acquiring - 1)
 
             writer.write(
                 b"HTTP/1.1 200 OK\r\n"

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import logging
 import struct
 import sys
 import time
@@ -845,6 +846,102 @@ class TestCameraNoRtspGate(unittest.IsolatedAsyncioTestCase):
         with patch.object(self.cam_mod, "grab_p2p_snapshot_jpeg") as grab_mock:
             self.assertIsNone(await cam.async_camera_image())
             grab_mock.assert_not_called()
+
+    async def test_snapshot_log_level_and_acquiring_guard(self) -> None:
+        async def _make_camera(*, is_low_power: bool):
+            coord = MagicMock()
+            coord.is_low_power = is_low_power
+            coord.power_state = self.cam_mod.CameraPowerState.AWAKE
+            coord.last_update_success = True
+            coord.data.status = {
+                "support_Plaintext_Pwd": "0",
+                "support_low_power": "8" if is_low_power else "0",
+            }
+            coord.creds = Credentials(host="192.0.2.42", owner_password="pw", user_id="1")
+            entry = types.SimpleNamespace(
+                entry_id="e_log",
+                data={"host": "192.0.2.42", "vuid": "SYNT_LOG", "is_low_power": is_low_power},
+                options={},
+                runtime_data=coord,
+            )
+            coord.config_entry = entry
+            added = []
+            with (
+                patch.object(self.cam_mod, "_probe_rtsp_ports", new=AsyncMock(return_value=[])),
+                patch.object(self.cam_mod.shutil, "which", return_value=None),
+            ):
+                await self.cam_mod.async_setup_entry(MagicMock(), entry, added.extend)
+            cam = added[0]
+            fake_hass = MagicMock()
+
+            async def _run_exec(fn, *args):
+                return fn(*args)
+
+            fake_hass.async_add_executor_job = _run_exec
+            cam.hass = fake_hass
+            cam._snapshot_cache.clear()
+            return cam
+
+        discovery_err = self.cam_mod.OkamError("no discovery response from 192.0.2.42")
+
+        # Low-power camera with "no discovery response": DEBUG only, no WARNING.
+        lp_cam = await _make_camera(is_low_power=True)
+        with (
+            patch.object(self.cam_mod, "grab_p2p_snapshot_jpeg", side_effect=discovery_err),
+            self.assertLogs(self.cam_mod._LOGGER, level=logging.DEBUG) as logs,
+        ):
+            self.assertIsNone(await lp_cam.async_camera_image())
+        snap_records = [r for r in logs.records if "P2P snapshot failed" in r.getMessage()]
+        self.assertTrue(any(r.levelno == logging.DEBUG for r in snap_records))
+        self.assertFalse(any(r.levelno == logging.WARNING for r in snap_records))
+
+        # Mains camera with the same error: keeps WARNING.
+        mains_cam = await _make_camera(is_low_power=False)
+        with (
+            patch.object(self.cam_mod, "grab_p2p_snapshot_jpeg", side_effect=discovery_err),
+            self.assertLogs(self.cam_mod._LOGGER, level=logging.DEBUG) as logs,
+        ):
+            self.assertIsNone(await mains_cam.async_camera_image())
+        snap_records = [r for r in logs.records if "P2P snapshot failed" in r.getMessage()]
+        self.assertTrue(any(r.levelno == logging.WARNING for r in snap_records))
+
+        # Low-power camera with a different OkamError: keeps WARNING.
+        lp_cam._snapshot_cache.clear()
+        with (
+            patch.object(
+                self.cam_mod,
+                "grab_p2p_snapshot_jpeg",
+                side_effect=self.cam_mod.OkamError("offline"),
+            ),
+            self.assertLogs(self.cam_mod._LOGGER, level=logging.DEBUG) as logs,
+        ):
+            self.assertIsNone(await lp_cam.async_camera_image())
+        snap_records = [r for r in logs.records if "P2P snapshot failed" in r.getMessage()]
+        self.assertTrue(any(r.levelno == logging.WARNING for r in snap_records))
+
+        # While loopback server is acquiring and manager is not streaming yet: skip discovery.
+        fake_mgr = types.SimpleNamespace(is_streaming=False)
+        real_srv = self.cam_mod.LoopbackLiveViewServer(fake_mgr)
+        lp_cam._liveview_manager = fake_mgr
+        lp_cam._liveview_server = real_srv
+        lp_cam._snapshot_cache.clear()
+        real_srv._acquiring = 1
+        self.assertTrue(real_srv.is_acquiring)
+        with patch.object(
+            self.cam_mod, "grab_p2p_snapshot_jpeg", return_value=b"\xff\xd8SNAP"
+        ) as grab_mock:
+            self.assertIsNone(await lp_cam.async_camera_image())
+            grab_mock.assert_not_called()
+
+        # Once acquiring returns to zero and stream is still inactive, normal grab resumes.
+        real_srv._acquiring = 0
+        self.assertFalse(real_srv.is_acquiring)
+        lp_cam._snapshot_cache.clear()
+        with patch.object(
+            self.cam_mod, "grab_p2p_snapshot_jpeg", return_value=b"\xff\xd8SNAP"
+        ) as grab_mock:
+            self.assertEqual(await lp_cam.async_camera_image(), b"\xff\xd8SNAP")
+            grab_mock.assert_called_once()
 
     async def test_mains_rtsp_path_unchanged(self) -> None:
         coord = MagicMock()
