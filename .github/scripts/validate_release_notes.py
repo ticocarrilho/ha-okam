@@ -3,8 +3,17 @@
 Usage: python3 validate_release_notes.py <notes-file>
 
 The file must be non-empty, valid UTF-8, must not contain em dash or en dash
-characters, and must contain these five sections, in this order, each with
-content: What's new, How to enable, Known limitations, Fixes, Upgrade notes.
+characters, and must contain exactly these five level-2 sections, in this order,
+each with content and no preamble before the first heading: What's new, How to
+enable, Known limitations, Fixes, Upgrade notes. Level-1 and extra level-2
+headings are rejected. Leftover ``<!-- TEMPLATE:`` guidance comments (on raw
+lines) and narrow internal-leak denylist patterns (on visible lines after
+comment stripping and link-reference masking) are checked even inside inline
+code spans, but not inside fenced code blocks. Uppercase placeholder tokens
+(TODO, TBD, FIXME, XXX) are checked only outside both inline code spans and
+fenced code blocks. CGI endpoints, hex literals, internal identifiers, and plan
+codenames match case-insensitively; FINDINGS, HANDOFF, and placeholder tokens
+are case-sensitive uppercase.
 
 Exits 0 when the file passes and non-zero with one message per problem
 when it does not.
@@ -33,6 +42,23 @@ FORBIDDEN_CHARS = {
 ATX_HEADING_RE = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$")
 FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 BLOCK_COMMENT_START_RE = re.compile(r"^ {0,3}<!--")
+TEMPLATE_COMMENT_RE = re.compile(r"<!--\s*TEMPLATE:", re.IGNORECASE)
+PLACEHOLDER_RE = re.compile(r"\b(?:TODO|TBD|FIXME|XXX)\b")
+BLANK_LINE_RE = re.compile(r"\n[ \t]*\n")
+DENYLIST_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\b[a-z0-9_]+\.cgi\b", re.IGNORECASE), "CGI endpoint"),
+    (re.compile(r"\b0x[0-9a-f]{2,}\b", re.IGNORECASE), "hex literal"),
+    (
+        re.compile(
+            r"\b(?:vuid|DualAuthentication|ExUser|SendMotoCmd|trans_cmd_string)\b",
+            re.IGNORECASE,
+        ),
+        "internal identifier",
+    ),
+    (re.compile(r"\.git/findings"), "local notes path"),
+    (re.compile(r"\b(?:FINDINGS|HANDOFF)\b"), "internal session artifact"),
+    (re.compile(r"\bPlan v[0-9]+\b", re.IGNORECASE), "internal plan codename"),
+)
 
 _NO_BLANK_NL = r"\n(?![ \t]*(?:\n|\Z))"
 _REF_LABEL = rf"\[(?:\\[^\n]|[^\[\]\\\n]|{_NO_BLANK_NL})+\]"
@@ -142,10 +168,54 @@ def _mask_reference_defs(chunk: str) -> str:
     return REFERENCE_DEF_RE.sub(_replace, chunk)
 
 
-def parse_document(
+def _strip_code_spans_chunk(text: str) -> str:
+    """Remove inline code spans while preserving line count and word boundaries."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "\\" and i + 1 < n:
+            out.append(text[i : i + 2])
+            i += 2
+            continue
+        if ch == "`":
+            j = i
+            while j < n and text[j] == "`":
+                j += 1
+            ticks = text[i:j]
+            blank_match = BLANK_LINE_RE.search(text, j)
+            end_limit = blank_match.start() if blank_match else n
+            search = j
+            closed = -1
+            while search < end_limit:
+                pos = text.find(ticks, search, end_limit)
+                if pos == -1:
+                    break
+                after = pos + len(ticks)
+                if (pos == j or text[pos - 1] != "`") and (
+                    after == n or text[after] != "`"
+                ):
+                    closed = after
+                    break
+                search = pos + 1
+            if closed != -1:
+                newlines = text.count("\n", i, closed)
+                out.append("\n" * newlines if newlines else " ")
+                i = closed
+                continue
+            out.append(ticks)
+            i = j
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _parse_document(
     raw_lines: list[str],
-) -> tuple[list[str], list[tuple[int, int, str]]]:
-    """Parse fences, comments, reference definitions, and ATX headings."""
+) -> tuple[list[str], list[tuple[int, int, str]], list[bool], list[bool]]:
+    """Parse fences, comments, reference definitions, ATX headings, and fence masks."""
     n = len(raw_lines)
     processed = list(raw_lines)
     fenced_code: list[bool] = [False] * n
@@ -262,6 +332,14 @@ def parse_document(
         for offset, line in enumerate(masked.split("\n")):
             processed[start + offset] = line
 
+    return processed, headings, fenced_code, fence_delim
+
+
+def parse_document(
+    raw_lines: list[str],
+) -> tuple[list[str], list[tuple[int, int, str]]]:
+    """Parse fences, comments, reference definitions, and ATX headings."""
+    processed, headings, _, _ = _parse_document(raw_lines)
     return processed, headings
 
 
@@ -277,11 +355,13 @@ def validate(text: str) -> list[str]:
                 errors.append(f"line {lineno}: contains a {label}; use a hyphen instead")
 
     try:
-        lines, headings = parse_document(raw_lines)
+        lines, headings, fenced_code, fence_delim = _parse_document(raw_lines)
     except ValueError as err:
         return [*errors, str(err)]
     heading_positions = {index for index, _, _ in headings}
     required = [normalize(section) for section in REQUIRED_SECTIONS]
+    required_set = set(required)
+    normalized_to_section = dict(zip(required, REQUIRED_SECTIONS, strict=True))
 
     positions: dict[str, tuple[int, int]] = {}
     for section, normalized in zip(REQUIRED_SECTIONS, required, strict=True):
@@ -320,6 +400,73 @@ def validate(text: str) -> list[str]:
         )
         if not has_content:
             errors.append(f"section {section!r} has no content")
+
+    for index, level, heading in headings:
+        lineno = index + 1
+        if level == 1:
+            errors.append(
+                f"line {lineno}: level-1 heading is not allowed; "
+                "use the five required level-2 headings only"
+            )
+        if level == 2 and heading not in required_set:
+            errors.append(
+                f"line {lineno}: unexpected level-2 heading: {heading!r}; "
+                "only the five required sections are allowed"
+            )
+        if level != 2 and heading in required_set:
+            display = normalized_to_section[heading]
+            errors.append(
+                f"line {lineno}: required section heading {display!r} must be "
+                f"level 2 (##), found level {level}"
+            )
+
+    first_section = REQUIRED_SECTIONS[0]
+    if first_section in positions and positions[first_section][1] == 2:
+        first_index = positions[first_section][0]
+        for index, line in enumerate(lines[:first_index]):
+            if line.strip():
+                errors.append(
+                    f"line {index + 1}: content is not allowed before "
+                    f"the {first_section!r} heading"
+                )
+                break
+
+    for index, raw_line in enumerate(raw_lines):
+        if fenced_code[index] or fence_delim[index]:
+            continue
+        if TEMPLATE_COMMENT_RE.search(raw_line):
+            errors.append(
+                f"line {index + 1}: leftover template comment found; "
+                "remove all <!-- TEMPLATE: ... --> guidance lines"
+            )
+
+    idx = 0
+    while idx < len(lines):
+        if fenced_code[idx] or fence_delim[idx]:
+            idx += 1
+            continue
+        start = idx
+        while idx < len(lines) and not fenced_code[idx] and not fence_delim[idx]:
+            idx += 1
+        raw_chunk = "\n".join(lines[start:idx])
+        placeholder_chunk = _strip_code_spans_chunk(raw_chunk)
+        for offset, (denylist_line, placeholder_line) in enumerate(
+            zip(raw_chunk.split("\n"), placeholder_chunk.split("\n"), strict=True)
+        ):
+            lineno = start + offset + 1
+            if placeholder_line.strip():
+                for match in PLACEHOLDER_RE.finditer(placeholder_line):
+                    errors.append(
+                        f"line {lineno}: contains placeholder token {match.group(0)!r}; "
+                        "replace or remove it before releasing"
+                    )
+            if denylist_line.strip():
+                for pattern, label in DENYLIST_PATTERNS:
+                    for match in pattern.finditer(denylist_line):
+                        errors.append(
+                            f"line {lineno}: contains {label} {match.group(0)!r}; "
+                            "describe user-visible behavior instead"
+                        )
 
     return errors
 

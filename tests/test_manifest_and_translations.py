@@ -218,10 +218,17 @@ class TestRepoHygiene(unittest.TestCase):
             "aa:bb:cc:dd:ee:ff",  # documentation placeholder MAC
             "AA:BB:CC:DD:EE:FF",  # documentation placeholder MAC, upper case
         ]
-        # Narrow per-file exceptions for synthetic unit-test fixtures and
-        # intentional ignore entries in .gitignore.
+        # Narrow per-file exceptions for synthetic unit-test fixtures,
+        # intentional ignore entries in .gitignore, and the release-notes
+        # validator and its tests, which must name the internal-note patterns
+        # they reject.
         per_file_allowlist: dict[str, list[str]] = {
             ".gitignore": ["token.json", "/findings/"],
+            ".github/scripts/validate_release_notes.py": [
+                ".git/findings",
+                "FINDINGS",
+                "HANDOFF",
+            ],
             "tests/test_fleet_discovery_and_setup.py": [
                 "192.168.20.10",
                 "192.168.20.11",
@@ -235,6 +242,13 @@ class TestRepoHygiene(unittest.TestCase):
             "tests/test_protocol.py": [
                 "10.0.0.0/16",
                 "aa-bb-cc-dd-ee-ff",
+            ],
+            "tests/test_release_workflow.py": [
+                ".git/findings",
+                "FINDINGS",
+                "HANDOFF",
+                "findings",
+                "handoff",
             ],
         }
         home_path = re.compile(r"/(?:home|Users)/[\w.\-]+/")

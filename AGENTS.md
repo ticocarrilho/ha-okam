@@ -138,6 +138,12 @@ Both must be green before finishing any task.
     firmware builds tested. Verification lives in `docs/protocol/` (verified items, with
     a "verified on" note) or `docs/protocol/research/` (open items). README may state a
     feature is "experimental", never why in test terms.
-21. **Release notes structure:** What's new (user words, no protocol jargon) -> how to
-    enable -> known limitations -> fixes -> upgrade notes (say "None" if no breaking
-    changes). Anything that changes user-visible behavior is a Fix or Feature, not "Docs".
+21. **Release notes structure:** Copy `.github/release-notes/TEMPLATE.md` to
+    `.github/release-notes/vX.Y.Z.md` when drafting, follow its guidance comments, and
+    delete every one before finishing. Keep the five required level-2 headings in order
+    with no title or preamble; `.github/release-notes/TEMPLATE.md` is the single source of
+    detailed per-section shapes and conventions. Put prerequisites and breaking changes
+    before benefits and before installation steps. Write for homeowners in plain language
+    and present tense, leading with visible effect. Anything that changes user-visible
+    behavior is a Fix or Feature, not "Docs". Validate locally with
+    `python3 .github/scripts/validate_release_notes.py .github/release-notes/vX.Y.Z.md`.

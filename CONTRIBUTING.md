@@ -54,5 +54,5 @@ AI-assisted PRs are welcome as long as you personally reviewed every line of the
 ## Cutting a release
 
 1. Bump `version` in `custom_components/okam_local/manifest.json` so it matches the tag without the leading `v`.
-2. Add `.github/release-notes/vX.Y.Z.md` to the tagged tree with five sections in order: What's new, How to enable, Known limitations, Fixes, Upgrade notes. Write "None" under Upgrade notes if there are no breaking changes. Do not use em dash or en dash characters. Validate locally with `python3 .github/scripts/validate_release_notes.py .github/release-notes/vX.Y.Z.md`.
+2. Copy `.github/release-notes/TEMPLATE.md` to `.github/release-notes/vX.Y.Z.md`, replace every guidance comment with release text and delete every guidance comment, then validate locally with `python3 .github/scripts/validate_release_notes.py .github/release-notes/vX.Y.Z.md`.
 3. Push the tag. The release workflow first runs the same validation as CI on the tagged commit, confirms the tag matches the manifest version and no release already exists, creates a draft release from that notes file, reads the draft body back via the API and verifies it, and only then publishes. A missing notes file fails the workflow instead of autogenerating notes.

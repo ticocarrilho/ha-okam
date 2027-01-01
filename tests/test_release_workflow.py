@@ -16,6 +16,8 @@ ROOT = Path(__file__).resolve().parents[1]
 RELEASE_YML = ROOT / ".github" / "workflows" / "release.yml"
 VALIDATE_YML = ROOT / ".github" / "workflows" / "validate.yml"
 VALIDATOR = ROOT / ".github" / "scripts" / "validate_release_notes.py"
+NOTES_DIR = ROOT / ".github" / "release-notes"
+TEMPLATE_PATH = NOTES_DIR / "TEMPLATE.md"
 
 VALID_NOTES = """\
 ## What's new
@@ -239,6 +241,183 @@ class TestValidateReleaseNotesScript(unittest.TestCase):
         )
         self.assertNotEqual(missing.returncode, 0)
         self.assertIn("not found", missing.stderr)
+
+    def test_rejects_required_heading_wrong_level(self) -> None:
+        notes = VALID_NOTES.replace("## Fixes", "### Fixes")
+        result = run_validator(notes)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("must be level 2", result.stderr)
+        self.assertIn("Fixes", result.stderr)
+
+    def test_rejects_level_one_heading(self) -> None:
+        notes = "# Release v0.9.9\n\n" + VALID_NOTES
+        result = run_validator(notes)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("level-1 heading is not allowed", result.stderr)
+
+    def test_rejects_extra_level_two_heading(self) -> None:
+        notes = VALID_NOTES.replace("## Upgrade notes", "## Extra notes\n\n- Extra.\n\n## Upgrade notes")
+        result = run_validator(notes)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("unexpected level-2 heading", result.stderr)
+        self.assertIn("extra notes", result.stderr)
+
+    def test_rejects_preamble_before_whats_new(self) -> None:
+        notes = "Short intro before the first heading.\n\n" + VALID_NOTES
+        result = run_validator(notes)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("not allowed before the \"What's new\" heading", result.stderr)
+
+    def test_rejects_leftover_template_comment_with_real_content(self) -> None:
+        notes = VALID_NOTES.replace(
+            "- A new thing.",
+            "<!-- TEMPLATE: delete me -->\n\n- A new thing.",
+        )
+        result = run_validator(notes)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("leftover template comment", result.stderr)
+
+        lower = VALID_NOTES.replace(
+            "- A fix.",
+            "<!--template: delete me -->\n\n- A fix.",
+        )
+        result_lower = run_validator(lower)
+        self.assertNotEqual(result_lower.returncode, 0)
+        self.assertIn("leftover template comment", result_lower.stderr)
+
+    def test_rejects_placeholder_tokens(self) -> None:
+        for token in ("TODO", "TBD", "FIXME", "XXX"):
+            with self.subTest(token=token):
+                result = run_validator(VALID_NOTES.replace("- A fix.", f"- {token} write this."))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"placeholder token '{token}'", result.stderr)
+
+    def test_rejects_denylist_patterns(self) -> None:
+        cases = [
+            ("get_status.cgi", "CGI endpoint"),
+            ("Get_Status.CGI", "CGI endpoint"),
+            ("0x1aFF", "hex literal"),
+            ("0X1aFF", "hex literal"),
+            ("vuid", "internal identifier"),
+            ("VUID", "internal identifier"),
+            ("DualAuthentication", "internal identifier"),
+            ("ExUser", "internal identifier"),
+            ("SendMotoCmd", "internal identifier"),
+            ("trans_cmd_string", "internal identifier"),
+            (".git/findings/notes.md", "local notes path"),
+            ("FINDINGS", "internal session artifact"),
+            ("HANDOFF", "internal session artifact"),
+            ("Plan v2", "internal plan codename"),
+            ("plan v2", "internal plan codename"),
+        ]
+        for sample, label in cases:
+            with self.subTest(sample=sample):
+                result = run_validator(VALID_NOTES.replace("- A fix.", f"- Mentions {sample}."))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(label, result.stderr)
+
+    def test_rejects_denylist_patterns_in_inline_code_spans(self) -> None:
+        cases = [
+            ("`get_status.cgi`", "CGI endpoint"),
+            ("`0xFF`", "hex literal"),
+            ("`vuid`", "internal identifier"),
+            ("`DualAuthentication`", "internal identifier"),
+            ("`SendMotoCmd`", "internal identifier"),
+            ("`.git/findings/notes.md`", "local notes path"),
+            ("`FINDINGS`", "internal session artifact"),
+            ("`HANDOFF`", "internal session artifact"),
+            ("`Plan v2`", "internal plan codename"),
+        ]
+        for sample, label in cases:
+            with self.subTest(sample=sample):
+                result = run_validator(VALID_NOTES.replace("- A fix.", f"- Mentions {sample}."))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(label, result.stderr)
+
+    def test_placeholder_code_span_stops_at_whitespace_blank_line(self) -> None:
+        notes = VALID_NOTES.replace(
+            "- A fix.",
+            "- Literal `TODO` example.\n   \n- Replace TODO` soon.",
+        )
+        result = run_validator(notes)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("placeholder token 'TODO'", result.stderr)
+
+    def test_accepts_user_facing_terms_code_spans_comments_and_none(self) -> None:
+        notes = (
+            "## What's new\n\n"
+            "### Streaming improvements\n\n"
+            "- Better go2rtc, RTSP, WebRTC, and ONVIF playback via HACS over HTTPS.\n"
+            "- Faster Wi-Fi reconnect using the MAC address, added in 0.3.4.\n"
+            "- Supports Home Assistant 2026.2.3, `camera_view: live`, `okam_local`, and `configuration.yaml`.\n"
+            "<!-- ordinary HTML comment -->\n\n"
+            "## How to enable\n\n"
+            "Update O-KAM Local in HACS and restart Home Assistant. No settings changes are needed.\n\n"
+            "```yaml\n"
+            "# get_status.cgi DualAuthentication vuid TODO\n"
+            "camera_view: live\n"
+            "```\n\n"
+            "## Known limitations\n\n"
+            "None\n\n"
+            "## Fixes\n\n"
+            "- Code spans allow placeholder tokens like `TODO`.\n"
+            "- Plan your upgrade for 1920x1080, 10x zoom, 192.168.1.x, ffmpeg, and WiFi.\n"
+            "- Lowercase todo, findings, and handoff words are allowed.\n\n"
+            "## Upgrade notes\n\n"
+            "None.\n"
+        )
+        result = run_validator(notes)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_template_file_structure_and_fails_unedited(self) -> None:
+        self.assertTrue(TEMPLATE_PATH.is_file())
+        text = TEMPLATE_PATH.read_text(encoding="utf-8")
+        lines = text.splitlines()
+        first_heading_idx = next(i for i, line in enumerate(lines) if line.startswith("#"))
+        top_template_comments = [
+            line for line in lines[:first_heading_idx] if line.startswith("<!-- TEMPLATE:")
+        ]
+        self.assertGreaterEqual(len(top_template_comments), 1)
+        self.assertLessEqual(len(top_template_comments), 2)
+        headings = [line for line in lines if line.startswith("#")]
+        self.assertEqual(
+            headings,
+            [
+                "## What's new",
+                "## How to enable",
+                "## Known limitations",
+                "## Fixes",
+                "## Upgrade notes",
+            ],
+        )
+        self.assertNotIn(EM_DASH, text)
+        self.assertNotIn(EN_DASH, text)
+        result = subprocess.run(
+            [sys.executable, str(VALIDATOR), str(TEMPLATE_PATH)],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("leftover template comment", result.stderr)
+        self.assertNotIn("content is not allowed before", result.stderr)
+
+    def test_all_checked_in_release_notes_pass_validation(self) -> None:
+        files = sorted(
+            path for path in NOTES_DIR.glob("v*.md") if path.name != TEMPLATE_PATH.name
+        )
+        self.assertGreaterEqual(len(files), 5)
+        for path in files:
+            with self.subTest(file=path.name):
+                result = subprocess.run(
+                    [sys.executable, str(VALIDATOR), str(path)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=30,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
 
 
 def test_nested_required_heading_unclosed_fence_and_reference_only():
