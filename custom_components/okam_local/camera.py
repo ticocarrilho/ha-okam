@@ -270,9 +270,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
             coordinator.liveview_proxy = hub
             cache = None
             cameras = []
+            status = coordinator.data.status or {}
+            has_motor = status.get("haveMotor", "1") != "0"
             for suffix, name in (
-                ("ptz_main", "PTZ lens main"),
-                ("fixed_main", "Fixed lens main"),
+                ("ptz_main", "PTZ lens main" if has_motor else "Lens 1 main"),
+                ("fixed_main", "Fixed lens main" if has_motor else "Lens 2 main"),
             ):
                 camera = OkamP2PSnapshotCamera(
                     coordinator,
@@ -811,6 +813,8 @@ class OkamP2PSnapshotCamera(OkamEntity, Camera):
         self._snapshot_lock = asyncio.Lock()
         self._hub = hub
         self._lens = lens
+        if self._hub is not None:
+            self._hub.register_entity(self._lens)
         self._warned_hlp2p = False
         if ffmpeg_path is _FFMPEG_PATH_UNSET:
             self._ffmpeg_path = shutil.which("ffmpeg")
@@ -932,6 +936,8 @@ class OkamP2PSnapshotCamera(OkamEntity, Camera):
         if reason not in SLEEP_EXIT_REASONS:
             return
         if self.coordinator.creds.transport_uid or not self._is_low_power():
+            return
+        if self._hub is not None and self._hub.other_lens_streaming(self._lens):
             return
         if self._resolve_power_state() not in UNREACHABLE_STATES:
             self.coordinator.power_state = CameraPowerState.SLEEPING
@@ -1088,6 +1094,11 @@ class OkamP2PSnapshotCamera(OkamEntity, Camera):
             return None
         if hub is not None:
             def _grab_from_hub() -> bytes | None:
+                if not shutil.which("ffmpeg"):
+                    _LOGGER.debug(
+                        "ffmpeg binary not found on PATH; skipping P2P snapshot grab"
+                    )
+                    return None
                 annexb, codec = hub.grab(self._lens, _P2P_SNAPSHOT_TIMEOUT)
                 return decode_annexb_to_jpeg(annexb, codec=codec)
 
@@ -1194,6 +1205,18 @@ class OkamP2PSnapshotCamera(OkamEntity, Camera):
                         await res
                 except Exception:  # noqa: BLE001 - best-effort stream cleanup on removal
                     pass
+        if self._hub is not None:
+            is_last = self._hub.unregister_entity(self._lens)
+            if is_last:
+                if self.coordinator.liveview_proxy is self._hub:
+                    self.coordinator.liveview_proxy = None
+                await self.hass.async_add_executor_job(self._hub.teardown_now)
+                if self.coordinator.snapshot_cache is self._snapshot_cache:
+                    self.coordinator.snapshot_cache = None
+                self._snapshot_cache.clear()
+            else:
+                self._snapshot_cache.invalidate(self._cache_key)
+            return
         if self.coordinator.snapshot_cache is self._snapshot_cache:
             self.coordinator.snapshot_cache = None
         self._snapshot_cache.clear()
