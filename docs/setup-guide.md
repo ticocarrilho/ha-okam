@@ -344,7 +344,7 @@ The **O-KAM cameras** sidebar panel is optional and off by default.
 
 *Read this if you have a battery camera or another model that does not provide a standard local video stream (RTSP).*
 
-Some O-KAM / VStarCam-family cameras have no local RTSP or ONVIF server. On classic `PPPP` models without RTSP, Home Assistant creates a single camera entity:
+Some O-KAM / VStarCam-family cameras have no local RTSP or ONVIF server. On classic `PPPP` models without RTSP, Home Assistant creates a single camera entity, or two (**PTZ lens main** and **Fixed lens main**, or **Lens 1 main** and **Lens 2 main** on models without pan/tilt) when the camera reports a second lens. Both lenses share one camera connection. If the camera was asleep when it was first added, wake it and reload the integration once so the second lens can be detected:
 
 - **Experimental live view:** when `ffmpeg` is available on the Home Assistant host (included in standard Home Assistant OS and Container installs), opening live view starts an on-demand local stream **while the camera is awake (or after waking it if cloud wake is enabled below)**. The local stream address stays valid while the camera entity is loaded and stops working if removed or on restart. No background stream runs for stills.
 - **Post-view idle hold:** after you close live view, Home Assistant's stream worker can hold the local stream open for about **5 minutes** before the proxy closes the camera stream, so the camera stays awake for a few minutes after you stop watching. Keep Home Assistant's **Preload stream** turned off on battery cameras.

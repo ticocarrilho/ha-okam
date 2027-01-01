@@ -165,6 +165,9 @@ def _load_stack(
     ha_entity.EntityCategory = types.SimpleNamespace(
         CONFIG="config", DIAGNOSTIC="diagnostic"
     )
+    ha_er = types.ModuleType("homeassistant.helpers.entity_registry")
+    ha_er.async_get = MagicMock()
+    ha_er.async_get.return_value.async_get_entity_id.return_value = None
     ha_ir = types.ModuleType("homeassistant.helpers.issue_registry")
     ha_ir.IssueSeverity = types.SimpleNamespace(WARNING="warning")
     ha_ir.async_create_issue = MagicMock()
@@ -198,6 +201,7 @@ def _load_stack(
         "homeassistant.components.button": ha_btn,
         "homeassistant.components.camera": ha_cam,
         "homeassistant.helpers.entity": ha_entity,
+        "homeassistant.helpers.entity_registry": ha_er,
         "homeassistant.helpers.issue_registry": ha_ir,
         "homeassistant.helpers.aiohttp_client": ha_aio,
         "homeassistant.helpers.storage": ha_storage,

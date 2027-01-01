@@ -58,6 +58,7 @@ class MediaFrame:
     payload: bytes
     ext_flag: int = 0
     ext_len: int = 0
+    sensor_idx: int = 0
 
     @property
     def is_audio(self) -> bool:
@@ -352,6 +353,7 @@ class OkamSession:
                 payload=payload,
                 ext_flag=ext_flag,
                 ext_len=ext_len,
+                sensor_idx=header[26],
             )
             self._enqueue_media_frame(frame)
 

@@ -185,10 +185,15 @@ Not separately re-analyzed on `10.201.120.54` (verify live): `TimingPlanProc` bi
       (`DEFAULT_GLOBAL_MAX_TOTAL_BYTES`, cross-cache LRU).
     - `camera.py` gates on closed RTSP ports (`10554..10558`) plus `support_Plaintext_Pwd=0` or
       non-zero `support_low_power` (ignoring the stubbed `support_rtspTls=1`), creating a single
-      `OkamP2PSnapshotCamera` (`CameraEntityFeature.STREAM` on classic `PPPP` when host `ffmpeg`
+      `OkamP2PSnapshotCamera`, or two entities sharing one `LensHub` connection when a classic
+      `PPPP` camera reports `support_mutil_sensor_stream >= 2` (or a second lens entity is already
+      registered; dual-lens interleaving observed on one author O-KAM dual-lens PTZ+fixed battery
+      camera without RTSP, firmware reported `0.0.0.0`, Home Assistant `2026.12.3`, tested
+      2027-01-01 on `v0.3.7` base, with earlier checks on `v0.3.6`). Entities expose
+      `CameraEntityFeature.STREAM` on classic `PPPP` when host `ffmpeg`
       is found, otherwise `CameraEntityFeature(0)`; serialized snapshot grabs via `asyncio.Lock`;
       stills never wake the camera, but tapping live view can wake it when cloud wake is
-      opted in, and background polling pauses while a live view is streaming). `HLP2P` non-zero channel framing remains unverified, so `HLP2P`
+      opted in, and background polling pauses while a live view is streaming. `HLP2P` non-zero channel framing remains unverified, so `HLP2P`
       no-RTSP entities report `available=False` with no stream, and `session.py`/`livestream.py`/
       `liveview_proxy.py` refuse `HLP2P` channel-1 capture.
     - **Parameter deviation noted statically:** on `BW4-Plus` `vp_project` (`0x432fa8`,

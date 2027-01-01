@@ -1748,6 +1748,9 @@ def _load_camera_module():
     ha_core = types.ModuleType("homeassistant.core")
     ha_core.HomeAssistant = object
     ha_helpers = types.ModuleType("homeassistant.helpers")
+    ha_er = types.ModuleType("homeassistant.helpers.entity_registry")
+    ha_er.async_get = MagicMock()
+    ha_er.async_get.return_value.async_get_entity_id.return_value = None
     ha_ir = types.ModuleType("homeassistant.helpers.issue_registry")
     ha_ir.IssueSeverity = types.SimpleNamespace(WARNING="warning")
     ha_ir.async_delete_issue = MagicMock()
@@ -1788,6 +1791,7 @@ def _load_camera_module():
         "homeassistant.config_entries": ha_ce,
         "homeassistant.core": ha_core,
         "homeassistant.helpers": ha_helpers,
+        "homeassistant.helpers.entity_registry": ha_er,
         "homeassistant.helpers.issue_registry": ha_ir,
         "homeassistant.helpers.aiohttp_client": ha_aio,
         "custom_components": pkg_cc,

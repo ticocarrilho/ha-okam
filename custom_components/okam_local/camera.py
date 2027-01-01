@@ -21,6 +21,7 @@ from aiohttp import ClientError
 from homeassistant.components.camera import Camera, CameraEntityFeature
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
@@ -42,6 +43,7 @@ from .const import (
 )
 from .coordinator import OkamCoordinator
 from .entity import OkamEntity
+from .okam.lens_hub import LensHub, LensSource
 from .okam.livestream import (
     DEFAULT_LIVESTREAM_SUBSTREAM,
     decode_annexb_to_jpeg,
@@ -53,7 +55,7 @@ from .okam.liveview_proxy import (
     LoopbackLiveViewServer,
     OkamSessionMediaSource,
 )
-from .okam.session import OkamError, SessionConfig
+from .okam.session import Credentials, OkamError, SessionConfig
 from .okam.snapshot_cache import (
     SLEEPING_STATES,
     UNREACHABLE_STATES,
@@ -62,6 +64,9 @@ from .okam.snapshot_cache import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+# Sensor index of each lens in the P2P frame header.
+LENS_BY_SUFFIX = {"ptz_main": 0, "fixed_main": 1}
 
 RTSP_CANDIDATE_PORTS = (10554, 10555, 10556, 10557, 10558)
 _P2P_SNAPSHOT_TIMEOUT = 6.0
@@ -139,6 +144,40 @@ async def _probe_rtsp_ports(host: str) -> list[int]:
         *(_probe_port(host, port) for port in RTSP_CANDIDATE_PORTS)
     )
     return [port for port in results if port is not None]
+
+
+def p2p_lens_count(hass: HomeAssistant, coordinator: OkamCoordinator) -> int:
+    """Number of lenses a no-RTSP camera interleaves on P2P channel 1 (1 or 2).
+
+    The status can be missing when Home Assistant starts while the camera sleeps,
+    so a second lens that was already registered counts as well.
+    """
+    status = coordinator.data.status or {}
+    try:
+        declared = int(str(status.get("support_mutil_sensor_stream", "0")).strip())
+    except ValueError:
+        declared = 0
+    if declared >= 2:
+        return 2
+    vuid = coordinator.creds.vuid or coordinator.creds.host
+    known = er.async_get(hass).async_get_entity_id(
+        "camera", DOMAIN, f"{vuid}_fixed_main"
+    )
+    return 2 if known else 1
+
+
+def build_p2p_source(creds: Credentials) -> OkamSessionMediaSource:
+    """Dedicated short-lived live-view session of a no-RTSP camera."""
+    return OkamSessionMediaSource(
+        creds,
+        config=SessionConfig(
+            discovery_timeout=3.0,
+            request_timeout=3.0,
+            grace_window=0.2,
+            retries=1,
+        ),
+        substream=DEFAULT_LIVESTREAM_SUBSTREAM,
+    )
 
 
 def build_lenses(
@@ -223,6 +262,34 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
         coordinator.go2rtc_enabled = False
         ir.async_delete_issue(hass, DOMAIN, f"go2rtc_recommended_{entry.entry_id}")
         ffmpeg_path = await _async_resolve_ffmpeg_path(hass)
+        if (
+            not coordinator.creds.transport_uid
+            and p2p_lens_count(hass, coordinator) == 2
+        ):
+            hub = LensHub(lambda: build_p2p_source(coordinator.creds))
+            coordinator.liveview_proxy = hub
+            cache = None
+            cameras = []
+            status = coordinator.data.status or {}
+            has_motor = status.get("haveMotor", "1") != "0"
+            for suffix, name in (
+                ("ptz_main", "PTZ lens main" if has_motor else "Lens 1 main"),
+                ("fixed_main", "Fixed lens main" if has_motor else "Lens 2 main"),
+            ):
+                camera = OkamP2PSnapshotCamera(
+                    coordinator,
+                    entry.entry_id,
+                    suffix,
+                    name,
+                    snapshot_cache=cache,
+                    ffmpeg_path=ffmpeg_path,
+                    hub=hub,
+                    lens=LENS_BY_SUFFIX[suffix],
+                )
+                cache = camera.shared_snapshot_cache
+                cameras.append(camera)
+            async_add_entities(cameras)
+            return
         async_add_entities(
             [
                 OkamP2PSnapshotCamera(
@@ -735,6 +802,8 @@ class OkamP2PSnapshotCamera(OkamEntity, Camera):
         snapshot_cache: SnapshotCache | None = None,
         clock: Callable[[], float] | None = None,
         ffmpeg_path: str | None | object = _FFMPEG_PATH_UNSET,
+        hub: LensHub | None = None,
+        lens: int = 0,
     ) -> None:
         OkamEntity.__init__(self, coordinator, entry_id, suffix)
         Camera.__init__(self)
@@ -742,6 +811,10 @@ class OkamP2PSnapshotCamera(OkamEntity, Camera):
         self._entry_id = entry_id
         self._cache_key = f"{entry_id}_{suffix}"
         self._snapshot_lock = asyncio.Lock()
+        self._hub = hub
+        self._lens = lens
+        if self._hub is not None:
+            self._hub.register_entity(self._lens)
         self._warned_hlp2p = False
         if ffmpeg_path is _FFMPEG_PATH_UNSET:
             self._ffmpeg_path = shutil.which("ffmpeg")
@@ -806,6 +879,11 @@ class OkamP2PSnapshotCamera(OkamEntity, Camera):
             power_state in SLEEPING_STATES or power_state == CameraPowerState.WAKING
         )
 
+    @property
+    def shared_snapshot_cache(self) -> SnapshotCache:
+        """Snapshot cache, shared so that both lenses stay within one size limit."""
+        return self._snapshot_cache
+
     async def _async_before_liveview_acquire(self) -> float | bool | None:
         """Run single-flight wake on live-view request before acquiring a viewer."""
         if self.coordinator.creds.transport_uid:
@@ -858,6 +936,8 @@ class OkamP2PSnapshotCamera(OkamEntity, Camera):
         if reason not in SLEEP_EXIT_REASONS:
             return
         if self.coordinator.creds.transport_uid or not self._is_low_power():
+            return
+        if self._hub is not None and self._hub.other_lens_streaming(self._lens):
             return
         if self._resolve_power_state() not in UNREACHABLE_STATES:
             self.coordinator.power_state = CameraPowerState.SLEEPING
@@ -928,17 +1008,10 @@ class OkamP2PSnapshotCamera(OkamEntity, Camera):
         if self._liveview_manager is None:
             creds = self.coordinator.creds
 
-            def _make_source() -> OkamSessionMediaSource:
-                return OkamSessionMediaSource(
-                    creds,
-                    config=SessionConfig(
-                        discovery_timeout=3.0,
-                        request_timeout=3.0,
-                        grace_window=0.2,
-                        retries=1,
-                    ),
-                    substream=DEFAULT_LIVESTREAM_SUBSTREAM,
-                )
+            def _make_source() -> OkamSessionMediaSource | LensSource:
+                if self._hub is not None:
+                    return self._hub.source(self._lens)
+                return build_p2p_source(creds)
 
             self._liveview_manager = LiveViewSessionManager(
                 _make_source,
@@ -947,13 +1020,19 @@ class OkamP2PSnapshotCamera(OkamEntity, Camera):
                 resolve_ffmpeg=False,
                 idle_timeout=DEFAULT_LIVEVIEW_IDLE_SECONDS,
             )
-            self.coordinator.liveview_proxy = self._liveview_manager
+            if self._hub is not None:
+                self._hub.managers[self._lens] = self._liveview_manager
+                self.coordinator.liveview_proxy = self._hub
+            else:
+                self.coordinator.liveview_proxy = self._liveview_manager
         if self._liveview_server is None:
             self._liveview_server = LoopbackLiveViewServer(
                 self._liveview_manager,
                 before_acquire=self._async_before_liveview_acquire,
                 on_sleep_disconnect=self._async_handle_midview_sleep,
             )
+            if self._hub is not None:
+                self._hub.servers[self._lens] = self._liveview_server
         return self._liveview_manager, self._liveview_server
 
     async def stream_source(self) -> str | None:
@@ -1006,10 +1085,24 @@ class OkamP2PSnapshotCamera(OkamEntity, Camera):
                     return None
                 # Stream stopped between check and grab; fall back to short-lived grab.
                 pass
+        hub = self._hub
         server = self._liveview_server
-        if server is not None and server.is_acquiring:
+        if (server is not None and server.is_acquiring) or (
+            hub is not None and hub.is_acquiring
+        ):
             # Avoid competing short-lived discovery while live view wakes and acquires.
             return None
+        if hub is not None:
+            def _grab_from_hub() -> bytes | None:
+                if not shutil.which("ffmpeg"):
+                    _LOGGER.debug(
+                        "ffmpeg binary not found on PATH; skipping P2P snapshot grab"
+                    )
+                    return None
+                annexb, codec = hub.grab(self._lens, _P2P_SNAPSHOT_TIMEOUT)
+                return decode_annexb_to_jpeg(annexb, codec=codec)
+
+            return await self.hass.async_add_executor_job(_grab_from_hub)
         return await self.hass.async_add_executor_job(
             lambda: grab_p2p_snapshot_jpeg(
                 self.coordinator.creds,
@@ -1083,6 +1176,8 @@ class OkamP2PSnapshotCamera(OkamEntity, Camera):
         server = self._liveview_server
         self._liveview_server = None
         if server is not None:
+            if self._hub is not None:
+                self._hub.servers.pop(self._lens, None)
             await server.close()
         rewake_task = self._auto_rewake_task
         self._auto_rewake_task = None
@@ -1096,6 +1191,8 @@ class OkamP2PSnapshotCamera(OkamEntity, Camera):
         manager = self._liveview_manager
         self._liveview_manager = None
         if manager is not None:
+            if self._hub is not None:
+                self._hub.managers.pop(self._lens, None)
             if self.coordinator.liveview_proxy is manager:
                 self.coordinator.liveview_proxy = None
             await self.hass.async_add_executor_job(manager.teardown_now)
@@ -1108,6 +1205,18 @@ class OkamP2PSnapshotCamera(OkamEntity, Camera):
                         await res
                 except Exception:  # noqa: BLE001 - best-effort stream cleanup on removal
                     pass
+        if self._hub is not None:
+            is_last = self._hub.unregister_entity(self._lens)
+            if is_last:
+                if self.coordinator.liveview_proxy is self._hub:
+                    self.coordinator.liveview_proxy = None
+                await self.hass.async_add_executor_job(self._hub.teardown_now)
+                if self.coordinator.snapshot_cache is self._snapshot_cache:
+                    self.coordinator.snapshot_cache = None
+                self._snapshot_cache.clear()
+            else:
+                self._snapshot_cache.invalidate(self._cache_key)
+            return
         if self.coordinator.snapshot_cache is self._snapshot_cache:
             self.coordinator.snapshot_cache = None
         self._snapshot_cache.clear()

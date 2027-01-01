@@ -767,7 +767,9 @@ class LiveViewSessionManager:
                 raise Hlp2pUnsupportedError(
                     "HLP2P channel-1 live view is not yet verified"
                 )
-            if isinstance(source, OkamSessionMediaSource):
+            if isinstance(source, OkamSessionMediaSource) or getattr(
+                source, "accepts_stop_event", False
+            ):
                 source.open_and_start(stop_event=stop_ev)
             else:
                 source.open_and_start()
