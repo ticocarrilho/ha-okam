@@ -163,6 +163,8 @@ Built on stack before each channel-1 write (`0x46a2c4..0x46a3c8` main extend, `0
 | `+0x1c` | 2 | `meta_a` | Copied from `frame_desc+24`. |
 | `+0x1e` | 2 | `meta_b` | Copied from `frame_desc+24`. |
 
+Live check (2027-01-01, one dual-lens no-RTSP battery camera, `support_mutil_sensor_stream=2`, firmware reported as `0.0.0.0`): a single `livestream.cgi` session interleaves both lenses on channel 1. PTZ lens frames carry marker `0x81` and `+0x1a = 0`; fixed lens frames carry marker `0x84` and `+0x1a = 1`. Marker `0x82` was not seen on this unit.
+
 Note: `0x453030` builds a separate 32-byte `0xa815aa55` header for a different session table at `0xc270b4` (not the `0xc2f834` P2P table).
 
 #### Downlink audio codec, capture pipeline & timing

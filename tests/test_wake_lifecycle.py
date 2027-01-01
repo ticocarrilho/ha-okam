@@ -530,6 +530,9 @@ class TestAvailabilityAndNoRtspFallback(unittest.IsolatedAsyncioTestCase):
             STREAM = 1
 
         ha_cam.CameraEntityFeature = _CEF
+        ha_er = types.ModuleType("homeassistant.helpers.entity_registry")
+        ha_er.async_get = MagicMock()
+        ha_er.async_get.return_value.async_get_entity_id.return_value = None
         ha_ir = types.ModuleType("homeassistant.helpers.issue_registry")
         ha_ir.async_delete_issue = MagicMock()
         ha_ir.async_create_issue = MagicMock()
@@ -542,6 +545,7 @@ class TestAvailabilityAndNoRtspFallback(unittest.IsolatedAsyncioTestCase):
             {
                 "homeassistant.components": ha_comp,
                 "homeassistant.components.camera": ha_cam,
+                "homeassistant.helpers.entity_registry": ha_er,
                 "homeassistant.helpers.issue_registry": ha_ir,
                 "homeassistant.helpers.aiohttp_client": ha_aio,
                 "aiohttp": aiohttp_mod,
