@@ -80,6 +80,7 @@ Maintainer-owned hardware used for development and verification:
 Community-reported hardware:
 
 - **O-KAM BW4-Plus battery camera** (firmware `20.121.102.41`, classic `PPPP` transport): awake connection and direct LAN frame delivery reported. Battery sleep/wake remains experimental and opt-in.
+- **Abiso dual-lens battery camera** (model tentatively `QW8` from a buyer photo of the label on the Amazon listing; owner's label is blurry; fixed + PTZ lens, classic `PPPP` transport, no RTSP, firmware `20.222.109.16`, MCU `10.12.78`, Ingenic/`os02n10` from diagnostics): 2304x1296 snapshots reported on both lenses. No FCC ID visible beyond logo; no firmware dump available.
 
 ## Contributing and disclaimer
 

@@ -195,6 +195,81 @@ class TestDiagnosticsRedaction(unittest.IsolatedAsyncioTestCase):
         for secret in sentinels:
             self.assertNotIn(secret, serialized, f"Secret leaked: {secret}")
 
+    async def test_wifimac_and_chip_id_redacted(self) -> None:
+        redacted = "**REDACTED**"
+        sentinels = {
+            "mac": "SENTINEL_MAC_112233",
+            "wifimac": "SENTINEL_WIFIMAC_445566",
+            "WifiMac": "SENTINEL_WIFIMAC_CASE_778899",
+            "chip_id": "SENTINEL_CHIP_ID_AABBCC",
+            "chipId": "SENTINEL_CHIPID_CASE_DDEEFF",
+            "nested_wifimac": "SENTINEL_NESTED_WIFIMAC_123456",
+            "nested_chip_id": "SENTINEL_NESTED_CHIP_ID_654321",
+        }
+        status = {
+            "mac": sentinels["mac"],
+            "wifimac": sentinels["wifimac"],
+            "chip_id": sentinels["chip_id"],
+            "haveWifi": "1",
+            "nested": {
+                "WifiMac": sentinels["WifiMac"],
+                "chipId": sentinels["chipId"],
+                "safe_key": "keep_me",
+            },
+        }
+        camera_params = {
+            "vbright": "128",
+            "device_info": {
+                "wifimac": sentinels["nested_wifimac"],
+                "chip_id": sentinels["nested_chip_id"],
+                "sensor": "os02n10",
+            },
+        }
+        data = types.SimpleNamespace(
+            light_on=False,
+            whiteled=0,
+            ircut="0",
+            night_mode="0",
+            tracking_enable="0",
+            motion_armed="0",
+            siren_status="0",
+            status=status,
+            camera_params=camera_params,
+        )
+        coord = types.SimpleNamespace(
+            data=data,
+            last_update_success=True,
+            power_state=None,
+            update_interval=None,
+            go2rtc_enabled=False,
+            detection_manager=None,
+        )
+        entry = types.SimpleNamespace(
+            data={"name": "Garden"},
+            options={},
+            runtime_data=coord,
+        )
+
+        payload = await self.diag_mod.async_get_config_entry_diagnostics(None, entry)
+
+        self.assertEqual(payload["status"]["mac"], redacted)
+        self.assertEqual(payload["status"]["wifimac"], redacted)
+        self.assertEqual(payload["status"]["chip_id"], redacted)
+        self.assertEqual(payload["status"]["nested"]["WifiMac"], redacted)
+        self.assertEqual(payload["status"]["nested"]["chipId"], redacted)
+        self.assertEqual(payload["camera_params"]["device_info"]["wifimac"], redacted)
+        self.assertEqual(payload["camera_params"]["device_info"]["chip_id"], redacted)
+
+        self.assertEqual(payload["status"]["haveWifi"], "1")
+        self.assertEqual(payload["status"]["nested"]["safe_key"], "keep_me")
+        self.assertEqual(payload["camera_params"]["vbright"], "128")
+        self.assertEqual(payload["camera_params"]["device_info"]["sensor"], "os02n10")
+        self.assertEqual(payload["entry"]["data"]["name"], "Garden")
+
+        serialized = json.dumps(payload, sort_keys=True)
+        for label, secret in sentinels.items():
+            self.assertNotIn(secret, serialized, f"{label} leaked: {secret}")
+
 
 if __name__ == "__main__":
     unittest.main()
